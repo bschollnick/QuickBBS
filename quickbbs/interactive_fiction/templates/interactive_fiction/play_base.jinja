@@ -16,7 +16,37 @@
 {% block title %}{{ story.title }}{% endblock %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="/resources/css/interactive-fiction.css?v=8">
+<link rel="stylesheet" href="/resources/css/interactive-fiction.css?v=12">
+{# The game's own stylesheet (its manifest's PROSE_STYLES), after the application's so it can style story text. #}
+{% if prose_styles_url %}<link rel="stylesheet" href="{{ prose_styles_url }}">{% endif %}
+{# A 409 answer (views._stale_turn_response, views._unreadable_save_response) is a partial that replaces
+   #if-play-content; htmx 2 swaps no 4xx answer unless told to (its `responseHandling` default). #}
+<script>
+document.addEventListener("htmx:beforeSwap", (event) => {
+  const playContent = document.getElementById("if-play-content");
+  if (event.detail.xhr.status !== 409 || playContent === null) return;
+  event.detail.shouldSwap = true;
+  event.detail.isError = false;
+  event.detail.target = playContent;
+  event.detail.swapOverride = "outerHTML";
+});
+{# A collapsible panel section (`data-fold-key`, play_panel_section.jinja) starts folded; the panel is redrawn every
+   turn, so the reader's open or closed choice is kept in localStorage and applied to each new panel. #}
+const FOLD_STORAGE_PREFIX = "if-fold:";
+document.addEventListener("toggle", (event) => {
+  const details = event.target;
+  if (details instanceof HTMLDetailsElement && details.dataset.foldKey) {
+    localStorage.setItem(FOLD_STORAGE_PREFIX + details.dataset.foldKey, details.open ? "open" : "closed");
+  }
+}, true);
+document.addEventListener("htmx:load", (event) => {
+  const root = event.detail.elt;
+  const folds = root.matches("details[data-fold-key]") ? [root] : [...root.querySelectorAll("details[data-fold-key]")];
+  for (const details of folds) {
+    details.open = localStorage.getItem(FOLD_STORAGE_PREFIX + details.dataset.foldKey) === "open";
+  }
+});
+</script>
 {% endblock %}
 
 {% block content %}

@@ -1,7 +1,7 @@
 # thumbnails — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-25  
+**Last Updated:** 2026-12-13  
 **Last Reviewed:** 2026-09-25
 
 **Companion to:** [`thumbnails_design.md`](thumbnails_design.md)
@@ -94,9 +94,9 @@ SHA256.
 is `None`.
 
 **`FileNotFoundError`** is raised explicitly by every file-based backend when the path
-does not exist: `CoreImageBackend`, `PDFBackend`, `PDFKitBackend` and
-`AVFoundationVideoBackend` in `process_from_file`, and the ffmpeg backend in
-`_generate_thumbnail_to_pil`. `ImageBackend.process_from_file` lets PIL raise it.
+does not exist: `CoreImageBackend`, `PDFBackend`, `PDFKitBackend`,
+`AVFoundationVideoBackend` and the ffmpeg `VideoBackend`, all in `process_from_file`.
+`ImageBackend.process_from_file` lets PIL raise it.
 Core Image needs the explicit check because `CIImage.imageWithContentsOfURL_` returns
 `None` for a missing file, the same as for an undecodable one.
 

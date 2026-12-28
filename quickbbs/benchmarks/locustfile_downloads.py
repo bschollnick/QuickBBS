@@ -92,7 +92,7 @@ class HttpxClient:
         catch_response: bool = False,
         expected_size: int | None = None,
         **kwargs: Any,
-    ) -> httpx.Response:
+    ) -> httpx.Response | None:
         """
         Make GET request and report stats to Locust.
 
@@ -105,7 +105,11 @@ class HttpxClient:
             **kwargs: Additional httpx arguments
 
         Returns:
-            httpx.Response object
+            The response, or None if the request failed and `catch_response` is True.
+
+        Raises:
+            httpx.HTTPError, httpx.StreamError, OSError: If the request failed and
+                `catch_response` is False.
         """
         url = path
         request_name = name or path
@@ -203,7 +207,7 @@ class HttpxClient:
                     exception = status_error
                     response_length = 0
                     print(f"[ERROR] {request_name}: HTTP {status_error.response.status_code}")
-                except Exception as read_error:
+                except (httpx.HTTPError, httpx.StreamError, OSError) as read_error:
                     # If we can't read the body, treat as exception
                     exception = read_error
                     response_length = 0
@@ -214,7 +218,7 @@ class HttpxClient:
             response = e.response
             response_length = 0
             print(f"[ERROR] {request_name}: HTTP {e.response.status_code}")
-        except Exception as e:
+        except (httpx.HTTPError, httpx.StreamError, OSError) as e:
             exception = e
             response = None
             response_length = 0

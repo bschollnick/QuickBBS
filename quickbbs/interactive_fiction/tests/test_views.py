@@ -17,7 +17,7 @@ from unittest.mock import patch
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.template.loader import get_template
+from django.template.loader import get_template, render_to_string
 from django.test import Client, TestCase, override_settings
 from if_session.game_saves import QUICKSAVE_SLOT, SAVE_ENVELOPE_VERSION
 from if_session.session_state import SAVE_FORMAT_VERSION
@@ -226,6 +226,7 @@ class SaveLoadViewTests(TestCase):
         self.assertEqual(save_state.state, {"save_format_version": SAVE_FORMAT_VERSION + 1})
 
     def test_playing_a_current_game_from_a_newer_save_format_is_refused(self):
+        """A current game saved in a newer save format answers 409 and says it cannot be opened."""
         current_game = CurrentGame.objects.get(user=self.user, story=self.story)
         current_game.state = {"save_format_version": SAVE_FORMAT_VERSION + 1}
         current_game.save(update_fields=["state"])
@@ -254,6 +255,7 @@ class SlotNumberingViewTests(TestCase):
         self.client.get(f"/if/{self.story.slug}/", secure=True)
 
     def test_the_saves_table_numbers_slots_from_one(self):
+        """The saves table numbers its slots 1 to the slot limit, with no slot 0."""
         response = self.client.get(f"/if/{self.story.slug}/saves/", secure=True)
         body = response.content.decode()
         self.assertIn("<td>1</td>", body)
@@ -266,10 +268,12 @@ class SlotNumberingViewTests(TestCase):
         self.assertIn(f"/if/{self.story.slug}/saves/0/save/".encode(), response.content)
 
     def test_saving_slot_zero_reports_slot_one(self):
+        """Saving to stored slot 0 reports slot 1."""
         response = self.client.post(f"/if/{self.story.slug}/saves/0/save/", {"label": "First"}, secure=True)
         self.assertIn(b"Saved to slot 1.", response.content)
 
     def test_the_export_filename_uses_the_displayed_number(self):
+        """The exported file name uses the slot number the page shows."""
         self.client.post(f"/if/{self.story.slug}/saves/0/save/", {"label": "First"}, secure=True)
         response = self.client.get(f"/if/{self.story.slug}/saves/0/export/", secure=True)
         self.assertIn("slot1.json", response["Content-Disposition"])
@@ -294,6 +298,7 @@ class SlotNumberingViewTests(TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_the_import_form_offers_the_displayed_range(self):
+        """The import form's slot field accepts 1 to the slot limit."""
         response = self.client.get(f"/if/{self.story.slug}/saves/", secure=True)
         body = response.content.decode()
         self.assertIn('min="1"', body)
@@ -324,17 +329,20 @@ class LoadResponseShapeTests(TestCase):
         self.client.post(f"/if/{self.story.slug}/saves/0/save/", {"label": "Saved"}, secure=True)
 
     def test_a_plain_post_redirects_to_the_game(self):
+        """Loading a slot without htmx redirects to the play page."""
         response = self.client.post(f"/if/{self.story.slug}/saves/0/load/", secure=True)
 
         self.assertRedirects(response, f"/if/{self.story.slug}/", fetch_redirect_response=False)
 
     def test_an_htmx_post_answers_the_content_fragment(self):
+        """Loading a slot with htmx answers the content fragment, not a full page."""
         response = self.client.post(f"/if/{self.story.slug}/saves/0/load/", secure=True, HTTP_HX_REQUEST="true")
 
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(b"<html", response.content.lower())
 
     def test_a_plain_quickload_redirects_too(self):
+        """Quickloading without htmx redirects to the play page."""
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
 
         response = self.client.post(f"/if/{self.story.slug}/saves/quickload/", secure=True)
@@ -356,20 +364,24 @@ class DeleteSaveViewTests(TestCase):
         self.client.post(f"/if/{self.story.slug}/saves/0/save/", {"label": "Doomed"}, secure=True)
 
     def test_delete_empties_the_slot(self):
+        """Deleting a slot removes its row."""
         response = self.client.post(f"/if/{self.story.slug}/saves/0/delete/", secure=True)
         self.assertEqual(response.status_code, 302)
         self.assertFalse(SaveState.objects.filter(user=self.user, story=self.story, slot=0).exists())
 
     def test_deleting_an_empty_slot_is_not_an_error(self):
+        """Deleting an empty slot still redirects."""
         response = self.client.post(f"/if/{self.story.slug}/saves/3/delete/", secure=True)
         self.assertEqual(response.status_code, 302)
 
     def test_delete_leaves_the_other_slots_alone(self):
+        """Deleting one slot keeps the other slots."""
         self.client.post(f"/if/{self.story.slug}/saves/1/save/", {"label": "Keep"}, secure=True)
         self.client.post(f"/if/{self.story.slug}/saves/0/delete/", secure=True)
         self.assertTrue(SaveState.objects.filter(user=self.user, story=self.story, slot=1).exists())
 
     def test_an_out_of_range_slot_is_refused(self):
+        """A slot number beyond the limit answers 400."""
         response = self.client.post(f"/if/{self.story.slug}/saves/99/delete/", secure=True)
         self.assertEqual(response.status_code, 400)
 
@@ -390,10 +402,12 @@ class DeleteSaveViewTests(TestCase):
         self.assertIn("Ben&#39;s save", body)
 
     def test_delete_requires_post(self):
+        """Delete answers 405 to a GET."""
         response = self.client.get(f"/if/{self.story.slug}/saves/0/delete/", secure=True)
         self.assertEqual(response.status_code, 405)
 
     def test_another_users_save_is_untouched(self):
+        """Another user's delete leaves this user's save in place."""
         intruder = get_user_model().objects.create_user(username="intruder_del", password="pw")
         self.client.force_login(intruder)
         self.client.post(f"/if/{self.story.slug}/saves/0/delete/", secure=True)
@@ -413,6 +427,7 @@ class QuicksaveViewTests(TestCase):
         self.client.get(f"/if/{self.story.slug}/", secure=True)
 
     def test_quicksave_writes_the_reserved_slot(self):
+        """Quicksave writes the reserved quicksave slot."""
         response = self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         self.assertEqual(response.status_code, 200)
         self.assertTrue(SaveState.objects.filter(user=self.user, story=self.story, slot=QUICKSAVE_SLOT).exists())
@@ -431,6 +446,7 @@ class QuicksaveViewTests(TestCase):
         self.assertNotIn(b"<html", response.content.lower())
 
     def test_quicksave_does_not_touch_a_numbered_slot(self):
+        """Quicksave leaves numbered slots unchanged."""
         self.client.post(f"/if/{self.story.slug}/saves/0/save/", {"label": "Mine"}, secure=True)
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         self.assertEqual(SaveState.objects.get(user=self.user, story=self.story, slot=0).label, "Mine")
@@ -442,11 +458,13 @@ class QuicksaveViewTests(TestCase):
         self.assertNotIn(b"Quicksave", response.content)
 
     def test_a_second_quicksave_replaces_the_first(self):
+        """A second quicksave replaces the first, leaving one row."""
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         self.assertEqual(SaveState.objects.filter(user=self.user, story=self.story, slot=QUICKSAVE_SLOT).count(), 1)
 
     def test_quickload_restores_the_quicksaved_turn(self):
+        """Quickload restores the state saved by the quicksave and redirects."""
         current_game = CurrentGame.objects.get(user=self.user, story=self.story)
         self.client.post(f"/if/{self.story.slug}/play/", {"choice": 0, "turn_count": current_game.turn_count}, secure=True)
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
@@ -462,22 +480,27 @@ class QuicksaveViewTests(TestCase):
         self.assertEqual(current_game.state, quicksaved_state)
 
     def test_quickloading_leaves_the_quicksave_in_place(self):
+        """Quickloading keeps the quicksave row unchanged."""
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         before = SaveState.objects.get(user=self.user, story=self.story, slot=QUICKSAVE_SLOT).state
         self.client.post(f"/if/{self.story.slug}/saves/quickload/", secure=True)
         self.assertEqual(SaveState.objects.get(user=self.user, story=self.story, slot=QUICKSAVE_SLOT).state, before)
 
     def test_quickload_with_no_quicksave_is_a_404(self):
+        """Quickload with no quicksave answers 404."""
         response = self.client.post(f"/if/{self.story.slug}/saves/quickload/", secure=True)
         self.assertEqual(response.status_code, 404)
 
     def test_quicksave_requires_post(self):
+        """Quicksave answers 405 to a GET."""
         self.assertEqual(self.client.get(f"/if/{self.story.slug}/saves/quicksave/", secure=True).status_code, 405)
 
     def test_quickload_requires_post(self):
+        """Quickload answers 405 to a GET."""
         self.assertEqual(self.client.get(f"/if/{self.story.slug}/saves/quickload/", secure=True).status_code, 405)
 
     def test_another_users_quicksave_is_not_loadable(self):
+        """Another user cannot quickload this user's quicksave; it answers 404."""
         self.client.post(f"/if/{self.story.slug}/saves/quicksave/", secure=True)
         intruder = get_user_model().objects.create_user(username="intruder_quick", password="pw")
         self.client.force_login(intruder)
@@ -614,9 +637,7 @@ class ExportImportViewTests(TestCase):
 
     def test_import_rejects_oversized_upload(self):
         """An upload larger than MAX_SAVE_FILE_UPLOAD_BYTES is rejected
-        before attempting to parse it, per the plan's design."""
-        from django.test import override_settings
-
+        before attempting to parse it."""
         oversized = SimpleUploadedFile("save.json", b"{}" + b" " * 1000, content_type="application/json")
         with override_settings(MAX_SAVE_FILE_UPLOAD_BYTES=10):
             response = self.client.post(f"/if/{self.story.slug}/saves/import/", {"slot": 2, "save_file": oversized}, secure=True)
@@ -804,6 +825,7 @@ class StoryCoverViewTests(AlbumsRootTestCase):
         self.client.force_login(self.owner)
 
     def test_a_story_with_no_cover_is_404(self):
+        """A story with no cover thumbnail answers 404 for its cover."""
         response = self.client.get(f"/if/{self.story.slug}/cover/", secure=True)
         self.assertEqual(response.status_code, 404)
 
@@ -815,6 +837,7 @@ class StoryCoverViewTests(AlbumsRootTestCase):
         self.story.save(update_fields=["cover_thumbnail"])
 
     def test_a_cached_cover_is_served_as_jpeg(self):
+        """A stored cover thumbnail is served as a JPEG."""
         self._give_it_a_cover()
         response = self.client.get(f"/if/{self.story.slug}/cover/", secure=True)
         self.assertEqual(response.status_code, 200)
@@ -830,6 +853,7 @@ class StoryCoverViewTests(AlbumsRootTestCase):
         opened.assert_not_called()
 
     def test_the_library_grid_marks_a_story_that_has_one(self):
+        """The library grid links the cover of a public story that has one."""
         self._give_it_a_cover()
         self.story.is_public = True
         self.story.save(update_fields=["is_public"])
@@ -856,7 +880,7 @@ class PlayViewImageTagTests(AlbumsRootTestCase):
         still plays, just without pictures."""
         response = self.client.get(f"/if/{self.story.slug}/", secure=True)
         self.assertEqual(response.status_code, 200)
-        self.assertNotIn(b"if-story-images", response.content)
+        self.assertNotIn(b'class="if-story-image"', response.content)
 
 
 class LibraryPlayStatusTests(TestCase):
@@ -895,6 +919,26 @@ class LibraryPlayStatusTests(TestCase):
         response = self.client.get("/if/", secure=True)
         self.assertIn(b"Finished", response.content)
         self.assertNotIn(b"Continue", response.content)
+
+
+class LibraryVisibilityTests(TestCase):
+    """GET /if/ lists the stories `user_can_access()` admits."""
+
+    def setUp(self):
+        """A private story owned by a librarian account."""
+        self.client = Client()
+        librarian = get_user_model().objects.create_user(username="librarian", password="pw")
+        Story.objects.create(owner=librarian, title="Private Ingested Story", slug="private-ingested", compiled_json=_load_compiled_json())
+
+    def test_a_superuser_sees_another_owners_private_story(self):
+        """A superuser may play every story, so the library lists it."""
+        self.client.force_login(get_user_model().objects.create_superuser(username="admin", password="pw"))
+        self.assertIn(b"Private Ingested Story", self.client.get("/if/", secure=True).content)
+
+    def test_another_user_does_not_see_it(self):
+        """A signed-in user with no grant does not see a private story."""
+        self.client.force_login(get_user_model().objects.create_user(username="reader", password="pw"))
+        self.assertNotIn(b"Private Ingested Story", self.client.get("/if/", secure=True).content)
 
 
 class LibraryPaginationTests(TestCase):
@@ -1294,6 +1338,7 @@ PLAY_LAYOUT: three_column
         self.assertEqual(engine_state, {})
 
     def test_a_command_the_panel_does_not_offer_is_silent(self):
+        """A command the panel does not offer returns an empty message."""
         engine_state: dict = {}
         self.assertEqual(game_panel_command(self.story, engine_state, {}, "detonate", "clock"), "")
 
@@ -1357,6 +1402,30 @@ PLAY_LAYOUT: three_column
         )
         self.assertIn(f'hx-post="/if/{self.story.slug}/undo/"'.encode(), response.content)
 
+    def test_a_command_is_refused_once_the_story_has_ended(self):
+        """A finished story (done, no choices) answers 400 and runs nothing."""
+        self.client.force_login(self.user)
+        self.client.get(f"/if/{self.story.slug}/", secure=True)
+        current_game = CurrentGame.objects.get(user=self.user, story=self.story)
+        current_game.state["done"] = True
+        current_game.state["current_choices"] = []
+        current_game.save(update_fields=["state"])
+        response = self.client.post(f"/if/{self.story.slug}/panel-command/advance/clock/", {"turn_count": current_game.turn_count}, secure=True)
+        self.assertEqual(response.status_code, 400)
+        current_game.refresh_from_db()
+        self.assertEqual(current_game.state.get("engine_state", {}).get("scheduling", {}).get("clock", 0), 0)
+
+    def test_the_end_of_the_story_disables_the_command_button(self):
+        """The command button is drawn disabled on a finished story."""
+        section = {"heading": "Kit", "rows": [{"label": "clock", "actions": [{"id": "advance", "item": "clock", "kind": "command"}]}]}
+
+        def render(done: bool) -> str:
+            context = {"story": self.story, "turn_count": 3, "panel_sections": [section], "panel_slots": [], "done": done}
+            return render_to_string("interactive_fiction/play_panel.jinja", context, using="Jinja2")
+
+        self.assertNotIn("disabled", render(done=False))
+        self.assertIn("disabled", render(done=True))
+
     def test_a_command_can_be_undone(self):
         """The undo snapshot play_panel_command takes means play_undo can
         restore engine_state to what it held before the command ran."""
@@ -1408,10 +1477,12 @@ class PlayLayoutTests(AlbumsRootTestCase):
         )
 
     def test_a_game_gets_the_layout_its_manifest_names(self):
+        """A manifest's `PLAY_LAYOUT` selects that layout."""
         story = self._make_game("threecol", "MAIN_STORY_FILE: story.inkj\nPLAY_LAYOUT: three_column\n")
         self.assertEqual(play_layout_for(story), PLAY_LAYOUTS["three_column"])
 
     def test_a_game_naming_no_layout_gets_the_default(self):
+        """A manifest with no `PLAY_LAYOUT` gets the default layout."""
         story = self._make_game("plainmanifest", "MAIN_STORY_FILE: story.inkj\n")
         self.assertEqual(play_layout_for(story), PLAY_LAYOUTS[DEFAULT_PLAY_LAYOUT])
 
@@ -1434,6 +1505,7 @@ class PlayLayoutTests(AlbumsRootTestCase):
         self.assertEqual(play_layout_for(story), PLAY_LAYOUTS[DEFAULT_PLAY_LAYOUT])
 
     def test_a_non_string_layout_is_ignored(self):
+        """A `PLAY_LAYOUT` that is not a string gets the default layout."""
         story = self._make_game("weird", "MAIN_STORY_FILE: story.inkj\nPLAY_LAYOUT: 3\n")
         self.assertEqual(play_layout_for(story), PLAY_LAYOUTS[DEFAULT_PLAY_LAYOUT])
 

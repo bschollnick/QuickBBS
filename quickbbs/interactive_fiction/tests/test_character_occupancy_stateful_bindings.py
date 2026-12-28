@@ -21,7 +21,6 @@ from pathlib import Path as FilePath
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from if_session import session_state
-
 from ink_engine.engine import InkRuntimeState, load_story_root
 from ink_engine.engine_plugins import location_graph
 from ink_engine.engine_plugins.character_occupancy import (
@@ -30,6 +29,7 @@ from ink_engine.engine_plugins.character_occupancy import (
     UnknownLocationError,
 )
 from ink_engine.engine_plugins.location_graph import LocationGraph
+
 from interactive_fiction.engine_services import bindings_for
 from interactive_fiction.models import EngineAPI, Story
 from interactive_fiction.views import (

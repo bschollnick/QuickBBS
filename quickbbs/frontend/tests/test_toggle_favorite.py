@@ -13,7 +13,9 @@ import pytest
 from django.test import Client, TestCase
 
 from frontend.tests.test_views import ViewSmokeTestBase
-from quickbbs.models import Favorite
+from quickbbs.directoryindex import directoryindex_cache
+from quickbbs.fileindex import fileindex_cache
+from quickbbs.models import DirectoryIndex, Favorite, FileIndex
 
 pytestmark = pytest.mark.web
 
@@ -157,3 +159,47 @@ class TestFavoritesPage(ViewSmokeTestBase):
         response = client.get("/favorites/", secure=True)
         assert response.status_code == 302
         assert "/accounts/login" in response["Location"]
+
+
+class TestFavoriteSurvivesReindex(ViewSmokeTestBase):
+    """A favorite outlives the index row it points at and returns with it."""
+
+    def _reinsert(self, row: FileIndex | DirectoryIndex) -> None:
+        """Insert a copy of a deleted index row under a new primary key."""
+        row.pk = None
+        row._state.adding = True  # pylint: disable=protected-access
+        row.save()
+        fileindex_cache.clear()
+        directoryindex_cache.clear()
+
+    def test_file_favorite_returns_after_reindex(self):
+        """Deleting a file row hides its favorite; re-indexing restores it."""
+        entry = FileIndex.objects.get(pk=self.file_obj.pk)
+        old_pk = entry.pk
+        Favorite.toggle(self.user, file_sha256=entry.unique_sha256)
+
+        FileIndex.objects.filter(pk=old_pk).delete()
+        assert Favorite.objects.filter(user=self.user).count() == 1
+        assert not Favorite.for_user(self.user)[1].exists()
+
+        self._reinsert(entry)
+        assert entry.pk != old_pk
+        assert list(Favorite.for_user(self.user)[1]) == [entry]
+        annotated = Favorite.annotate_is_favorited(FileIndex.objects.filter(pk=entry.pk), self.user, target_field="file")
+        assert annotated.get().is_favorited
+
+    def test_directory_favorite_returns_after_reindex(self):
+        """Deleting a directory row hides its favorite; re-indexing restores it."""
+        entry = DirectoryIndex.objects.get(pk=self.dir_obj.pk)
+        old_pk = entry.pk
+        Favorite.toggle(self.user, dir_sha256=entry.dir_fqpn_sha256)
+
+        DirectoryIndex.objects.filter(pk=old_pk).delete()
+        assert Favorite.objects.filter(user=self.user).count() == 1
+        assert not Favorite.for_user(self.user)[0].exists()
+
+        self._reinsert(entry)
+        assert entry.pk != old_pk
+        assert list(Favorite.for_user(self.user)[0]) == [entry]
+        annotated = Favorite.annotate_is_favorited(DirectoryIndex.objects.filter(pk=entry.pk), self.user, target_field="directory")
+        assert annotated.get().is_favorited

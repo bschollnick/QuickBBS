@@ -7,7 +7,8 @@ import os
 import pytest
 
 from frontend.tests.test_views import ViewSmokeTestBase
-from quickbbs.models import DirectoryIndex
+from quickbbs.fileindex import clear_fileindex_caches
+from quickbbs.models import DirectoryIndex, FileIndex
 
 pytestmark = pytest.mark.web
 
@@ -40,3 +41,24 @@ class TestThumbnailEdgeCases(ViewSmokeTestBase):
         assert empty_dir is not None
         response = self.get(f"/thumbnail_directory/{empty_dir.dir_fqpn_sha256}")
         assert response.status_code == 200
+
+
+class TestThumbnailCaching(ViewSmokeTestBase):
+    """A browser that has the current thumbnail is not sent it again."""
+
+    def test_an_unchanged_thumbnail_is_not_sent_again(self) -> None:
+        """File and directory thumbnails are identified by the file's unique SHA256."""
+        etag = f'"{self.file_obj.unique_sha256}"'
+        for path in (f"/thumbnail_file/{self.file_obj.file_sha256}", f"/thumbnail_directory/{self.dir_obj.dir_fqpn_sha256}"):
+            with self.subTest(path=path):
+                assert self.get(path)["ETag"] == etag
+                assert self.get(path, HTTP_IF_NONE_MATCH=etag).status_code == 304
+                assert self.get(path, HTTP_IF_NONE_MATCH='"another-file"').status_code == 200
+
+    def test_a_filetype_icon_has_no_etag(self) -> None:
+        """The icon is replaced as soon as the file has a thumbnail."""
+        FileIndex.objects.filter(pk=self.file_obj.pk).update(is_generic_icon=True)
+        clear_fileindex_caches()
+        response = self.get(f"/thumbnail_file/{self.file_obj.file_sha256}")
+        assert response.status_code == 200
+        assert not response.has_header("ETag")

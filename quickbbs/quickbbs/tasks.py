@@ -186,7 +186,7 @@ def generate_missing_thumbnails(
         elapsed = time.monotonic() - start_time
         rate = newly_processed / elapsed if elapsed > 0 else float("inf")
         logger.info(
-            "Successfully processed %d new thumbnails, bulk-updated %d records (%d already existed) " "in %.2fs (%.1f thumbnails/sec)",
+            "Successfully processed %d new thumbnails, bulk-updated %d records (%d already existed) in %.2fs (%.1f thumbnails/sec)",
             newly_processed,
             len(thumbnails_to_update),
             len(existing_shas),
@@ -229,7 +229,7 @@ def get_vacuum_candidates(
             relname AS table_name,
             n_live_tup,
             n_dead_tup,
-            ROUND((n_dead_tup::numeric / NULLIF(n_live_tup, 0)), 4) AS dead_ratio,
+            ROUND((n_dead_tup::numeric / NULLIF(n_live_tup, 0)), 4)::float8 AS dead_ratio,
             last_autovacuum::text,
             last_vacuum::text
         FROM pg_stat_user_tables
@@ -499,9 +499,7 @@ def reconcile_cache_statistics_rows() -> list[str]:
     """
     # Deferred import to avoid circular dependency:
     # cache_watcher.models → quickbbs.cache_registry → (indirectly) tasks
-    from cache_watcher.models import (
-        CacheStatisticsTracking,  # pylint: disable=import-outside-toplevel
-    )
+    from cache_watcher.models import CacheStatisticsTracking  # pylint: disable=import-outside-toplevel
 
     live_names = {cache.name for cache in _collect_monitored_caches()}
     if not live_names:
@@ -557,9 +555,7 @@ def snapshot_cache_statistics() -> dict[str, dict[str, int | float | str]]:
 
     # Deferred import to avoid circular dependency:
     # cache_watcher.models → quickbbs.cache_registry → (indirectly) tasks
-    from cache_watcher.models import (
-        CacheStatisticsTracking,  # pylint: disable=import-outside-toplevel
-    )
+    from cache_watcher.models import CacheStatisticsTracking  # pylint: disable=import-outside-toplevel
 
     caches = _collect_monitored_caches()
     if not caches:

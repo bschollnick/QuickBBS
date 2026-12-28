@@ -60,7 +60,7 @@ def make_finder_alias(target: Path, alias_path: Path, label: int | None = None) 
         None,
         None,
     )
-    if error is not None:
+    if bookmark is None:
         raise AliasCreationError(f"Failed to create bookmark for {target}: {error}")
 
     alias_url = NSURL.fileURLWithPath_(str(alias_path))
@@ -69,9 +69,28 @@ def make_finder_alias(target: Path, alias_path: Path, label: int | None = None) 
         raise AliasCreationError(f"Failed to write alias at {alias_path}: {error}")
 
     if label is not None:
-        ok, error = alias_url.setResourceValue_forKey_error_(label, "NSURLLabelNumberKey", None)
-        if not ok:
-            raise AliasCreationError(f"Failed to set label on {alias_path}: {error}")
+        set_finder_label(alias_path, label)
+
+
+def set_finder_label(path: Path, label: int) -> None:
+    """Set the Finder label color of a file or directory.
+
+    Args:
+        path: The file or directory to label.
+        label: Finder label color number, as listed in ``FINDER_LABELS``.
+
+    Raises:
+        AliasCreationError: If the label cannot be set.
+    """
+    ok, error = NSURL.fileURLWithPath_(str(path)).setResourceValue_forKey_error_(label, "NSURLLabelNumberKey", None)
+    if not ok:
+        raise AliasCreationError(f"Failed to set label on {path}: {error}")
+
+
+def finder_label(path: Path) -> int:
+    """Return the Finder label color number of a file, 0 when it has none."""
+    ok, label, _ = NSURL.fileURLWithPath_(str(path)).getResourceValue_forKey_error_(None, "NSURLLabelNumberKey", None)
+    return int(label) if ok and label is not None else 0
 
 
 def create_bidirectional_aliases(dir_a: Path, dir_b: Path, label: int | None = None) -> tuple[Path, Path]:

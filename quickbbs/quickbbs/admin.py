@@ -225,9 +225,9 @@ admin.site.register(Owners)
 class AdminFavorite(admin.ModelAdmin):
     """Admin configuration for Favorite (per-user file/directory favorites)."""
 
-    list_display = ("id", "user", "file", "directory", "created")
+    list_display = ("id", "user", "file_unique_sha256", "dir_fqpn_sha256", "created")
     list_filter = ["user"]
-    search_fields = ["user__username", "file__name", "directory__fqpndirectory"]
+    search_fields = ["user__username", "file_unique_sha256", "dir_fqpn_sha256"]
     readonly_fields = ("created",)
 
 

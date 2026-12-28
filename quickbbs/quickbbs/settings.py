@@ -1,11 +1,12 @@
 """Django settings for the quickbbs project.
 
 Site-specific constants (paths, feature toggles, per-deployment values) live in
-quickbbs_settings.py and are re-exported here by an explicit import list; a
-constant missing from that list is not a Django setting; secrets
+quickbbs_settings.py and are re-exported here by a star import, which skips
+names with a leading underscore; secrets
 (credentials, keys, allowed hosts) live in secrets.py and are imported explicitly.
 """
 
+import contextlib
 import logging
 import logging.handlers
 import os
@@ -20,106 +21,10 @@ from django_htmx.jinja import django_htmx_script, htmx_script
 
 from quickbbs import __version__ as QUICKBBS_VERSION
 
-# Every name here is a Django setting this module must expose. The import
-# is the re-export: Django reads them off this module, not the other one.
-# pylint reads each as unused because nothing here uses it by name.
-from quickbbs.quickbbs_settings import (  # pylint: disable=unused-import
-    _DIRECTORY_COVER_QUERIES,
-    ALBUMS_PATH,
-    ALIAS_CACHE_SIZE,
-    ALIAS_MAPPING,
-    ALL_FILES_SHAS_CACHE_SIZE,
-    ALL_SUPPORTED_FILETYPES,
-    ARCHIVE_FILE_TYPES,
-    ARCHIVE_ITEMS_PER_PAGE,
-    AUDIO_FILE_TYPES,
-    BATCH_SIZES,
-    BOOK_FILE_TYPES,
-    BREADCRUMBS_CACHE_SIZE,
-    CACHE_MONITORING,
-    CORE_IMAGE_QUALITY,
-    DEFAULT_SORT_ORDER,
-    DIR_COUNTS_CACHE_SIZE,
-    DIRECTORY_COVER_NAMES,
-    DIRECTORY_SHA_CACHE_SIZE,
-    DIRECTORY_SYNC_BATCH_SIZE,
-    DIRECTORY_SYNC_CHUNK_SIZE,
-    DIRECTORYINDEX_CACHE_SIZE,
-    DISTINCT_FILES_CACHE_SIZE,
-    ENCODING_CACHE_SIZE,
-    ENCODING_DETECT_READ_SIZE,
-    EVENT_PROCESSING_DELAY,
-    EXTENSIONS_TO_IGNORE,
-    FILE_COUNTS_CACHE_SIZE,
-    FILEINDEX_CACHE_SIZE,
-    FILEINDEX_DOWNLOAD_CACHE_SIZE,
-    FILES_TO_IGNORE,
-    FTYPES,
-    GALLERY_ITEMS_PER_PAGE,
-    GET_VIEW_URL_CACHE_SIZE,
-    GRAPHIC_FILE_TYPES,
-    HTML_FILE_TYPES,
-    HTTP_CACHE_MAX_AGE,
-    ICONS_PATH,
-    IF_LIBRARY_ITEMS_PER_PAGE,
-    IF_SCAN_DEFAULT_OWNER,
-    IGNORE_DOT_FILES,
-    IMAGE_SIZE,
-    ITEM_VIEW_THUMBNAIL_BATCH_LIMIT,
-    LAYOUT_MANAGER_CACHE_SIZE,
-    LINK_FILE_TYPES,
-    MAC_OPTIMIZATION_WHITECHECK,
-    MACINTOSH_OPTIMIZATIONS,
-    MARKDOWN_FILE_TYPES,
-    MAX_DIRECTORY_DEPTH,
-    MAX_SAVE_FILE_UPLOAD_BYTES,
-    MAX_SAVE_SLOTS_PER_STORY,
-    MAX_SEARCH_RESULTS,
-    MAX_STORY_IMAGE_UPLOAD_BYTES,
-    MAX_STORY_UPLOAD_BYTES,
-    MAX_TEXT_FILE_DISPLAY_SIZE,
-    MAX_TRANSCRIPT_TURNS,
-    MOVIE_FILE_TYPES,
-    NORMALIZED_PATHS_CACHE_SIZE,
-    NORMALIZED_STRINGS_CACHE_SIZE,
-    PDF_FILE_TYPES,
-    PDF_ZOOM_CACHE_SIZE,
-    PDFKIT_SCALE_CACHE_SIZE,
-    PIL_IMAGE_QUALITY,
-    PIL_LOAD_TRUNCATED_IMAGES,
-    PIL_MAX_IMAGE_PIXELS,
-    QUICKBBS_REQUIRE_LOGIN,
-    RAR_FILE_TYPES,
-    REGISTRATION_OPEN,
-    RESOURCES_PATH,
-    SEARCH_ITEMS_PER_PAGE,
-    SERVER_IP,
-    SERVER_PATH,
-    SERVER_PORT,
-    SHA256_MAX_WORKERS,
-    SHA256_PARALLEL_THRESHOLD,
-    SIBLING_DIRS_CACHE_SIZE,
-    SITE_HEADER_IMAGE_SETTINGS,
-    SITE_NAME,
-    SMALL_THUMBNAIL_SAFEGUARD_SIZE,
-    SNAPSHOT_MIN_INTERVAL,
-    STATIC_ASSET_CACHE_MAX_AGE,
-    STORY_COVER_THUMB_SIZE,
-    STORY_IMAGE_CONTENT_TYPES,
-    SUPPORTED_INK_VERSIONS,
-    TASK_RETAIN_DAYS,
-    TEXT_FILE_TYPES,
-    THUMBNAIL_BATCH_LIMIT,
-    THUMBNAIL_ENQUEUE_DEBOUNCE_SIZE,
-    THUMBNAIL_ENQUEUE_DEBOUNCE_TTL,
-    USER_PREF_CACHE_SIZE,
-    USER_PREF_CACHE_TTL,
-    VACUUM_DEAD_RATIO_THRESHOLD,
-    VACUUM_MIN_LIVE_ROWS,
-    WATCHDOG_RESTART_INTERVAL,
-    WEBPATHS_CACHE_SIZE,
-    ZIP_FILE_TYPES,
-)
+# The import is the re-export: Django reads settings off this module, so
+# every constant in quickbbs_settings.py has to be a name here.
+# Remove the disable if the two settings modules are ever merged.
+from quickbbs.quickbbs_settings import *  # pylint: disable=wildcard-import,unused-wildcard-import
 
 #
 #   Debug, enables the debugging mode
@@ -135,26 +40,23 @@ print(f"* Debug-toolbar is {DEBUG_TOOLBAR}")
 
 
 class SafeTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
-    """TimedRotatingFileHandler that handles race conditions in multi-process environments."""
+    """TimedRotatingFileHandler for a log file that several processes rotate."""
 
     def doRollover(self) -> None:
-        """Perform rollover with race condition protection."""
-        # Ensure the log file exists before attempting rotation
-        if not os.path.exists(self.baseFilename):
-            # If the file doesn't exist, just create a new one
-            if self.stream:
-                self.stream.close()
-                self.stream = None
-            self.stream = self._open()
-            return
+        """Rotate the log file, then log to a newly opened `baseFilename`.
 
-        try:
+        Another process may already have renamed or removed the file. The
+        stream is closed first because the standard library returns early,
+        keeping the stream open on the renamed file, when the dated file
+        exists (logging/handlers.py, TimedRotatingFileHandler.doRollover).
+        """
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        # Another process may rename the file first.
+        with contextlib.suppress(FileNotFoundError):
             super().doRollover()
-        except FileNotFoundError:
-            # If another process already rotated the file, just create a new one
-            if self.stream:
-                self.stream.close()
-                self.stream = None
+        if self.stream is None:
             self.stream = self._open()
 
 
@@ -209,7 +111,7 @@ def configure_pil() -> None:
 
 SECURE_SSL_REDIRECT = True
 
-# ALBUMS_PATH is imported from quickbbs_settings.py by the import list above.
+# ALBUMS_PATH is imported from quickbbs_settings.py by the star import above.
 AUTORELOAD_IGNORE_PATHS = [
     os.path.join(ALBUMS_PATH, "Albums"),
 ]
@@ -317,6 +219,9 @@ INSTALLED_APPS += [
 ]
 
 SITE_ID = 1
+
+# django-extensions reads this when `runserver_plus` is given no address.
+RUNSERVERPLUS_SERVER_ADDRESS_PORT = f"{SERVER_IP}:{SERVER_PORT}"
 
 SESSION_ENGINE = "django.contrib.sessions.backends.cached_db"
 SESSION_CACHE_ALIAS = "sessions"
@@ -534,6 +439,7 @@ STATICFILES_DIRS: list[str] = []
 # Using default StaticFilesStorage (ManifestStaticFilesStorage caused manifest issues)
 
 ACCOUNT_AUTHENTICATED_LOGIN_REDIRECTS = True
+ACCOUNT_SIGNUP_ENABLED = REGISTRATION_OPEN
 ACCOUNT_LOGOUT_REDIRECT_URL = "/albums"
 ACCOUNT_SESSION_REMEMBER = True  # Always persist sessions; don't rely on "Remember me" checkbox
 LOGIN_URL = "/accounts/login/"
@@ -616,11 +522,21 @@ if DEBUG_TOOLBAR:
     ]
 
 # Django-dbbackup settings
-DBBACKUP_STORAGE = "django.core.files.storage.FileSystemStorage"
-DBBACKUP_STORAGE_OPTIONS = {
-    "location": os.path.join(BASE_DIR.parent, "backups", "database"),
+DBBACKUP_DIRECTORY = os.path.join(BASE_DIR.parent, "backups", "database")
+# django-dbbackup writes the whole dump to a temporary file before storing it.
+# This keeps that file off the startup disk. The directory must already exist.
+DBBACKUP_TMP_DIR = DBBACKUP_DIRECTORY
+# Defining STORAGES replaces Django's default value, so "default" and
+# "staticfiles" repeat the entries from django/conf/global_settings.py.
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    "dbbackup": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+        "OPTIONS": {"location": DBBACKUP_DIRECTORY},
+    },
 }
-DBBACKUP_CLEANUP_KEEP = 5  # Keep 30 most recent backups
+DBBACKUP_CLEANUP_KEEP = 5  # Keep 5 most recent backups
 DBBACKUP_CLEANUP_KEEP_MEDIA = 30  # Keep 30 most recent media backups
 DBBACKUP_FILENAME_TEMPLATE = "quickbbs-{datetime}.{extension}"
 DBBACKUP_MEDIA_FILENAME_TEMPLATE = "quickbbs-media-{datetime}.{extension}"
@@ -748,8 +664,8 @@ LOGGING = {
             "level": "DEBUG",
             "propagate": False,
         },
-        # Diagnostic: every Favorite deletion (direct or DB_CASCADE from its
-        # user/file/directory being deleted) with a captured call stack.
+        # Diagnostic: every Favorite deleted through the ORM, with a captured
+        # call stack.
         # See quickbbs/favorite_delete_logging.py.
         "quickbbs.favorite_deletes": {
             "handlers": ["rotating_file", "error_file", "console"],

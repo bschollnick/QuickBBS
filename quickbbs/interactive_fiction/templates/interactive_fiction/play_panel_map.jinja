@@ -1,0 +1,48 @@
+{#
+  A map section: a panel section whose layout is "map". The contract is
+  documented once, in ink_engine/game_panel.py; the desktop player's
+  renderMapSection (if_player shell/app.js) draws the same thing.
+
+  The section is drawn as one SVG: the dashed outside roads, each street as
+  a path with its name along it (an unfound street is grey and unnamed), then
+  each building as its picture in a box with a connector line from its
+  street, and the player's marker. A building's `image_url` is filled by
+  ink_engine.game_panel.fill_map_sections.
+#}
+{#- A clickable item posts its panel command as a row action does (play_panel_section.jinja), with the turn_count guard. -#}
+{% macro click_attributes(command) -%}
+hx-post="/if/{{ story.slug }}/panel-command/{{ command.id }}/{{ command.item }}/" hx-trigger="click" hx-target="this" hx-swap="none" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}' hx-vals='{"turn_count": {{ turn_count }}}'
+{%- endmacro %}
+{% macro hexagram_mark(item, image_url) -%}
+{% if item.hexagram and image_url %}<image class="if-map-hexagram" href="{{ image_url }}" x="{{ item.hexagram.x }}" y="{{ item.hexagram.y }}" width="{{ item.hexagram.size }}" height="{{ item.hexagram.size }}"/>{% endif %}
+{%- endmacro %}
+<div class="if-panel-section if-map-section">
+  {% if section.heading %}<h3 class="if-panel-heading">{{ section.heading }}</h3>{% endif %}
+  <svg class="if-map-svg" viewBox="{{ section.viewbox }}" role="img" aria-label="{{ section.heading }}">
+    {% for path in section.outside_paths %}
+    <path class="if-map-street if-map-dashed" d="{{ path }}" stroke="#b3b3b3"/>
+    {% endfor %}
+    {% for street in section.streets %}
+    <path id="if-map-street-{{ loop.index }}" class="if-map-street{% if street.dashed %} if-map-dashed{% endif %}" d="{{ street.path }}" stroke="{{ street.color }}"/>
+    {% if street.known and street.label %}
+    <text class="if-map-street-label{% if street.command %} if-map-click{% endif %}" dx="{{ street.label_start }}" dy="{{ street.label_offset }}" fill="{{ street.color }}"{% if street.command %} {{ click_attributes(street.command) }}{% endif %}><textPath href="#if-map-street-{{ loop.index }}">{{ street.label }}</textPath></text>
+    {% endif %}
+    {{ hexagram_mark(street, section.hexagram_image_url) }}
+    {% endfor %}
+    {% for building in section.buildings %}
+    {% for anchor in building.anchors %}
+    <line class="if-map-connector" x1="{{ anchor.x }}" y1="{{ anchor.y }}" x2="{{ building.x + building.width / 2 }}" y2="{{ building.y + building.height / 2 }}" stroke="{{ anchor.color }}"/>
+    <path class="if-map-anchor" transform="translate({{ anchor.x - 3 }},{{ anchor.y - 3 }})" d="m3,0 L6,3 L3,6 L0,3 Z" stroke="{{ anchor.color }}"/>
+    {% endfor %}
+    <g{% if building.command %} class="if-map-click" {{ click_attributes(building.command) }}{% endif %}>
+    <image href="{{ building.image_url }}" x="{{ building.x }}" y="{{ building.y }}" width="{{ building.width }}" height="{{ building.height }}"><title>{{ building.label }}</title></image>
+    {% if building.outlined %}<rect class="if-map-outline" x="{{ building.x }}" y="{{ building.y }}" width="{{ building.width }}" height="{{ building.height }}"/>{% endif %}
+    <text class="if-map-building-label" x="{{ building.x }}" y="{{ building.y + building.height }}">{{ building.label }}</text>
+    {{ hexagram_mark(building, section.hexagram_image_url) }}
+    </g>
+    {% endfor %}
+    {% if section.here %}
+    <circle class="if-map-here" cx="{{ section.here.x + 30 }}" cy="{{ section.here.y + 30 }}" r="12"><title>{{ section.here.label }}</title></circle>
+    {% endif %}
+  </svg>
+</div>

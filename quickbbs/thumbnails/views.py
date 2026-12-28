@@ -14,6 +14,7 @@ from django.http import Http404, HttpResponseBadRequest
 from PIL import Image
 
 from quickbbs.common import require_login_if_configured
+from quickbbs.directoryindex import drop_outdated_caches_for_sha
 from quickbbs.fileindex import FILEINDEX_SR_FILETYPE_HOME_VIRTUAL
 from quickbbs.models import DirectoryIndex, FileIndex
 from thumbnails.exceptions import (
@@ -51,6 +52,8 @@ def thumbnail_dir(request: WSGIRequest, dir_sha256: str | None = None):  # pylin
     if dir_sha256 is None:
         raise Http404("No directory sha256 supplied")
 
+    # Another server process may have rescanned or invalidated this directory.
+    drop_outdated_caches_for_sha(dir_sha256)
     success, directory = DirectoryIndex.search_for_directory_by_sha(dir_sha256)
     if not success or directory is None:
         logger.warning("Directory not found for thumbnail request: %s", dir_sha256)
@@ -80,9 +83,7 @@ def thumbnail_dir(request: WSGIRequest, dir_sha256: str | None = None):  # pylin
 
     # If no cover image found, try syncing from disk and retry
     if not cover_image:
-        from quickbbs.directoryindex import (
-            update_database_from_disk,  # pylint: disable=import-outside-toplevel
-        )
+        from quickbbs.directoryindex import update_database_from_disk  # pylint: disable=import-outside-toplevel
 
         update_database_from_disk(directory)
         cover_image = directory.get_cover_image()

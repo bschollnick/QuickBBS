@@ -1,7 +1,7 @@
 # quickbbs — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -88,9 +88,8 @@ pre-warm does the same at ASGI lifespan startup (`asgi.py:82`).
   command reports a usage error to the CLI.
 - Broad, deliberately unnarrowed `except Exception` — each site carries a
   `# pylint: disable=broad-exception-caught` on the `except` rather than a code tag:
-  the SSL-certificate startup check in `apps.py:107` and its sibling at `apps.py:149`,
-  SHA-executor shutdown cleanup in `common.py:292`, and the per-directory scan error
-  handlers in `management/commands/add_directories.py:93` and `add_files.py:69`
+  the SSL-certificate startup check in `apps.py:109` and its sibling at `apps.py:151`,
+  and the per-directory scan error handlers in `management/commands/add_directories.py:82` and `add_files.py:72`
   (log the one directory's failure, continue to the next).
 - `(FileNotFoundError, OSError)` and its relatives — the general
   "a filesystem operation might fail mid-scan" pattern: `common.py`'s `get_file_sha`

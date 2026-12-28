@@ -25,6 +25,30 @@ from .exceptions import PDFProcessingError
 _scale_cache = create_cache(settings.PDFKIT_SCALE_CACHE_SIZE, "pdfkit_scale", monitored=settings.CACHE_MONITORING)
 
 
+@cached(_scale_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
+def _calculate_optimal_scale(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
+    """Calculate the optimal scale to render a PDF page at a target size.
+
+    Cached to avoid redundant calculations for similar page dimensions.
+
+    Args:
+        page_width: PDF page width in points.
+        page_height: PDF page height in points.
+        target_width: Target width in pixels.
+        target_height: Target height in pixels.
+
+    Returns:
+        Scale factor that fits the page within the target bounds, with a
+        10% buffer for quality.
+    """
+    # Calculate scale for each dimension (fit within target bounds)
+    scale_x = target_width / page_width
+    scale_y = target_height / page_height
+
+    # Use smaller scale to fit, add 10% buffer for quality
+    return min(scale_x, scale_y) * 1.1
+
+
 class PDFKitBackend(AbstractBackend):
     """PDFKit backend for PDF thumbnail generation.
 
@@ -61,30 +85,6 @@ class PDFKitBackend(AbstractBackend):
         # Cache CoreImageBackend instance for reuse
         self._image_backend = CoreImageBackend()
 
-    @staticmethod
-    @cached(_scale_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
-    def _calculate_optimal_scale(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
-        """Calculate the optimal scale to render a PDF page at a target size.
-
-        Cached to avoid redundant calculations for similar page dimensions.
-
-        Args:
-            page_width: PDF page width in points.
-            page_height: PDF page height in points.
-            target_width: Target width in pixels.
-            target_height: Target height in pixels.
-
-        Returns:
-            Scale factor that fits the page within the target bounds, with a
-            10% buffer for quality.
-        """
-        # Calculate scale for each dimension (fit within target bounds)
-        scale_x = target_width / page_width
-        scale_y = target_height / page_height
-
-        # Use smaller scale to fit, add 10% buffer for quality
-        return min(scale_x, scale_y) * 1.1
-
     def _render_pdf_page_to_ciimage(self, pdf_doc: "PDFDocument", page_num: int, target_size: tuple[int, int]) -> "CIImage":
         """Render a PDF page to a CIImage using PDFKit.
 
@@ -116,7 +116,7 @@ class PDFKitBackend(AbstractBackend):
         page_height = page_rect.size.height
 
         # Calculate optimal scale
-        scale = self._calculate_optimal_scale(page_width, page_height, target_size[0], target_size[1])
+        scale = _calculate_optimal_scale(page_width, page_height, target_size[0], target_size[1])
 
         # Calculate scaled dimensions
         scaled_width = int(page_width * scale)

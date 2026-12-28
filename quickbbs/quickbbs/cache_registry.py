@@ -101,7 +101,6 @@ _MONITORED_CACHE_LOCATIONS: list[tuple[str, str, str | None]] = [
     ("quickbbs.fileindex", "fileindex_download_cache", None),
     ("frontend.utilities", "webpaths_cache", None),
     ("frontend.utilities", "breadcrumbs_cache", None),
-    ("quickbbs.common", "normalized_strings_cache", None),
     ("quickbbs.common", "directory_sha_cache", None),
     ("quickbbs.common", "normalized_paths_cache", None),
     ("quickbbs.fileindex", "_encoding_cache", "FileIndex"),

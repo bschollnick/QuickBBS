@@ -2,7 +2,7 @@ Screenshots
 ===========
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 A tour of QuickBBS's gallery UI, PDF handling, and video playback.
@@ -11,27 +11,28 @@ A tour of QuickBBS's gallery UI, PDF handling, and video playback.
 
 Every gallery cell is tinted by its filetype, so you can tell at a glance what
 you're looking at before the thumbnail even loads. The color comes from the
-`color` field on the matching `filetypes` row and is applied as a CSS custom
-property per cell — `--item-bg-color` in `templates/macros/gallery.jinja`.
+matching `filetypes` row: `color` in light mode and `dark_bg_color` in dark mode.
+Each is applied as a CSS custom property per cell — `--item-bg-color` and
+`--item-dark-bg-color` in `templates/macros/gallery.jinja`.
 
 These colors are **not hardcoded** — they're just the defaults seeded by
 `python manage.py refresh_filetypes` (see `filetypes/management/commands/refresh_filetypes.py`).
-Every extension's color is editable per-row in the Django admin (`filetypes`
+Every extension's colors are editable per-row in the Django admin (`filetypes`
 app) or by adjusting the seed values and re-running `refresh_filetypes`, so
 you can freely reassign or add colors to match your own taste or highlight
 categories that matter to you. See [`QuickBBS.md`](QuickBBS.md#filetypes)
 for full instructions on editing colors, adding new extensions, and where
 the configuration lives.
 
-| Color | Default hex | Applies to |
-|---|---|---|
-| ![#DAEFF5](https://placehold.co/60x20/DAEFF5/DAEFF5.png) | `#DAEFF5` | Directories |
-| ![#FAEBF4](https://placehold.co/60x20/FAEBF4/FAEBF4.png) | `#FAEBF4` | Images / graphics, text files, markdown |
-| ![#FDEDB1](https://placehold.co/60x20/FDEDB1/FDEDB1.png) | `#FDEDB1` | PDFs, links, EPUBs, Ink stories (`.ink`, `.inkj`) |
-| ![#CCCCCC](https://placehold.co/60x20/CCCCCC/CCCCCC.png) | `#CCCCCC` | Movies, audio |
-| ![#B2DECE](https://placehold.co/60x20/B2DECE/B2DECE.png) | `#B2DECE` | Archives |
-| ![#FEF7DF](https://placehold.co/60x20/FEF7DF/FEF7DF.png) | `#FEF7DF` | HTML files |
-| ![#FFFFFF](https://placehold.co/60x20/FFFFFF/E5E5E5.png) | `#FFFFFF` | Unknown/unrecognized files |
+| Color | Light mode | Dark mode | Applies to |
+|---|---|---|---|
+| ![#DAEFF5](https://placehold.co/60x20/DAEFF5/DAEFF5.png) | `#DAEFF5` | ![#003D4B](https://placehold.co/60x20/003D4B/003D4B.png) `#003D4B` | Directories |
+| ![#FAEBF4](https://placehold.co/60x20/FAEBF4/FAEBF4.png) | `#FAEBF4` | ![#4A253E](https://placehold.co/60x20/4A253E/4A253E.png) `#4A253E` | Images / graphics, text files, markdown |
+| ![#FDEDB1](https://placehold.co/60x20/FDEDB1/FDEDB1.png) | `#FDEDB1` | ![#544500](https://placehold.co/60x20/544500/544500.png) `#544500` | PDFs, links, EPUBs, Ink stories (`.ink`, `.inkj`) |
+| ![#CCCCCC](https://placehold.co/60x20/CCCCCC/CCCCCC.png) | `#CCCCCC` | ![#2E2E2E](https://placehold.co/60x20/2E2E2E/2E2E2E.png) `#2E2E2E` | Movies, audio |
+| ![#B2DECE](https://placehold.co/60x20/B2DECE/B2DECE.png) | `#B2DECE` | ![#004A38](https://placehold.co/60x20/004A38/004A38.png) `#004A38` | Archives |
+| ![#FEF7DF](https://placehold.co/60x20/FEF7DF/FEF7DF.png) | `#FEF7DF` | ![#443600](https://placehold.co/60x20/443600/443600.png) `#443600` | HTML files |
+| ![#FFFFFF](https://placehold.co/60x20/FFFFFF/E5E5E5.png) | `#FFFFFF` | ![#2E2E2E](https://placehold.co/60x20/2E2E2E/2E2E2E.png) `#2E2E2E` | Unknown/unrecognized files |
 
 You can see this in action in the mixed-content screenshots below — blue
 folders, pink images, yellow PDFs, and gray video thumbnails all sitting

@@ -11,8 +11,8 @@ import time
 from itertools import batched
 
 from django.db import close_old_connections
-from django.db.models import Q
 
+from filetypes.models import filetypes
 from quickbbs.models import FileIndex
 from quickbbs.tasks import generate_missing_thumbnails
 from thumbnails.models import ThumbnailFiles
@@ -102,10 +102,8 @@ def add_thumbnails(max_count: int = 0) -> None:
     1. Ensure all thumbnailable files have a ThumbnailFiles record (uses bulk operations)
     2. Generate thumbnails for records with empty thumbnail data
 
-    Only processes files with thumbnailable filetypes:
-    - is_image=True (images: jpg, png, gif, etc.)
-    - is_pdf=True (PDF documents)
-    - is_movie=True (videos: mp4, avi, etc.)
+    Only processes files whose type can have a thumbnail
+    (filetypes.thumbnail_extensions(): images, PDFs and videos).
 
     Note: --start is not supported for thumbnail operations because thumbnails are
     content-addressed by SHA256. A thumbnail benefits all files with the same hash,
@@ -130,15 +128,13 @@ def add_thumbnails(max_count: int = 0) -> None:
     # ========================================================================
     print("\nPASS 1: Ensuring ThumbnailFiles records exist (bulk mode)...")
 
-    # Get thumbnailable files with no thumbnail record
-    # EXCLUDE link files (.alias/.link) - they're marked thumbnailable to avoid generic icons
-    # but attempting to generate thumbnails for them causes ImageIO memory leaks
+    # Link files are excluded: generating thumbnails for them causes ImageIO memory leaks.
+    thumbnail_extensions = filetypes.thumbnail_extensions()
     files_without_records = FileIndex.objects.filter(
-        Q(new_ftnail__isnull=True)
-        & Q(is_generic_icon=False)
-        & Q(delete_pending=False)
-        & Q(filetype__is_link=False)  # Exclude alias/link files
-        & (Q(filetype__is_image=True) | Q(filetype__is_pdf=True) | Q(filetype__is_movie=True))
+        new_ftnail__isnull=True,
+        is_generic_icon=False,
+        delete_pending=False,
+        filetype__in=thumbnail_extensions,
     )
 
     # Get list of SHA256 values (may have duplicates for files with same content).
@@ -190,14 +186,12 @@ def add_thumbnails(max_count: int = 0) -> None:
     # ========================================================================
     print("\nPASS 2: Generating missing thumbnails...")
 
-    # Base query: empty ThumbnailFiles whose linked FileIndex is thumbnailable and
-    # not a link/alias file. Mirrors Pass 1 exclusions so ineligible records are
-    # never reported as needing generation.
+    # Base query: empty ThumbnailFiles whose linked FileIndex can have a thumbnail.
     empty_thumbnails_qs = ThumbnailFiles.objects.filter(
         small_thumb__isnull=True,
         FileIndex__delete_pending=False,
-        FileIndex__filetype__is_link=False,
-    ).filter(Q(FileIndex__filetype__is_image=True) | Q(FileIndex__filetype__is_pdf=True) | Q(FileIndex__filetype__is_movie=True))
+        FileIndex__filetype__in=thumbnail_extensions,
+    )
 
     # Collect all candidate SHA256s, then use set logic to split into two groups:
     # - non_generic_shas: at least one linked FileIndex is not marked generic → attempt generation

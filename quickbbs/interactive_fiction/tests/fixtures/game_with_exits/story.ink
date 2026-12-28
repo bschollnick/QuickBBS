@@ -1,6 +1,7 @@
 VAR destination = -> nowhere
 VAR travel_text = ""
 VAR current_location = "hall"
+VAR pantry_unlocked = false
 
 -> hall
 
@@ -22,6 +23,14 @@ You are in the hall.
 You are in the garden.
 + [Wait] -> garden
 + [GO] -> movement
+
+=== function pantry_open() ===
+~ return pantry_unlocked
+
+=== pantry ===
+~ current_location = "pantry"
+You are in the pantry.
+-> END
 
 === cellar ===
 ~ current_location = "cellar"

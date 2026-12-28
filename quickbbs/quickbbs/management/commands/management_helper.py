@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from django.db.models import Count
+from django.db import transaction
+from django.db.models import Exists, OuterRef
 
+from quickbbs.cache_registry import clear_layout_cache_for_directories
 from quickbbs.common import normalize_fqpn
 from quickbbs.models import DirectoryIndex, FileIndex
+
+# Links saved per UPDATE in repair_links()
+LINK_UPDATE_BATCH_SIZE = 250
 
 
 def resolve_albums_root(start_path: str | None) -> str | None:
@@ -55,9 +62,6 @@ def invalidate_empty_directories(start_path: str | None = None, verbose: bool = 
     """
     Mark directories with 0 files as cache-invalidated.
 
-    Uses Count annotation on FileIndex_entries (reverse FK from FileIndex.home_directory)
-    to efficiently identify empty directories without requiring separate FileIndex queries.
-
     Args:
         start_path: Optional starting directory path to filter directories
         verbose: Whether to print progress messages (default: True)
@@ -65,9 +69,7 @@ def invalidate_empty_directories(start_path: str | None = None, verbose: bool = 
     Returns:
         Number of directories invalidated
     """
-    # Query directories with 0 FileIndex_entries using Count annotation
-    # FileIndex_entries is the reverse relationship from FileIndex.home_directory
-    empty_directories_query = DirectoryIndex.objects.annotate(file_count=Count("FileIndex_entries")).filter(file_count=0)
+    empty_directories_query = DirectoryIndex.objects.filter(~Exists(FileIndex.objects.filter(home_directory=OuterRef("pk"))))
 
     # Filter to start_path if specified
     if start_path:
@@ -157,60 +159,65 @@ def invalidate_directories_with_null_sha256(start_path: str | None = None, verbo
     return invalidated_count
 
 
-def invalidate_directories_with_null_virtual_directory(start_path: str | None = None, verbose: bool = True) -> int:
-    """
-    Find link files with NULL virtual_directory and invalidate their parent directories.
+@dataclass
+class LinkRepairResult:
+    """What repair_links() found. Link files are given as paths."""
 
-    This ensures that directories containing link files (.link, .alias) without
-    virtual_directory set will be rescanned and have the virtual_directory populated.
+    checked: int = 0
+    # (link, previous target or None, new target)
+    repointed: list[tuple[str, str | None, str]] = field(default_factory=list)
+    # The link itself no longer resolves, but its recorded gallery directory exists.
+    kept: list[str] = field(default_factory=list)
+    broken: list[str] = field(default_factory=list)
+    missing_files: list[str] = field(default_factory=list)
+
+
+def repair_links(start_path: str | None = None, dry_run: bool = False) -> LinkRepairResult:
+    """
+    Resolve every recorded link file again and correct its target.
+
+    A link counts as broken when it cannot be resolved to a gallery directory
+    that exists on disk and its recorded target does not exist either. The
+    record of a broken link is left as it is.
 
     Args:
-        start_path: Optional starting directory path to filter files
-        verbose: Whether to print progress messages (default: True)
+        start_path: Normalized directory path; only links under it are checked.
+        dry_run: When True, report corrections without saving them.
 
     Returns:
-        Number of directories invalidated
+        The links that were corrected, kept, broken, or missing on disk.
     """
-    if verbose:
-        print("-" * 60)
-        print("Checking for link files with NULL virtual_directory...")
+    result = LinkRepairResult()
+    to_update: list[FileIndex] = []
+    links = list(
+        FileIndex.objects.filter(filetype__is_link=True, delete_pending=False)
+        .select_related("filetype", "virtual_directory", "home_directory")
+        .order_by("home_directory__fqpndirectory", "name")
+    )
+    for link in links:
+        home = link.home_directory
+        # The path is compared here because filtering on type and path in one
+        # query makes PostgreSQL read every file under start_path.
+        if start_path and (home is None or not home.fqpndirectory.startswith(start_path)):
+            continue
+        result.checked += 1
+        link_path = os.path.join(home.fqpndirectory, link.name) if home else f"{link.name}  (no home_directory)"
+        if home is None or not os.path.exists(link_path):
+            result.missing_files.append(link_path)
+            continue
 
-    # Normalize start_path if provided
-    normalized_start = normalize_fqpn(start_path) if start_path else None
-    if normalized_start is not None and not DirectoryIndex.is_in_albums_tree(normalized_start):
-        if verbose:
-            print(f"WARNING: --start path is outside the albums root, skipping: {normalized_start}")
-            print("-" * 60)
-        return 0
+        current = link.virtual_directory
+        target = FileIndex.process_link_file(Path(link_path), link.filetype, link.name)
+        if target is None or not os.path.isdir(target.fqpndirectory):
+            current_exists = not link.virtual_directory_needs_repair() and current is not None and os.path.isdir(current.fqpndirectory)
+            (result.kept if current_exists else result.broken).append(link_path)
+        elif current is None or target.pk != current.pk:
+            result.repointed.append((link_path, current.fqpndirectory if current else None, target.fqpndirectory))
+            link.virtual_directory = target
+            to_update.append(link)
 
-    # Query for link files with NULL virtual_directory using FileIndex classmethod
-    link_files_without_vdir = FileIndex.find_broken_link_files(start_path=normalized_start)
-
-    # Count before getting directories
-    file_count = link_files_without_vdir.count()
-    if verbose:
-        print(f"Found {file_count} link files with NULL virtual_directory")
-
-    if file_count == 0:
-        if verbose:
-            print("No directories need invalidation.")
-            print("-" * 60)
-        return 0
-
-    # Get distinct list of directories containing link files without virtual_directory
-    # Use values_list to get just the directory IDs efficiently
-    directory_ids = link_files_without_vdir.values_list("home_directory_id", flat=True).distinct()
-
-    directories_to_invalidate = list(DirectoryIndex.objects.filter(id__in=directory_ids))
-    invalidated_count = len(directories_to_invalidate)
-    if verbose:
-        print(f"Found {invalidated_count} directories containing link files without virtual_directory")
-
-    if directories_to_invalidate:
-        DirectoryIndex.invalidate_caches(directories_to_invalidate)
-
-    if verbose:
-        print(f"Invalidated {invalidated_count} directories")
-        print("-" * 60)
-
-    return invalidated_count
+    if to_update and not dry_run:
+        with transaction.atomic():
+            FileIndex.objects.bulk_update(to_update, ["virtual_directory"], batch_size=LINK_UPDATE_BATCH_SIZE)
+        clear_layout_cache_for_directories({link.home_directory_id for link in to_update})
+    return result

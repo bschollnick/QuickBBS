@@ -4,8 +4,6 @@ import os
 import re
 from pathlib import Path
 
-SITE_NAME = "QuickBBS Site"
-
 # Directory thumbnail priority filenames (without extensions)
 # Files matching these names will be prioritized when selecting thumbnails for directories
 DIRECTORY_COVER_NAMES = ["cover", "title"]
@@ -31,8 +29,9 @@ SITE_HEADER_IMAGE_SETTINGS = ("/resources/images/qbbs_logo_brush.png", 60, 40)
 
 GALLERY_ITEMS_PER_PAGE = 30
 SEARCH_ITEMS_PER_PAGE = 30
-ARCHIVE_ITEMS_PER_PAGE = 21
 
+# Default address for `manage.py runserver`, `runserver_plus` and the
+# start_*.sh scripts. An address given on the command line wins.
 SERVER_IP = "0.0.0.0"
 SERVER_PORT = 8888
 
@@ -82,6 +81,8 @@ ICONS_PATH = f"{RESOURCES_PATH}/images"
 # FONTS_PATH = f"{RESOURCES_PATH}/fonts"
 
 
+# When False, /accounts/signup/ shows "Sign Up Closed" and creates no account.
+# Existing accounts can still sign in, and the admin can still add users.
 REGISTRATION_OPEN = True
 
 # Past this point be dragons - these are internal settings that should not be modified without understanding what the change will do.
@@ -186,7 +187,6 @@ FILEINDEX_DOWNLOAD_CACHE_SIZE = 250  # FileIndex download lookups by SHA256 (fil
 LAYOUT_MANAGER_CACHE_SIZE = 500  # Gallery page layout results (managers.py)
 WEBPATHS_CACHE_SIZE = 500  # Full path to web path conversions (utilities.py)
 BREADCRUMBS_CACHE_SIZE = 400  # Breadcrumb navigation lists (utilities.py)
-NORMALIZED_STRINGS_CACHE_SIZE = 500  # Normalized string lookups (common.py)
 DIRECTORY_SHA_CACHE_SIZE = 1000  # Directory SHA256 hash computations (common.py)
 NORMALIZED_PATHS_CACHE_SIZE = 1000  # Normalized path lookups (common.py)
 ENCODING_CACHE_SIZE = 1000  # Text file encoding detection results (fileindex.py)
@@ -206,7 +206,7 @@ STATIC_ASSET_CACHE_MAX_AGE = 300  # seconds (5 minutes) for resources/static CSS
 
 # Search and view limits
 DEFAULT_SORT_ORDER = 0  # Default sort order index (maps to SORT_MATRIX keys)
-MAX_SEARCH_RESULTS = 10000  # Maximum combined search results returned
+MAX_SEARCH_RESULTS = 10000  # Maximum directories + files one search returns; directories count first
 THUMBNAIL_BATCH_LIMIT = 100  # Maximum thumbnails to enqueue per gallery page load
 ITEM_VIEW_THUMBNAIL_BATCH_LIMIT = 50  # Maximum thumbnails to enqueue per item view
 
@@ -217,15 +217,16 @@ MAX_TEXT_FILE_DISPLAY_SIZE = 1024 * 1024  # Maximum text file size to display (1
 # Watchdog / cache watcher timers
 EVENT_PROCESSING_DELAY = 5  # seconds - debounce delay for batching filesystem events
 WATCHDOG_RESTART_INTERVAL = 14400  # seconds (4 hours) between watchdog restarts
+WATCHER_RETRY_INTERVAL = 300  # seconds (5 minutes) between attempts to start the watcher while another server has it
+WATCHER_STARTUP_TIMEOUT = 1800  # seconds (30 minutes) without a watcher before the server stops itself
 TASK_RETAIN_DAYS = 3  # Days to retain completed/failed task records in ScheduledTask table
 
 # Directory traversal and bulk operation limits
 MAX_DIRECTORY_DEPTH = 15  # Maximum parent directory traversal depth
-DIRECTORY_SYNC_CHUNK_SIZE = 250  # Iterator chunk size for directory sync queries
 DIRECTORY_SYNC_BATCH_SIZE = 250  # Batch size for bulk_update during directory sync
 
 # SHA256 parallel processing configuration
-SHA256_MAX_WORKERS = 8  # Maximum worker processes for parallel SHA256 computation
+SHA256_MAX_WORKERS = 3  # Files read and hashed at the same time (threads)
 SHA256_PARALLEL_THRESHOLD = 5  # Minimum file count to use parallel processing
 
 # PostgreSQL maintenance thresholds
@@ -317,23 +318,24 @@ LINK_FILE_TYPES = [".link", ".alias"]
 
 ARCHIVE_FILE_TYPES = RAR_FILE_TYPES + ZIP_FILE_TYPES
 
+# NOTE: no code reads this. refresh_filetypes reads the separate lists above,
+# because each list has its own icon, color and flags.
 # Combined list of all supported file types (duplicates removed, sorted)
-# Used for validation and display purposes
-ALL_SUPPORTED_FILETYPES = sorted(
-    set(
-        GRAPHIC_FILE_TYPES
-        + PDF_FILE_TYPES
-        + RAR_FILE_TYPES
-        + ZIP_FILE_TYPES
-        + HTML_FILE_TYPES
-        + TEXT_FILE_TYPES
-        + MOVIE_FILE_TYPES
-        + AUDIO_FILE_TYPES
-        + BOOK_FILE_TYPES
-        + MARKDOWN_FILE_TYPES
-        + LINK_FILE_TYPES
-    )
-)
+# ALL_SUPPORTED_FILETYPES = sorted(
+#     set(
+#         GRAPHIC_FILE_TYPES
+#         + PDF_FILE_TYPES
+#         + RAR_FILE_TYPES
+#         + ZIP_FILE_TYPES
+#         + HTML_FILE_TYPES
+#         + TEXT_FILE_TYPES
+#         + MOVIE_FILE_TYPES
+#         + AUDIO_FILE_TYPES
+#         + BOOK_FILE_TYPES
+#         + MARKDOWN_FILE_TYPES
+#         + LINK_FILE_TYPES
+#     )
+# )
 
 # Filetype category mapping - maps human-readable category names to numeric IDs
 # Used by the refresh-filetypes management command to seed the filetypes database table
@@ -396,16 +398,16 @@ MAX_STORY_UPLOAD_BYTES = 20_000_000
 # story the engine was never checked against: the interpreter was built
 # and validated exclusively against inkVersion 21 output.
 SUPPORTED_INK_VERSIONS = (21,)
-# Content types a story image upload may declare — deliberately excludes
-# image/svg+xml (scriptable) since story images are served back to other
-# users under the site origin (see interactive_fiction/views.py story_image).
-STORY_IMAGE_CONTENT_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+# NOTE: no code reads the next three settings.
+# Content types a story image upload may declare. image/svg+xml is excluded
+# because it can carry scripts.
+# STORY_IMAGE_CONTENT_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 # Upper bound on a single story image upload (per-file, and per zip member
 # when uploaded bundled with a story, as a zip-bomb guard).
-MAX_STORY_IMAGE_UPLOAD_BYTES = 8_000_000
-# Small library-grid thumbnail size for a story's cover_image, generated via
-# thumbnails/engine/engine.py's create_thumbnails_from_bytes at upload time.
-STORY_COVER_THUMB_SIZE = {"cover": (300, 300)}
+# MAX_STORY_IMAGE_UPLOAD_BYTES = 8_000_000
+# Library-grid thumbnail size for a story's cover. build_cover_thumbnail()
+# (interactive_fiction/bundle_media.py) uses IMAGE_SIZE.
+# STORY_COVER_THUMB_SIZE = {"cover": (300, 300)}
 # Cap on CurrentGame.state["transcript"] entries. The transcript
 # is presentation history appended to the same JSONB row every turn, so it
 # needs a bound to keep that row from growing unboundedly over a very long

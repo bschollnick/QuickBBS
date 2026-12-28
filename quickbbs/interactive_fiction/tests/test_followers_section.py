@@ -8,58 +8,17 @@ render test (`if_player/tests/shell/test_followers_section.mjs`).
 
 from __future__ import annotations
 
-import json
-import shutil
-import sys
-from pathlib import Path
+from interactive_fiction.tests.fixture_games import FIXTURES, FixtureGame, FixtureGamePageTestCase
 
-from django.contrib.auth import get_user_model
-from django.test import Client
-
-from interactive_fiction.engine_api import clear_api_descriptor_cache
-from interactive_fiction.models import CurrentGame, Story
-from quickbbs.tests.albums_root import AlbumsRootTestCase
-
-FIXTURE = Path(__file__).parent / "fixtures" / "game_with_followers"
-GAME_PACKAGE = "followersgame"
-GAME_MODULES = (GAME_PACKAGE, f"{GAME_PACKAGE}.sidebar")
+FOLLOWERS_GAME = FixtureGame(folder=FIXTURES / "game_with_followers", package="followersgame", submodules=("sidebar",))
 
 
-def _forget_game_modules() -> None:
-    """Drop the fixture game's modules, so each test imports its own copy."""
-    for name in GAME_MODULES:
-        sys.modules.pop(name, None)
-
-
-class FollowersSectionTests(AlbumsRootTestCase):
+class FollowersSectionTests(FixtureGamePageTestCase):
     """A trusted three-column game whose panel slot lists its two followers."""
 
-    def setUp(self):
-        """Create the story and its viewer."""
-        super().setUp()
-        _forget_game_modules()
-        self.addCleanup(_forget_game_modules)
-        clear_api_descriptor_cache()
-        self.addCleanup(clear_api_descriptor_cache)
-
-        game_dir = Path(self.albums_dir) / "interactive_fiction" / GAME_PACKAGE
-        shutil.copytree(FIXTURE, game_dir, ignore=shutil.ignore_patterns("__pycache__"))
-        self.user = get_user_model().objects.create_user(username="viewer", password="pw")
-        self.story = Story.objects.create(
-            owner=self.user,
-            title="Followers Game",
-            slug="followers-game",
-            compiled_json=json.loads((game_dir / "story.inkj").read_text(encoding="utf-8-sig")),
-            is_public=True,
-            is_engine_trusted=True,
-            source_fqfn=str((game_dir / "story.inkj").resolve()).lower(),
-        )
-        self.client = Client()
-        self.client.force_login(self.user)
-        self.page = self.client.get(f"/if/{self.story.slug}/", secure=True)
-
-    def _turn_count(self) -> int:
-        return CurrentGame.objects.get(user=self.user, story=self.story).turn_count
+    GAME = FOLLOWERS_GAME
+    USERNAME = "viewer"
+    TITLE = "Followers Game"
 
     def test_the_page_shows_the_section_heading(self):
         """The section heading is drawn."""

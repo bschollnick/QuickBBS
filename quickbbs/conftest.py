@@ -6,8 +6,10 @@ the root of testpaths (quickbbs/) defined in pytest.ini.  Fixtures defined
 here are available to every test file in the project without importing.
 """
 
+import logging
 import signal
 import warnings
+from typing import Any
 
 import pytest
 from django.conf import settings
@@ -15,8 +17,20 @@ from django.core.management import call_command
 from django.db import connection
 
 
-def pytest_configure(config):
-    """Restore SIGINT handling and guard against non-test database names.
+def _detach_log_files() -> None:
+    """Replace every file handler set up by settings.LOGGING, so that tests do not write to the live logs."""
+    logger_names: Any = settings.LOGGING["loggers"]
+    for configured_logger in [logging.getLogger(), *map(logging.getLogger, logger_names)]:
+        for log_handler in list(configured_logger.handlers):
+            if isinstance(log_handler, logging.FileHandler):
+                configured_logger.removeHandler(log_handler)
+                # A logger with no handler at all prints its warnings to stderr.
+                configured_logger.addHandler(logging.NullHandler())
+                log_handler.close()
+
+
+def pytest_configure() -> None:
+    """Restore SIGINT handling, detach the log files, and guard against non-test database names.
 
     Abort immediately if the configured database name does not look like a
     test database.  This is a hard safety guard — if the Django test runner
@@ -26,17 +40,18 @@ def pytest_configure(config):
     TransactionTestCase (and Django's test runner generally) issues TRUNCATE
     against every table it touches.  Running that against a production database
     is catastrophic and irreversible.
-
-    Args:
-        config: The pytest configuration object.
     """
     # cache_watcher/__init__.py registers watchdog.shutdown as the SIGINT handler,
     # which calls sys.exit(0). Restore the default handler so pytest's own Ctrl+C
     # handling works correctly and doesn't abort mid-test-setup.
     signal.signal(signal.SIGINT, signal.default_int_handler)
 
-    db_name = settings.DATABASES.get("default", {}).get("NAME", "")
-    test_name = settings.DATABASES.get("default", {}).get("TEST", {}).get("NAME", f"test_{db_name}")
+    # pytest-django has already run django.setup(), which opens the log files.
+    _detach_log_files()
+
+    database: Any = settings.DATABASES.get("default", {})
+    db_name = database.get("NAME", "")
+    test_name = database.get("TEST", {}).get("NAME", f"test_{db_name}")
 
     # The database name at runtime during pytest must start with "test_".
     # We can't check the *active* connection name here (Django hasn't set it
@@ -50,7 +65,7 @@ def pytest_configure(config):
         )
 
 
-def pytest_collection_modifyitems(config, items):
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Abort the run if any collected test would TRUNCATE database tables.
 
     TransactionTestCase resets state by issuing TRUNCATE against every table
@@ -61,7 +76,6 @@ def pytest_collection_modifyitems(config, items):
     ``@pytest.mark.django_db(transaction=True)`` marker.
 
     Args:
-        config: The pytest configuration object.
         items: The list of collected test items.
     """
     from django.test import TestCase, TransactionTestCase
@@ -117,9 +131,7 @@ def _warn_about_leftover_directories() -> None:
     test that made them; `--create-db` starts clean.
     """
     # Deferred like load_filetypes: models load only after pytest-django sets Django up.
-    from quickbbs.models import (
-        DirectoryIndex,  # pylint: disable=import-outside-toplevel
-    )
+    from quickbbs.models import DirectoryIndex  # pylint: disable=import-outside-toplevel
 
     leftover = list(DirectoryIndex.objects.values_list("fqpndirectory", flat=True)[:20])
     if leftover:

@@ -14,10 +14,10 @@ would prove the tests pass against a shape nothing else produces.
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 
 import yaml
-
 from ink_engine.bundler import build_bundle, select_bundle_contents
 
 #: A minimal compiled story: it plays to an immediate end.
@@ -67,15 +67,21 @@ caller wants back.
 """
 
 
-def resolve_tag(*, kind, tag, source, reference):
+def resolve_tag(*, tag, source, reference):
     """Rewrite any `hero/*.jpg` to the portrait; leave everything else."""
-    del kind
     if tag.startswith("hero/") and tag.endswith(".jpg"):
         return reference("hero/portrait.jpg") if source.exists("hero/portrait.jpg") else None
     return reference(tag) if source.exists(tag) else None
 '''
 
 
+#: The stylesheet `write_game_directory(with_styles=True)` ships.
+GAME_STYLES = ".style-gain { color: lightgreen; }\n"
+
+
+# Each keyword switches on one part of the synthetic game. Remove the disable
+# when the switches become one options argument.
+# pylint: disable-next=too-many-arguments
 def write_game_directory(
     game_dir: Path,
     *,
@@ -84,6 +90,7 @@ def write_game_directory(
     with_resolver: bool = False,
     with_cover: bool = False,
     with_plugins: bool = False,
+    with_styles: bool = False,
 ) -> Path:
     """Write a synthetic game folder, ready to bundle.
 
@@ -98,6 +105,7 @@ def write_game_directory(
         with_cover: Ship a cover image.
         with_plugins: Declare required plugins and ship the game's own
             plugin-denied screen, for tests about the trust gate.
+        with_styles: Ship the game's own stylesheet, `styles.css`.
 
     Returns:
         `game_dir`.
@@ -144,6 +152,8 @@ def write_game_directory(
     (ui / NEW_GAME_IMAGE).write_bytes(b"\x89PNG\r\n\x1a\n" + b"synthetic png" * 4)
     if with_cover:
         (game_dir / "cover.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"cover" * 8)
+    if with_styles:
+        (game_dir / "styles.css").write_text(GAME_STYLES, encoding="utf-8")
     if with_plugins:
         (game_dir / "plugin_denied.md").write_text(PLUGIN_DENIED_SCREEN, encoding="utf-8")
     return game_dir
@@ -163,3 +173,28 @@ def write_bundle(root: Path, *, name: str = "testgame", **kwargs: object) -> Pat
     game_dir = write_game_directory(root / name, **kwargs)  # type: ignore[arg-type]
     plan = select_bundle_contents(game_dir)
     return build_bundle(plan, root / f"{name}.zip")
+
+
+def copy_bundle_with_appended_bytes(bundle: Path, target: Path, *, member: str, extra: bytes) -> Path:
+    """Copy `bundle` to `target` with `extra` appended to the member whose name ends in `member`.
+
+    The archive comment is copied as it is, so its recorded hashes describe
+    the original contents. Directory entries are left out.
+
+    Args:
+        bundle: The bundle to copy.
+        target: The path of the copy.
+        member: The end of the member name to change.
+        extra: The bytes appended to that member.
+
+    Returns:
+        `target`.
+    """
+    with zipfile.ZipFile(bundle) as source, zipfile.ZipFile(target, "w") as copy:
+        copy.comment = source.comment
+        for info in source.infolist():
+            if info.filename.endswith("/"):
+                continue
+            data = source.read(info.filename)
+            copy.writestr(info.filename, data + extra if info.filename.endswith(member) else data)
+    return target

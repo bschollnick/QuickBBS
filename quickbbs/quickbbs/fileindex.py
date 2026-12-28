@@ -13,11 +13,12 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
+import markdown2
 from asgiref.sync import sync_to_async
 from cachetools.keys import hashkey
 from django.conf import settings
@@ -83,6 +84,30 @@ FILEINDEX_SR_HOME = ("home_directory",)
 FILEINDEX_SR_FILETYPE = ("filetype",)
 
 
+def clear_fileindex_caches(shas: Iterable[str | None] | None = None) -> None:
+    """
+    Remove file records from the lookup caches of get_by_sha256() and get_by_sha256_for_download().
+
+    Clears the caches of the calling process only.
+
+    Args:
+        shas: The file_sha256 and unique_sha256 values of the changed files.
+            None removes every record.
+    """
+    if shas is None:
+        fileindex_cache.clear()
+        fileindex_download_cache.clear()
+        return
+    changed = {sha for sha in shas if sha is not None}
+    if not changed:
+        return
+    for cache in (fileindex_cache, fileindex_download_cache):
+        # Keys are hashkey(sha, unique, select_related).
+        for key in cache:
+            if key[0] in changed:
+                cache.pop(key, None)
+
+
 class FileIndex(models.Model):
     """
     The Master Index for All files in the Gallery.  (See DirectoryIndex for the counterpart
@@ -101,7 +126,6 @@ class FileIndex(models.Model):
 
     # Class-level caches for improved performance
     _encoding_cache = create_cache(settings.ENCODING_CACHE_SIZE, "encoding", monitored=settings.CACHE_MONITORING)
-    _markdown_processor = None  # Lazy-initialized on first use
     _alias_cache = create_cache(settings.ALIAS_CACHE_SIZE, "alias", monitored=settings.CACHE_MONITORING)
 
     id = models.AutoField(primary_key=True)
@@ -192,6 +216,10 @@ class FileIndex(models.Model):
 
     # Reverse relationships
     dir_thumbnail: RelatedManager[DirectoryIndex]  # From DirectoryIndex.thumbnail
+
+    # (file_sha256, unique_sha256) before check_for_updates() found new content.
+    # Not stored; bulk_sync() reads it.
+    replaced_shas: tuple[str, str | None] | None = None
 
     @property
     def fqpndirectory(self) -> str:
@@ -421,19 +449,14 @@ class FileIndex(models.Model):
         from quickbbs.cache_registry import clear_layout_cache_for_directories
 
         # Get directory IDs BEFORE update (same pattern as link_to_thumbnail)
-        directory_ids = set()
-        if clear_cache:
-            # DUPLICATE: this "collect distinct home_directory IDs before update"
-            # line is intentionally duplicated in link_to_thumbnail() below (with
-            # an added new_ftnail__isnull=True filter). Keep both in sync if the
-            # collection logic changes — not extracted to a helper since each is
-            # a single line with a different filter.
-            directory_ids = set(cls.objects.filter(file_sha256=file_sha256).values_list("home_directory", flat=True).distinct())
-            # Remove None values
-            directory_ids.discard(None)
+        # DUPLICATE: link_to_thumbnail() below reads the same two columns with an
+        # added new_ftnail__isnull=True filter. Keep both in sync.
+        affected_files = list(cls.objects.filter(file_sha256=file_sha256).values_list("home_directory_id", "unique_sha256"))
+        directory_ids = {directory_id for directory_id, _ in affected_files if directory_id is not None} if clear_cache else set()
 
         # Update all files with this SHA256
         updated_count = cls.objects.filter(file_sha256=file_sha256).update(is_generic_icon=is_generic)
+        clear_fileindex_caches([file_sha256, *(unique_sha256 for _, unique_sha256 in affected_files)])
 
         # Clear layout cache for affected directories
         if directory_ids and updated_count > 0:
@@ -467,13 +490,10 @@ class FileIndex(models.Model):
 
         # Get affected directories BEFORE updating for cache clearing
         # This also determines if there are any unlinked records (replaces separate .exists() query)
-        # DUPLICATE: this "collect distinct home_directory IDs before update"
-        # line is intentionally duplicated in set_generic_icon_for_sha() above
-        # (without the new_ftnail__isnull=True filter). Keep both in sync if
-        # the collection logic changes — not extracted to a helper since each
-        # is a single line with a different filter.
-        affected_dirs = list(cls.objects.filter(file_sha256=file_sha256, new_ftnail__isnull=True).values_list("home_directory", flat=True).distinct())
-        has_unlinked = bool(affected_dirs)
+        # DUPLICATE: set_generic_icon_for_sha() above reads the same two columns
+        # without the new_ftnail__isnull=True filter. Keep both in sync.
+        affected_files = list(cls.objects.filter(file_sha256=file_sha256, new_ftnail__isnull=True).values_list("home_directory_id", "unique_sha256"))
+        has_unlinked = bool(affected_files)
 
         # Link unlinked records to the thumbnail
         updated_count = 0
@@ -485,9 +505,9 @@ class FileIndex(models.Model):
                 new_ftnail__isnull=True,
             ).update(new_ftnail=thumbnail)
 
-            # Clear layout caches for affected directories
-            if affected_dirs and updated_count > 0:
-                clear_layout_cache_for_directories(set(affected_dirs))
+            clear_fileindex_caches([file_sha256, *(unique_sha256 for _, unique_sha256 in affected_files)])
+            if updated_count > 0:
+                clear_layout_cache_for_directories({directory_id for directory_id, _ in affected_files})
 
         return has_unlinked, updated_count
 
@@ -505,7 +525,7 @@ class FileIndex(models.Model):
         Accepts precomputed SHA256 hashes to enable batch parallel computation for performance.
 
         Args:
-            fs_entry: Path object representing the file
+            fs_entry: Path object representing the file. The caller excludes directories.
             directory_id: Optional directory identifier for the parent directory (DirectoryIndex instance)
             precomputed_sha: Optional precomputed (file_sha256, unique_sha256) tuple
 
@@ -523,11 +543,6 @@ class FileIndex(models.Model):
                 "duration": None,
             }
 
-            # Check if it's a directory first
-            if fs_entry.is_dir():
-                # Subdirectories are handled by DirectoryIndex.sync_subdirectories(), not here
-                return None
-
             # Extract and normalize file extension
             fileext = (fs_entry.suffix or "") or ".none"
             fileext = ".none" if fileext == "." else fileext
@@ -537,7 +552,6 @@ class FileIndex(models.Model):
                 logger.warning("Can't match fileext '%s' with filetypes", fileext)
                 return None
 
-            # Use DirEntry's built-in stat cache (already cached from iterdir)
             try:
                 fs_stat = fs_entry.stat()
                 record.update(
@@ -565,11 +579,9 @@ class FileIndex(models.Model):
                     return None
 
                 # Process link file and get virtual_directory
-                virtual_dir = cls.process_link_file(fs_entry, filetype, cast("str", record["name"]))
-                if virtual_dir is None:
-                    return None  # Don't add to database - will retry on next scan
-
-                record["virtual_directory"] = virtual_dir
+                # A link that cannot be resolved is recorded without a target, so
+                # that repair_links() finds it and tries again.
+                record["virtual_directory"] = cls.process_link_file(fs_entry, filetype, cast("str", record["name"]))
             else:
                 # Use precomputed hash if available, otherwise calculate
                 if precomputed_sha:
@@ -620,15 +632,19 @@ class FileIndex(models.Model):
             # Use _id suffix to get raw FK integers consistently — avoids
             # mixing DirectoryIndex objects with ints from values_list().
             affected_directory_ids: set[int] = set()
+            changed_shas: set[str | None] = set()
 
             # Batch delete using IDs with optimized chunking
             if records_to_delete_ids:
                 # Convert to list for efficient slicing
                 delete_ids_list = list(records_to_delete_ids)
 
-                # Get home directory PKs BEFORE deleting for cache clearing
-                deleted_dir_pks = cls.objects.filter(id__in=delete_ids_list).values_list("home_directory_id", flat=True)
-                affected_directory_ids.update(pk for pk in deleted_dir_pks if pk is not None)
+                # Read the directory PKs and SHAs BEFORE deleting, for cache clearing
+                deleted_files = cls.objects.filter(id__in=delete_ids_list).values_list("home_directory_id", "file_sha256", "unique_sha256")
+                for directory_id, file_sha256, unique_sha256 in deleted_files:
+                    if directory_id is not None:
+                        affected_directory_ids.add(directory_id)
+                    changed_shas.update((file_sha256, unique_sha256))
 
                 with transaction.atomic():
                     # Single DELETE — chunking integer PKs is unnecessary;
@@ -640,6 +656,8 @@ class FileIndex(models.Model):
             if records_to_update:
                 # Collect home directory PKs from updated records
                 affected_directory_ids.update(record.home_directory_id for record in records_to_update if record.home_directory_id)
+                for record in records_to_update:
+                    changed_shas.update((record.file_sha256, record.unique_sha256, *(record.replaced_shas or ())))
 
                 for i in range(0, len(records_to_update), bulk_size):
                     chunk = records_to_update[i : i + bulk_size]
@@ -649,18 +667,9 @@ class FileIndex(models.Model):
                         # it, and omitting it here silently discards the change in bulk_update.
                         update_fields = ["lastmod", "size", "home_directory", "is_animated"]
 
-                        # Single pass to detect which optional fields need updating
-                        has_movies = has_hashes = has_link_with_vdir = False
-                        for record in chunk:
-                            ft = record.filetype
-                            if not has_movies and ft.is_movie and record.duration is not None:
-                                has_movies = True
-                            if not has_hashes and record.file_sha256:
-                                has_hashes = True
-                            if not has_link_with_vdir and ft.is_link and record.virtual_directory is not None:
-                                has_link_with_vdir = True
-                            if has_movies and has_hashes and has_link_with_vdir:
-                                break
+                        has_movies = any(record.filetype.is_movie and (record.duration is not None or record.replaced_shas) for record in chunk)
+                        has_hashes = any(record.file_sha256 for record in chunk)
+                        has_link_with_vdir = any(record.filetype.is_link and record.virtual_directory_id is not None for record in chunk)
 
                         if has_movies:
                             update_fields.append("duration")
@@ -668,6 +677,8 @@ class FileIndex(models.Model):
                             update_fields.extend(["file_sha256", "unique_sha256"])
                         if has_link_with_vdir:
                             update_fields.append("virtual_directory")
+
+                        cls._detach_replaced_content([record for record in chunk if record.replaced_shas])
 
                         # FileIndex.objects (not cls.objects): chunk is typed
                         # list[FileIndex], which does not satisfy the manager's
@@ -695,6 +706,8 @@ class FileIndex(models.Model):
                         )
                 logger.info("Created %d records", len(records_to_create))
 
+            clear_fileindex_caches(changed_shas)
+
             # Clear layout caches for all affected directories
             if affected_directory_ids:
                 cleared_count = clear_layout_cache_for_directories(affected_directory_ids)
@@ -703,6 +716,29 @@ class FileIndex(models.Model):
         except Exception as e:
             logger.error("Database operation failed: %s", e)
             raise
+
+    @staticmethod
+    def _detach_replaced_content(records: list[FileIndex]) -> None:
+        """Move the favorites of edited files to their new SHA, and unlink their old thumbnails."""
+        if not records:
+            return
+        # Deferred: .favorite is imported by quickbbs.models after this module (genuine cycle)
+        # pylint: disable-next=import-outside-toplevel
+        from .favorite import Favorite
+
+        # A row of a deleted directory or a missing file can still hold the
+        # unique SHA that the edited file now has.
+        FileIndex.objects.filter(
+            models.Q(home_directory__isnull=True) | models.Q(delete_pending=True),
+            unique_sha256__in=[record.unique_sha256 for record in records],
+        ).delete()
+        FileIndex.objects.filter(pk__in=[record.pk for record in records]).update(new_ftnail=None, is_generic_icon=False)
+        new_shas: dict[str, str] = {}
+        for record in records:
+            old_sha = record.replaced_shas[1] if record.replaced_shas else None
+            if old_sha and record.unique_sha256:
+                new_shas[old_sha] = record.unique_sha256
+        Favorite.move_files(new_shas)
 
     @classmethod
     def find_files_without_sha(cls, start_path: str | None = None) -> QuerySet[FileIndex]:
@@ -722,25 +758,6 @@ class FileIndex(models.Model):
             files_without_sha = files_without_sha.filter(home_directory__fqpndirectory__startswith=start_path)
 
         return files_without_sha
-
-    @classmethod
-    def find_broken_link_files(cls, start_path: str | None = None) -> QuerySet[FileIndex]:
-        """
-        Find link files with NULL virtual_directory.
-
-        Args:
-            start_path: Optional starting directory path to filter files (must be normalized)
-
-        Returns:
-            QuerySet of link files with NULL virtual_directory
-        """
-        link_files_without_vdir = cls.objects.filter(filetype__is_link=True, virtual_directory__isnull=True, delete_pending=False)
-
-        # Filter by start_path if provided
-        if start_path:
-            link_files_without_vdir = link_files_without_vdir.filter(home_directory__fqpndirectory__startswith=start_path)
-
-        return link_files_without_vdir
 
     @staticmethod
     def process_link_file(fs_entry: Path, filetype: Any, filename: str) -> DirectoryIndex | None:
@@ -786,15 +803,11 @@ class FileIndex(models.Model):
                     redirect_path = normalize_fqpn(redirect_path)
 
             elif filetype.fileext == ".alias":
-                raw_target = FileIndex.resolve_macos_alias(str(fs_entry))
                 # Physical → gallery translation returns the DirectoryIndex
                 # directly (or None with the reason logged). Bypasses the
                 # shared lookup below so an unmapped drive path can never
                 # create an out-of-tree DirectoryIndex row.
-                virtual_dir = DirectoryIndex.find_by_physical_path(raw_target)
-                if virtual_dir is None:
-                    logger.warning("Skipping alias with unresolvable target: %s → %s", filename, raw_target)
-                return virtual_dir
+                return FileIndex._find_alias_directory(str(fs_entry), filename)
 
             # Common resolution logic (once)
             if redirect_path:
@@ -812,6 +825,32 @@ class FileIndex(models.Model):
         except ValueError as e:
             logger.error("Error processing link file %s: %s", filename, e)
             return None
+
+    @staticmethod
+    def _find_alias_directory(alias_path: str, filename: str) -> DirectoryIndex | None:
+        """Return the gallery directory for an alias, trying its resolved target and then its stored path."""
+        # Deferred: .directoryindex imports FileIndex at module level (genuine cycle)
+        # pylint: disable-next=import-outside-toplevel
+        from .directoryindex import DirectoryIndex
+
+        targets: list[str] = []
+        resolution_error: ValueError | None = None
+        try:
+            targets.append(FileIndex.resolve_macos_alias(alias_path))
+        except ValueError as e:
+            resolution_error = e
+        stored_target = FileIndex.stored_alias_target(alias_path)
+        if stored_target and stored_target not in targets:
+            targets.append(stored_target)
+
+        for target in targets:
+            virtual_dir = DirectoryIndex.find_by_physical_path(target)
+            if virtual_dir is not None:
+                return virtual_dir
+        if resolution_error is not None:
+            logger.error("Error processing link file %s: %s", filename, resolution_error)
+        logger.warning("Alias with unresolvable target: %s → %s", filename, ", ".join(targets) or "unknown")
+        return None
 
     def virtual_directory_needs_repair(self) -> bool:
         """
@@ -1013,7 +1052,8 @@ class FileIndex(models.Model):
         the file through an aiofiles async generator in 64 KB chunks, so worker
         memory stays flat regardless of file size. Requests without a Range
         header get a streaming 200; requests with a valid Range header get a
-        206 Partial Content.
+        206 Partial Content. A browser that already has the current version
+        gets a 304 from ConditionalGetMiddleware.
 
         Args:
             request: Django request object
@@ -1036,14 +1076,14 @@ class FileIndex(models.Model):
         from frontend.serve_up import build_async_ranged_response
 
         try:
-            file_size = await sync_to_async(os.path.getsize)(self.full_filepathname)
+            file_stat = await sync_to_async(os.stat)(self.full_filepathname)
         except FileNotFoundError as exc:
             raise Http404 from exc
 
         return build_async_ranged_response(
             request=request,
             path=self.full_filepathname,
-            file_size=file_size,
+            file_stat=file_stat,
             content_type=mtype,
             filename=safe_filename,
             expiration=settings.HTTP_CACHE_MAX_AGE,
@@ -1067,12 +1107,12 @@ class FileIndex(models.Model):
         When precomputed_sha is provided, skips individual SHA256 calculation.
         Accepts pre-computed fs_stat to avoid redundant filesystem syscalls.
 
-        WARNING: the SHA is computed only when the record has none, so an
-        edited file keeps a stale file_sha256/unique_sha256 (see the TODO
-        at the hashing branch below).
+        The SHA is computed when the record has none, and again when the
+        modification time or size changed. A file that cannot be read keeps its
+        stored lastmod and size, so the next rescan tries again.
 
         Args:
-            fs_entry: Path object for filesystem entry (DirEntry with cached stat).
+            fs_entry: Path object for the file on disk.
             home_directory: DirectoryIndex object for the parent directory.
             fs_stat: Optional pre-computed stat result from fs_entry.stat().
             precomputed_sha: Optional precomputed (file_sha256, unique_sha256) tuple.
@@ -1085,14 +1125,13 @@ class FileIndex(models.Model):
             TypeError: If fs_stat is neither None nor a stat result.
         """
         try:
-            # Use pre-computed stat if provided, otherwise call stat()
-            # Note: DirEntry.stat() is already cached by Python's os.scandir()
-            # Multiple stat() calls on the same DirEntry object reuse the cached result
+            # fs_entry is a Path, so each stat() is a filesystem call.
             if fs_stat is None:
                 fs_stat = fs_entry.stat()
             elif not hasattr(fs_stat, "st_mtime"):
                 raise TypeError(f"fs_stat must be a stat result or None, got {type(fs_stat)!r}")
             update_needed = False
+            file_changed = self.lastmod != fs_stat.st_mtime or self.size != fs_stat.st_size
 
             # Get filetype (prefetched via select_related by caller)
             try:
@@ -1104,38 +1143,29 @@ class FileIndex(models.Model):
             fext = filetype.fileext if filetype else ""
             if filetype and fext and fext != ".none":  # Only process files with valid extensions
 
-                # Fix broken link files - re-resolve when virtual_directory is
-                # missing OR points outside the albums tree (stale rows created
-                # before the target's translation existed). Self-heals on the
-                # next rescan. The virtual_directory access lazy-loads one row,
-                # but only for link files — rare enough to be acceptable.
-                if filetype.is_link and self.virtual_directory_needs_repair():
+                # Re-resolve a link file when it was replaced on disk, or when
+                # virtual_directory is missing OR points outside the albums tree
+                # (stale rows created before the target's translation existed).
+                # The caller loads virtual_directory with select_related.
+                link_changed = filetype.is_link and file_changed
+                if link_changed or (filetype.is_link and self.virtual_directory_needs_repair()):
                     virtual_dir = FileIndex.process_link_file(fs_entry, filetype, self.name)
+                    if virtual_dir is None and link_changed:
+                        # The stored lastmod and size stay as they are, so the
+                        # next rescan sees the change again and retries.
+                        return None
                     if virtual_dir is not None and virtual_dir.pk != self.virtual_directory_id:
                         self.virtual_directory = virtual_dir
                         update_needed = True
 
-                # Use precomputed hash if available, otherwise calculate.
-                # A failed batch hash arrives as (None, None) — treat it the same
-                # as "no precomputed value" so we don't flag a no-op update.
-                #
-                # TODO: Investigate recomputing the SHA when lastmod/size
-                # change (see "Known Oversight" in the docstring). The SHA is
-                # only computed when the record has none — a content change
-                # refreshes lastmod/size below but keeps the stale
-                # file_sha256/unique_sha256, so SHA-keyed features
-                # (thumbnails, duplicate detection) will not notice edited
-                # files. Pinned by
-                # test_sync.py::test_modified_file_updated_in_place — update
-                # that test when this is fixed.
-                if not self.file_sha256:
-                    if precomputed_sha and precomputed_sha[0]:
-                        self.file_sha256, self.unique_sha256 = precomputed_sha
+                if file_changed or not self.file_sha256:
+                    # A failed batch hash arrives as (None, None) and is tried again here.
+                    new_shas = precomputed_sha if precomputed_sha and precomputed_sha[0] else self.get_file_sha(fqfn=str(fs_entry))
+                    if new_shas[0] is None and self.file_sha256:
+                        return None
+                    if new_shas[0] != self.file_sha256:
+                        self._set_content_shas(new_shas)
                         update_needed = True
-                    else:
-                        self.file_sha256, self.unique_sha256 = self.get_file_sha(fqfn=fs_entry)
-                        if self.file_sha256 is not None:
-                            update_needed = True
 
                 # Compare by FK id — comparing the objects would lazy-load the
                 # DirectoryIndex row (not in the caller's select_related), one
@@ -1174,6 +1204,16 @@ class FileIndex(models.Model):
             logger.error("Error checking file %s: %s", fs_entry, e)
             return None
 
+    def _set_content_shas(self, new_shas: tuple[str | None, str | None]) -> None:
+        """Store the SHAs of new content, and clear the values read from content this record had before."""
+        if self.file_sha256:
+            self.replaced_shas = (self.file_sha256, self.unique_sha256)
+            self.duration = None
+            self.is_animated = False
+            self.new_ftnail = None
+            self.is_generic_icon = False
+        self.file_sha256, self.unique_sha256 = new_shas
+
     def get_text_encoding(self) -> str:
         """
         Detect the text encoding of this file.
@@ -1185,7 +1225,8 @@ class FileIndex(models.Model):
         For async contexts, wrap with: await asyncio.to_thread(file.get_text_encoding)
 
         Returns:
-            Detected encoding string, defaults to 'utf-8' if detection fails
+            Detected encoding string. 'utf-8' if detection fails, or if the
+            part read is plain ASCII: the rest of the file may not be.
         """
         filename = self.full_filepathname
         try:
@@ -1202,21 +1243,22 @@ class FileIndex(models.Model):
                 if best_match is None:
                     return "utf-8"
                 encoding = best_match.encoding
-                return encoding or "utf-8"
+                return "utf-8" if encoding in ("", "ascii") else encoding
         except OSError:
             return "utf-8"
 
-    def get_text_encoding_cached(self) -> str:
+    def get_text_encoding_cached(self, file_stat: os.stat_result) -> str:
         """
-        Cache text encoding detection based on filename.
+        Return the text encoding of this file, detecting it once per version of the file.
 
-        Uses direct LRU cache access to avoid repeated encoding detection
-        for the same file. Cache key is the full file pathname.
+        Args:
+            file_stat: stat() result for the file. Its modification time and
+                size are part of the cache key.
 
         Returns:
-            Detected encoding string, defaults to 'utf-8' if detection fails
+            Detected encoding string, as returned by get_text_encoding()
         """
-        key = self.full_filepathname
+        key = hashkey(self.full_filepathname, file_stat.st_mtime_ns, file_stat.st_size)
         try:
             return FileIndex._encoding_cache[key]
         except KeyError:
@@ -1251,21 +1293,16 @@ class FileIndex(models.Model):
             if stat_info.st_size > max_text_file_size:
                 return f"<p><em>File too large to display ({stat_info.st_size:,} bytes). Maximum size: {max_text_file_size:,} bytes.</em></p>"
 
-            encoding = self.get_text_encoding_cached()
+            encoding = self.get_text_encoding_cached(stat_info)
 
             with open(filename, encoding=encoding) as f:
                 content = f.read()
 
                 # Process content based on type
                 if is_markdown:
-                    if FileIndex._markdown_processor is None:
-                        # Deferred: markdown2 is only needed to render markdown files —
-                        # imported once on first use, cached on the class.
-                        # pylint: disable-next=import-outside-toplevel
-                        import markdown2
-
-                        FileIndex._markdown_processor = markdown2.Markdown()
-                    return FileIndex._markdown_processor.convert(content)
+                    # A Markdown instance holds the state of the document being
+                    # converted, so threads cannot share one.
+                    return markdown2.Markdown().convert(content)
                 return content.replace("\n", "<br>")
 
         except UnicodeDecodeError:
@@ -1279,6 +1316,8 @@ class FileIndex(models.Model):
         Resolve a macOS alias file to its raw target path.
 
         Uses the macOS Foundation framework to resolve the alias bookmark.
+        Results are cached by path, modification time and size, so a replaced
+        alias file is resolved again.
         The result is the physical (drive-level) target; translate it to a
         gallery directory with DirectoryIndex.find_by_physical_path().
 
@@ -1289,15 +1328,48 @@ class FileIndex(models.Model):
             Raw resolved target path (stripped; case as returned by Foundation)
 
         Raises:
-            ValueError: If bookmark data cannot be created or resolved
+            ValueError: If the file cannot be read, or its bookmark data
+                cannot be created or resolved
         """
-        key = hashkey(alias_path)
+        try:
+            alias_stat = os.stat(alias_path)
+        except OSError as e:
+            raise ValueError(f"Error reading alias file: {e}") from e
+        key = hashkey(alias_path, alias_stat.st_mtime_ns, alias_stat.st_size)
         cached_val = cls._alias_cache.get(key)
         if cached_val is not None:
             return cached_val
         result = cls._resolve_alias_uncached(alias_path)
         cls._alias_cache[key] = result
         return result
+
+    @staticmethod
+    def stored_alias_target(alias_path: str) -> str | None:
+        """
+        Return the target path written in a macOS alias when it was created.
+
+        The path is available after the target has been moved or deleted, when
+        resolve_macos_alias() fails or returns the new location.
+
+        Args:
+            alias_path: Path to the macOS alias file
+
+        Returns:
+            The stored path, or None if the file holds no readable bookmark
+        """
+        # Deferred: the Foundation framework is macOS-only and must not be imported at
+        # module load time; no-name-in-module is a pyobjc stub limitation.
+        from Foundation import (  # pylint: disable=no-name-in-module,import-outside-toplevel
+            NSURL,
+            NSURLPathKey,
+        )
+
+        bookmark, _ = NSURL.bookmarkDataWithContentsOfURL_error_(NSURL.fileURLWithPath_(alias_path), None)
+        if bookmark is None:
+            return None
+        values = NSURL.resourceValuesForKeys_fromBookmarkData_([NSURLPathKey], bookmark)
+        stored_path = values.get(NSURLPathKey) if values else None
+        return str(stored_path).strip() if stored_path else None
 
     @staticmethod
     def _resolve_alias_uncached(path: str) -> str:

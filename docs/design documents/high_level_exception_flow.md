@@ -1,7 +1,7 @@
 # QuickBBS — High-Level Exception Flow
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-09-19  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-19
 
 **Companion to:** all per-app exception-taxonomy files
@@ -92,7 +92,8 @@ able to find from either direction.
 
 **Everything else stays inside one app.** `frontend`'s `DirectoryNotFoundError` and
 `DirectoryInvalidError` are raised and caught entirely within `frontend/views.py`.
-`cache_watcher` defines no custom exceptions and its broad catches are all local to
-its own startup/event-processing code. `user_preferences` has no exception handling
+`cache_watcher`'s `WatcherTimeout` is raised and caught in `cache_watcher/startup.py`,
+which stops the server, and the app's broad catches are all local to its own
+startup/event-processing code. `user_preferences` has no exception handling
 at all. None of these appear in this diagram because none of them cross a boundary —
 see each app's own file for its complete internal picture.

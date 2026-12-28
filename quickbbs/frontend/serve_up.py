@@ -82,7 +82,7 @@ def _parse_range_header(header: str, file_size: int) -> tuple[int, int] | None:
 def build_async_ranged_response(
     request,
     path: str,
-    file_size: int,
+    file_stat: os.stat_result,
     content_type: str,
     filename: str,
     expiration: int,
@@ -95,10 +95,14 @@ def build_async_ranged_response(
     both initial full-file requests (no Range header) and byte-range requests
     (Range header present, responds 206 Partial Content).
 
+    Last-Modified lets ConditionalGetMiddleware answer 304 when the browser's
+    copy is current. A browser resuming a download sends that date back as
+    If-Range, and gets the whole file if the date no longer matches.
+
     Args:
         request: Django request object.
         path: Absolute path to the video file on disk.
-        file_size: Size of the file in bytes (from os.fstat — no disk read).
+        file_stat: os.stat() result for the file, giving its size and modification time.
         content_type: MIME type string (e.g. "video/mp4").
         filename: Sanitized filename for Content-Disposition header.
         expiration: Cache-Control max-age in seconds.
@@ -107,7 +111,11 @@ def build_async_ranged_response(
         StreamingHttpResponse with appropriate status (200 or 206) and headers.
     """
     safe_filename = sanitize_filename_for_http(filename)
+    file_size = file_stat.st_size
+    last_modified = http_date(file_stat.st_mtime)
     range_header = request.META.get("HTTP_RANGE", "")
+    if request.META.get("HTTP_IF_RANGE", last_modified) != last_modified:
+        range_header = ""
     parsed = _parse_range_header(range_header, file_size) if range_header else None
 
     if parsed is None:
@@ -125,6 +133,7 @@ def build_async_ranged_response(
     )
     response["Accept-Ranges"] = "bytes"
     response["Content-Length"] = stop - start
+    response["Last-Modified"] = last_modified
     response["Cache-Control"] = f"public, max-age={expiration}"
     if status == 206:
         response["Content-Range"] = f"bytes {start}-{stop - 1}/{file_size}"

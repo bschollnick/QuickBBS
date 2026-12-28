@@ -21,12 +21,14 @@ DIRECTORY EXCLUSIONS (--exclude):
 
 import argparse
 import dataclasses
+import errno
 import os
 import shutil
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import NamedTuple
 
 import xattr
 from colorama import Fore, Style, init
@@ -36,6 +38,10 @@ init(autoreset=True)
 
 # Archive extensions to skip (replaces filedb._archives)
 ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z", ".lzh", ".gz"}
+
+# A source counts as newer than its copy only beyond this many seconds, the
+# coarsest timestamp step of the file systems in use (exFAT and FAT: 2 seconds).
+MODIFIED_TOLERANCE_SECONDS = 2.0
 
 # Filename sanitization translation table (faster than regex)
 FILENAME_TRANS = str.maketrans({"?": "", "/": "", ":": "", "#": "_", " ": "_"})
@@ -72,6 +78,8 @@ class ProcessingStats:
     start_time: float | None = None
     end_time: float | None = None
     max_count_reached: bool = False
+    # A source folder or color label could not be read; mirror cleanup is unsafe.
+    source_scan_incomplete: bool = False
 
     def start_timing(self) -> None:
         """Start the timing counter."""
@@ -122,14 +130,21 @@ class ProcessingStats:
             print(f"\nPerformance: {scan_rate:.1f} files/second")
 
 
+class ExistingFile(NamedTuple):
+    """Size and modification time of a file already in the target."""
+
+    size: int
+    modified: float
+
+
 @dataclasses.dataclass(slots=True)
 class ProcessingConfig:
     """Configuration for a file processing run."""
 
     operation: str
     max_count: int | None
-    # Per-destination-dir cache: casefolded sanitized filename -> size on disk
-    existing_files: dict[str, dict[str, int]]
+    # Per-destination-dir cache: casefolded sanitized filename -> size and date on disk
+    existing_files: dict[str, dict[str, ExistingFile]]
     # Mirror mode only: casefolded expected target paths, filled during the copy
     # scan for every color-labeled source file (copied, skipped, or failed).
     # None when not mirroring.
@@ -146,14 +161,21 @@ def get_color(filename: str | os.PathLike) -> int:
 
     Returns:
         Color code integer (0 = none, 1-7 = colors). Returns 0 when the file
-        has no FinderInfo attribute or cannot be read.
+        has no FinderInfo attribute.
+
+    Raises:
+        OSError: If the file or its attributes cannot be read.
     """
     try:
-        attrs = xattr.xattr(filename)
-        finder_attrs = attrs["com.apple.FinderInfo"]
+        # get() keeps the OSError that the [] lookup turns into a KeyError.
+        finder_attrs = xattr.xattr(filename).get("com.apple.FinderInfo")
         return (finder_attrs[9] >> 1) & 7
-    except (KeyError, OSError, IndexError):
+    except IndexError:
         return 0
+    except OSError as e:
+        if e.errno == errno.ENOATTR:
+            return 0
+        raise
 
 
 def copy_with_metadata(src: str, dst: str, move: bool = False) -> None:
@@ -187,19 +209,23 @@ def copy_with_metadata(src: str, dst: str, move: bool = False) -> None:
         os.remove(src)
 
 
-def scan_existing_files(dst_dir: str) -> dict[str, int]:
+def read_existing_file(path: str) -> ExistingFile:
+    """Return the size and modification time of a file on disk."""
+    stat_info = os.stat(path)
+    return ExistingFile(stat_info.st_size, stat_info.st_mtime)
+
+
+def scan_existing_files(dst_dir: str) -> dict[str, ExistingFile]:
     """Scan a destination directory and build its existence cache.
 
     Args:
         dst_dir: Destination directory path to scan.
 
     Returns:
-        Dict mapping casefolded sanitized filename to its size on disk. Empty
-        when the directory does not exist or cannot be read.
+        Dict mapping casefolded sanitized filename to its size and modification
+        time. Empty when the directory does not exist or cannot be read.
     """
-    cache: dict[str, int] = {}
-    if not os.path.exists(dst_dir):
-        return cache
+    cache: dict[str, ExistingFile] = {}
     try:
         for existing_file in os.listdir(dst_dir):
             # Normalize the same way we do for source files; casefold the
@@ -207,25 +233,27 @@ def scan_existing_files(dst_dir: str) -> dict[str, int]:
             normalized = existing_file.strip()
             sanitized = normalized.translate(FILENAME_TRANS)
             try:
-                size = os.path.getsize(os.path.join(dst_dir, existing_file))
+                existing = read_existing_file(os.path.join(dst_dir, existing_file))
             except OSError:
                 continue
-            cache[sanitized.casefold()] = size
+            cache[sanitized.casefold()] = existing
     except OSError:
-        pass  # Empty cache for inaccessible directories
+        pass  # Empty cache for missing or inaccessible directories
     return cache
 
 
-def handle_existing_target(src_file: str, existing_size: int, operation: str, stats: ProcessingStats) -> bool:
+def handle_existing_target(src_file: str, existing: ExistingFile, operation: str, stats: ProcessingStats) -> bool:
     """Decide whether an already-present target file lets us skip this source file.
 
-    A target entry only counts as existing when its size matches the source; a
-    mismatch (e.g. an interrupted copy) returns False so the caller re-copies.
+    A target entry only counts as existing when its size matches the source and
+    the source is not newer. Otherwise (an interrupted copy, or a source
+    replaced by a file of the same size) this returns False so the caller
+    re-copies.
     In move mode, a matching target finishes the move by removing the source.
 
     Args:
         src_file: Source file path.
-        existing_size: Size of the target file with the same normalized name.
+        existing: Size and date of the target file with the same normalized name.
         operation: "copy" or "move".
         stats: Statistics tracker updated in place.
 
@@ -233,10 +261,10 @@ def handle_existing_target(src_file: str, existing_size: int, operation: str, st
         True if the file was handled as already-existing and should be skipped.
     """
     try:
-        src_size = os.path.getsize(src_file)
+        source = read_existing_file(src_file)
     except OSError:
-        src_size = -1
-    if src_size != existing_size:
+        return False
+    if source.size != existing.size or source.modified - existing.modified > MODIFIED_TOLERANCE_SECONDS:
         return False
     stats.files_skipped_existing += 1
     if operation == "move":
@@ -259,14 +287,15 @@ def process_folder(
     """Process files in a folder, copying/moving only those with color labels.
 
     A file is skipped as "existing" only when the target holds a file with the
-    same normalized name AND the same size; a size mismatch (e.g. from an
-    interrupted copy) triggers a re-copy. In move mode, a skipped-existing file
+    same normalized name and size that is not older than the source; anything
+    else triggers a re-copy. In move mode, a skipped-existing file
     still has its source removed so the move completes.
 
     In mirror mode (config.expected_paths is not None), every color-labeled file
     is recorded in config.expected_paths — whether it was copied, skipped as
     existing, or failed to copy — so mirror_cleanup() never removes a target
-    file whose labeled source was seen during this scan.
+    file whose labeled source was seen during this scan. A file whose label
+    cannot be read is reported and sets stats.source_scan_incomplete.
 
     Args:
         src_dir: Source directory path.
@@ -305,7 +334,13 @@ def process_folder(
             continue
 
         # Check color label
-        color_code = get_color(src_file)
+        try:
+            color_code = get_color(src_file)
+        except OSError as e:
+            print(f"Error reading color label of {src_file}: {e}")
+            stats.errors_encountered += 1
+            stats.source_scan_incomplete = True
+            continue
         if color_code == 0:
             stats.files_skipped_no_color += 1
             continue
@@ -326,11 +361,11 @@ def process_folder(
         if dst_dir not in config.existing_files:
             config.existing_files[dst_dir] = scan_existing_files(dst_dir)
 
-        # Check directory-specific index: same name AND same size counts as existing.
-        # A size mismatch (e.g. an interrupted copy) falls through and re-copies.
+        # Check directory-specific index: same name and size, and not older than
+        # the source, counts as existing. Anything else falls through and re-copies.
         cache_key = dst_filename.casefold()
-        existing_size = config.existing_files[dst_dir].get(cache_key)
-        if existing_size is not None and handle_existing_target(src_file, existing_size, config.operation, stats):
+        existing = config.existing_files[dst_dir].get(cache_key)
+        if existing is not None and handle_existing_target(src_file, existing, config.operation, stats):
             continue
 
         # Ensure destination directory exists (only when we have files with color labels)
@@ -341,7 +376,7 @@ def process_folder(
         # Perform file operation
         try:
             copy_with_metadata(src_file, dst_file, move=config.operation == "move")
-            config.existing_files[dst_dir][cache_key] = os.path.getsize(dst_file)
+            config.existing_files[dst_dir][cache_key] = read_existing_file(dst_file)
             stats.files_actually_processed += 1
         except (OSError, shutil.Error) as e:
             print(f"Error processing {src_file}: {e}")
@@ -375,6 +410,7 @@ def directory_generator(
     root_src_dir: Path,
     root_target_dir: Path,
     exclude_fragments: list[str] | None = None,
+    on_unreadable: Callable[[OSError], None] | None = None,
 ) -> Generator[tuple[str, str, list[str]], None, None]:
     """Generate (src_dir, dst_dir, files) tuples for all directories containing files.
 
@@ -391,12 +427,14 @@ def directory_generator(
         exclude_fragments: Pre-lowercased directory name fragments to skip entirely.
             Any directory whose name contains a fragment (and all its descendants)
             is excluded from processing.
+        on_unreadable: Called with the error for each directory that cannot be
+            listed. Such a directory is otherwise skipped.
 
     Yields:
         Tuple of (src_dir, dst_dir, files) for each non-excluded directory with files.
     """
     frags = exclude_fragments or []
-    for src_dir, dirs, files in os.walk(root_src_dir, topdown=True):
+    for src_dir, dirs, files in os.walk(root_src_dir, topdown=True, onerror=on_unreadable):
         if frags:
             dirs[:] = [d for d in dirs if not is_excluded_dir(d, frags)]
         if not files:
@@ -500,12 +538,8 @@ def main(args: argparse.Namespace) -> None:
     if exclude_fragments:
         print(f"Excluding directories containing: {', '.join(exclude_fragments)}")
 
-    if not root_src_dir.exists():
-        print(f"Error: Source directory '{root_src_dir}' does not exist.")
-        sys.exit(1)
-
     if not root_src_dir.is_dir():
-        print(f"Error: Source path '{root_src_dir}' is not a directory.")
+        print(f"Error: Source path '{root_src_dir}' does not exist or is not a directory.")
         sys.exit(1)
 
     stats = ProcessingStats()
@@ -520,9 +554,14 @@ def main(args: argparse.Namespace) -> None:
 
     print("Processing directories...")
 
+    def report_unreadable_directory(error: OSError) -> None:
+        """Report a source directory that cannot be listed and mark the scan incomplete."""
+        print(f"Error reading {error.filename}: {error}")
+        stats.errors_encountered += 1
+        stats.source_scan_incomplete = True
+
     # Process directories sequentially (no threading - simpler and prevents race conditions)
-    scan_complete = True
-    for src_dir, dst_dir, files in directory_generator(root_src_dir, root_target_dir, exclude_fragments):
+    for src_dir, dst_dir, files in directory_generator(root_src_dir, root_target_dir, exclude_fragments, on_unreadable=report_unreadable_directory):
         try:
             if not process_folder(src_dir, dst_dir, files, config, stats):
                 break  # max_count reached
@@ -531,16 +570,16 @@ def main(args: argparse.Namespace) -> None:
             stats.errors_encountered += 1
             # This directory's files never entered expected_paths - mirror
             # cleanup would wrongly delete their targets
-            scan_complete = False
+            stats.source_scan_incomplete = True
 
     # Print newline after progress indicator
     print()
 
     if args.mirror:
-        if stats.max_count_reached or not scan_complete:
+        if stats.max_count_reached or stats.source_scan_incomplete:
             print(
                 f"{Fore.YELLOW}Mirror cleanup skipped: source scan incomplete "
-                f"(max-count reached or directory errors) - cleanup from a partial "
+                f"(max-count reached, or a folder or file could not be read) - cleanup from a partial "
                 f"scan could delete valid target files{Style.RESET_ALL}"
             )
         else:

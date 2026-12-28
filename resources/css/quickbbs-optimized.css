@@ -1,5 +1,23 @@
 /* QuickBBS Optimized Styles */
 
+/* Theme colors that Bulma has no variable for. quickbbs-theme.js sets data-theme on <html>. */
+:root {
+    --quickbbs-item-text: #000;
+    --quickbbs-grid-border: #000;
+    --quickbbs-link: #3273dc;
+    /* Share of a filetype's own (pastel) color in an item's background. */
+    --quickbbs-filetype-tint: 100%;
+}
+
+[data-theme=dark] {
+    /* Draws scrollbars and native form controls dark. */
+    color-scheme: dark;
+    --quickbbs-item-text: var(--bulma-text-strong);
+    --quickbbs-grid-border: var(--bulma-border);
+    --quickbbs-link: #7fb0ff;
+    --quickbbs-filetype-tint: 15%;
+}
+
 /* Spinner Overlay */
 #spinner-overlay {
     display: none;
@@ -15,7 +33,7 @@
 }
 
 #spinner {
-    background-color: white;
+    background-color: var(--bulma-scheme-main);
     padding: 4rem;
     border-radius: 16px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
@@ -55,7 +73,7 @@
 /* Navigation Link */
 .nav-link {
     font-size: 0.875rem;
-    color: #3273dc;
+    color: var(--quickbbs-link);
     text-decoration: none;
     white-space: nowrap;
     overflow: hidden;
@@ -68,7 +86,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 1px;
-    border: 1px solid #000;
+    border: 1px solid var(--quickbbs-grid-border);
     padding: 1px;
 }
 
@@ -83,11 +101,11 @@
 
 /* Dynamic Filetype Colors - CSS Custom Properties */
 :root {
-    --filetype-color: #ffffff;
+    --filetype-color: var(--bulma-scheme-main);
 }
 
 .filetype-bg {
-    background-color: var(--filetype-color);
+    background-color: color-mix(in srgb, var(--filetype-color) var(--quickbbs-filetype-tint), var(--bulma-scheme-main));
 }
 
 /* Responsive image/video sizing is defined in filetype-layout.css */

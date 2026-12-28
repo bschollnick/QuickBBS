@@ -196,7 +196,7 @@ def run_warmup_sequence(host: str, insecure: bool = False) -> dict[str, Any]:
                 print(f"  Fetch {i+1}/10: {bytes_read:,} bytes in {elapsed:.0f}ms")
                 total_warmup += 1
 
-            except Exception as e:
+            except httpx.HTTPError as e:
                 print(f"  Warning: Warmup request failed: {e}")
 
     print(f"\nPhase 1 complete: {total_warmup} requests completed")
@@ -308,7 +308,7 @@ def run_warmup_sequence(host: str, insecure: bool = False) -> dict[str, Any]:
                 if "timeout" in pool:
                     print(f"    Timeout: {pool['timeout']}s")
 
-    except Exception as e:
+    except (httpx.HTTPError, OSError, ValueError) as e:
         print(f"Warning: Server detection failed: {e}")
         server_info["server"] = "Unknown"
         server_info["http_protocol"] = "Unknown"
@@ -1201,7 +1201,7 @@ def main() -> int:
         try:
             with open(server_info_file, encoding="utf-8") as f:
                 results["server_config"] = json.load(f)
-        except Exception as e:  # pylint: disable=broad-exception-caught
+        except (OSError, ValueError) as e:
             print(f"Warning: Could not load server info: {e}", file=sys.stderr)
             results["server_config"] = {"server": "Unknown", "http_protocol": "Unknown"}
     else:
@@ -1213,7 +1213,7 @@ def main() -> int:
         try:
             with open(validation_file, encoding="utf-8") as f:
                 results["size_validation"] = json.load(f)
-        except Exception as e:  # pylint: disable=broad-exception-caught
+        except (OSError, ValueError) as e:
             print(f"Warning: Could not load size validation stats: {e}", file=sys.stderr)
 
     # Save JSON results for comparison

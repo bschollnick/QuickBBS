@@ -1,7 +1,7 @@
 # QuickBBS — High-Level Dependency Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-19  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-19
 
 **Companion to:** all per-app design documents and per-app ERDs
@@ -30,7 +30,7 @@ not by combining the per-app ERDs.
 
 ```mermaid
 graph TD
-    quickbbs["quickbbs<br/>(DirectoryIndex, FileIndex,<br/>Owners, Favorites)"]
+    quickbbs["quickbbs<br/>(DirectoryIndex, FileIndex,<br/>Owners, Favorite)"]
     frontend["frontend<br/>(no models — pure consumer)"]
     cache_watcher["cache_watcher<br/>(CacheStatisticsTracking)"]
     filetypes["filetypes<br/>(filetypes)"]

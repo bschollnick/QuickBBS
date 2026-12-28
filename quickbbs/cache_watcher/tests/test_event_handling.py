@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from django.test import TestCase
+from watchdog.events import DirModifiedEvent
 
 from cache_watcher.models import (
     CacheFileMonitorEventHandler,
@@ -263,3 +264,64 @@ class TestProcessBufferedEventsCallsInvalidateCachesDirectly(TestCase):
 
         mock_a2s.assert_not_called()
         mock_s2a.assert_not_called()
+
+
+class TestEventsArrivingDuringProcessing(TestCase):
+    """An event that arrives while a batch is processed is not left waiting for a later event."""
+
+    # pylint: disable=protected-access
+
+    def setUp(self) -> None:
+        optimized_event_buffer.clear()
+        self.addCleanup(optimized_event_buffer.clear)
+        timer_patch = patch("cache_watcher.models.threading.Timer")
+        self.timer_class = timer_patch.start()
+        self.addCleanup(timer_patch.stop)
+        connections_patch = patch("cache_watcher.models.close_old_connections")
+        connections_patch.start()
+        self.addCleanup(connections_patch.stop)
+        self.handler = CacheFileMonitorEventHandler()
+
+    def buffer_event(self, directory: str) -> None:
+        """Report a change in a directory."""
+        self.handler.on_modified(DirModifiedEvent(directory))
+
+    def test_another_timer_starts_for_the_late_event(self) -> None:
+        """The second run processes the late directory, and nothing is started after it."""
+        batches: list[set[str]] = []
+
+        def apply_changes(paths: set[str], *, log_prefix: str) -> None:  # pylint: disable=unused-argument
+            batches.append(paths)
+            if len(batches) == 1:
+                self.buffer_event("/late")
+
+        with patch("cache_watcher.models._apply_directory_changes", side_effect=apply_changes):
+            self.buffer_event("/first")
+            self.handler._process_buffered_events(self.handler.timer_generation)
+            assert self.timer_class.call_count == 2
+            self.handler._process_buffered_events(self.handler.timer_generation)
+
+        assert batches == [{"/first"}, {"/late"}]
+        assert self.timer_class.call_count == 2
+        assert self.handler.event_timer is None
+
+    def test_another_timer_starts_when_a_run_is_skipped(self) -> None:
+        """A run that finds another thread processing leaves its events for a new timer."""
+        self.buffer_event("/waiting")
+        with patch("cache_watcher.models.processing_semaphore") as semaphore:
+            semaphore.acquire.return_value = False
+            self.handler._process_buffered_events(self.handler.timer_generation)
+        assert self.timer_class.call_count == 2
+        assert optimized_event_buffer.size() == 1
+
+    def test_a_replaced_handler_starts_no_timer(self) -> None:
+        """cleanup() during a run stops that run from starting another timer."""
+
+        def apply_changes(_paths: set[str], *, log_prefix: str) -> None:  # pylint: disable=unused-argument
+            self.buffer_event("/late")
+            self.handler.cleanup()
+
+        with patch("cache_watcher.models._apply_directory_changes", side_effect=apply_changes):
+            self.buffer_event("/first")
+            self.handler._process_buffered_events(self.handler.timer_generation)
+        assert self.timer_class.call_count == 1

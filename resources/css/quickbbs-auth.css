@@ -16,9 +16,9 @@
     padding: 0.5em 0.75em;
     font-size: 1rem;
     line-height: 1.5;
-    color: #363636;
-    background-color: white;
-    border: 1px solid #dbdbdb;
+    color: var(--bulma-text-strong);
+    background-color: var(--bulma-scheme-main);
+    border: 1px solid var(--bulma-border);
     border-radius: 4px;
     box-shadow: inset 0 0.0625em 0.125em rgba(10, 10, 10, 0.05);
 }

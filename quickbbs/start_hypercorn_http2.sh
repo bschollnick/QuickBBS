@@ -6,7 +6,7 @@
 # Unlike Uvicorn, Hypercorn supports HTTP/2 via ALPN negotiation.
 #
 # Usage:
-#   ./start_hypercorn_http2.sh
+#   ./start_hypercorn_http2.sh [port | address:port]
 #
 # Requirements:
 #   - hypercorn (installed)
@@ -17,8 +17,10 @@
 # Change to the quickbbs directory (where manage.py is)
 cd "$(dirname "$0")"
 
+# Server address: SERVER_IP and SERVER_PORT, or the address given to this script
+source ./server_address.sh
+
 # Server configuration
-BIND_ADDRESS="0.0.0.0:8888"
 WORKERS="3"  # Adjust based on CPU cores (2-4 * num_cores)
 
 # SSL certificate paths (adjust to your certificate locations)

@@ -1,5 +1,9 @@
 # Download Endpoint Benchmarking with Locust
 
+**Date Created:** 2025-12-21  
+**Last Updated:** 2026-07-10  
+**Last Reviewed:** 2026-09-20
+
 This directory contains Locust-based benchmarking tools for testing QuickBBS download endpoints, designed to replicate Apache Benchmark (ab) functionality with better reporting and historical comparison.
 
 ## Quick Start

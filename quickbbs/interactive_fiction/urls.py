@@ -44,4 +44,5 @@ urlpatterns: list[URLPattern] = [
     path("<slug:slug>/image/<path:tag_name>/", story_views.story_image, name="if_story_image"),
     path("<slug:slug>/video/<path:tag_name>/", story_views.story_video, name="if_story_video"),
     path("<slug:slug>/cover/", story_views.story_cover, name="if_story_cover"),
+    path("<slug:slug>/styles.css", story_views.story_styles, name="if_story_styles"),
 ]

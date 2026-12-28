@@ -5,8 +5,9 @@ own normal work — the only touch to existing scan code is two call sites in
 quickbbs/management/commands/scan.py, not a change to update_database_from_disk
 itself:
 
-- ingest_stories(): after --add_files, create or refresh a Story for every
-  game bundle under Albums/interactive_fiction/.
+- ingest_stories(): after an --add_files scan that covers
+  Albums/interactive_fiction/, create or refresh a Story for every game
+  bundle in it.
 - verify_stories(): after --verify_files, tombstone Story rows whose source
   file is gone, and re-validate/refresh rows whose source file changed
   (sha256 drift) or reappeared after being tombstoned.
@@ -38,10 +39,10 @@ a story calling an EXTERNAL that only an undeclared plugin provides is
 then left unavailable with the reason in `game_ingestion_error`. An
 untrusted story is never checked, since checking would execute its code.
 
-Every real story candidate still goes through the same full validation
-(validate_story_upload, imported from interactive_fiction.story_views) —
-a mislabeled file that isn't compiled Ink is rejected and logged, never
-stored as a story.
+Every bundle's story goes through `validate_story_upload` (from
+interactive_fiction.story_creation): a file that isn't compiled Ink is
+rejected and logged, never stored as a story. A bundle's EXTERNALs need
+no Ink fallback, since its plugins bind them.
 """
 
 from __future__ import annotations
@@ -55,7 +56,6 @@ from typing import Any
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-
 from ink_engine.binding import ManifestMismatchError, check_required_plugins
 from ink_engine.bundle_integrity import (
     recorded_hashes,
@@ -69,11 +69,12 @@ from ink_engine.game_folder import (
     read_manifest,
 )
 from ink_engine.game_source import GameSourceError, open_game_source
+
 from interactive_fiction.bundle_media import build_cover_thumbnail
 from interactive_fiction.engine_api import discover_api_descriptors
 from interactive_fiction.images import find_file_by_path
 from interactive_fiction.models import Story
-from interactive_fiction.story_views import (
+from interactive_fiction.story_creation import (
     create_story_from_compiled_json,
     unique_story_slug,
     validate_story_upload,
@@ -659,7 +660,7 @@ def _ingest_one_bundle(owner, bundle_path: Path) -> bool:
             _record_game_ingestion_error(owner, bundle_path, error)
             return False
 
-        data, errors = validate_story_upload(source.read_bytes(main_story_file))
+        data, errors = validate_story_upload(source.read_bytes(main_story_file), require_fallbacks=False)
         if data is None:
             error = f"Game bundle '{bundle_path.name}': MAIN_STORY_FILE is not valid compiled Ink JSON: {'; '.join(errors)}"
             logger.error("Game bundle ingestion failed: %s", error)

@@ -38,8 +38,8 @@ from if_session.game_saves import (
 
 from interactive_fiction.game_saves_database import GameSavesDatabase
 from interactive_fiction.models import CurrentGame, Story
+from interactive_fiction.story_access import get_accessible_story
 from interactive_fiction.views import (
-    _get_accessible_story,
     _load_game_state,
     _render_play_content,
     _save_current_game,
@@ -67,7 +67,7 @@ def saves(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
 
@@ -109,7 +109,7 @@ def saves_save(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     current_game = get_object_or_404(CurrentGame, user=request.user, story=story)
@@ -154,7 +154,7 @@ def saves_load(request: HtmxHttpRequest, slug: str, slot: int) -> HttpResponse:
     Raises:
         Http404: If no accessible Story exists, or the slot is empty.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
 
@@ -188,7 +188,7 @@ def saves_export(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
         A JSON attachment download, or 404 if no accessible Story or
         matching SaveState exists.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
 
@@ -257,7 +257,7 @@ def saves_import(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
 
@@ -347,7 +347,7 @@ def saves_delete(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     try:
@@ -380,7 +380,7 @@ def saves_quicksave(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     current_game = get_object_or_404(CurrentGame, user=request.user, story=story)
@@ -413,7 +413,7 @@ def saves_quickload(request: HtmxHttpRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story exists, or there is no quicksave.
     """
-    story = _get_accessible_story(request, slug, defer_compiled=True)
+    story = get_accessible_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     try:

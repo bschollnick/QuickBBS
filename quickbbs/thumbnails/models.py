@@ -17,6 +17,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import connection, models, transaction
 from django.db.models import Q
 
+from filetypes.models import filetypes
 from frontend.serve_up import send_file_response
 from quickbbs.cache_registry import clear_layout_cache_for_directories
 from thumbnails.engine import (
@@ -206,9 +207,7 @@ class ThumbnailFiles(models.Model):
         if select_related_fileindex is None:
             raise ValueError("select_related_fileindex parameter is required")
 
-        from quickbbs.models import (
-            FileIndex,  # inline: circular import (fileindex.py → thumbnails.models)
-        )
+        from quickbbs.models import FileIndex  # inline: circular import (fileindex.py → thumbnails.models)
 
         # CRITICAL: Advisory lock for Gunicorn multi-process environments
         # Multiple worker processes generating the same thumbnail concurrently can cause corrupted/white
@@ -290,9 +289,7 @@ class ThumbnailFiles(models.Model):
             ValueError: When FileIndex records exist but could not be linked, or when
                 no FileIndex can be resolved after a successful link.
         """
-        from quickbbs.models import (
-            FileIndex,  # inline: circular import (fileindex.py → thumbnails.models)
-        )
+        from quickbbs.models import FileIndex  # inline: circular import (fileindex.py → thumbnails.models)
 
         # Get a FileIndex record for file path (prefer prefetched)
         index_data_item = thumbnail.FileIndex.first()
@@ -382,9 +379,8 @@ class ThumbnailFiles(models.Model):
             The thumbnail record, populated with blobs on success or unchanged
             (marked generic) on failure.
         """
-        from quickbbs.models import (
-            FileIndex,  # inline: circular import (fileindex.py → thumbnails.models)
-        )
+        # inline: circular import (fileindex.py → thumbnails.models)
+        from quickbbs.fileindex import FileIndex, clear_fileindex_caches
 
         # If already marked as generic, check if parent directory has been invalidated
         # If parent is invalidated (rescanned), retry thumbnail creation
@@ -408,12 +404,10 @@ class ThumbnailFiles(models.Model):
         filename = index_data_item.full_filepathname
         filetype = index_data_item.filetype
 
-        # CRITICAL: Skip alias/link files entirely
-        # Alias files (.link, etc.) should NEVER have thumbnails generated
-        # They should not be marked as generic_icon, just return empty thumbnail
-        if filetype and filetype.is_link:
-            # Return thumbnail without generating anything
-            # The view layer will handle displaying link icons appropriately
+        if not filetype.can_have_thumbnail:
+            # A link is shown with its target's thumbnail, so it is not marked generic.
+            if not filetype.is_link:
+                FileIndex.set_generic_icon_for_sha(file_sha256, is_generic=True, clear_cache=True)
             return thumbnail
 
         # Try to create thumbnails, but mark as generic on any failure
@@ -454,7 +448,8 @@ class ThumbnailFiles(models.Model):
                         filename=index_data_item.name,
                     )
 
-            elif filetype.is_pdf:
+            else:
+                # The remaining type that can have a thumbnail is PDF.
                 # "pdf" resolves to PDFKit only when settings.MACINTOSH_OPTIMIZATIONS
                 # is True (and the platform supports it); otherwise PyMuPDF.
                 thumbnails = create_thumbnails_from_path(
@@ -470,17 +465,6 @@ class ThumbnailFiles(models.Model):
                         f"PDF thumbnail creation returned empty result for {index_data_item.name}",
                         filename=index_data_item.name,
                     )
-            else:
-                # File type doesn't support custom thumbnails (text, archives, etc.)
-                # Mark ALL files with this SHA256 as generic (not just one)
-                # Use FileIndex classmethod to ensure layout cache is cleared
-                # print(
-                #     f"File type {filetype.fileext} doesn't support custom thumbnails, "
-                #     f"marking all instances as generic: {index_data_item.name}"
-                # )
-                FileIndex.set_generic_icon_for_sha(file_sha256, is_generic=True, clear_cache=True)
-
-                return thumbnail
 
             # Creation-time GPU-corruption safeguard (opt-in). A suspiciously
             # small, entirely white small-thumb is regenerated ONCE with the
@@ -530,6 +514,7 @@ class ThumbnailFiles(models.Model):
             logger.warning("File not found for %s: %s", index_data_item.name, e)
             index_data_item.delete_pending = True
             index_data_item.save(update_fields=["delete_pending"])
+            clear_fileindex_caches([index_data_item.file_sha256, index_data_item.unique_sha256])
 
             # Clear layout cache so gallery view reflects the removed file
             if index_data_item.home_directory_id:
@@ -679,13 +664,18 @@ class ThumbnailFiles(models.Model):
         if not blob:
             raise ThumbnailGenerationError(f"Thumbnail blob is empty for {filename}", filename=filename)
 
-        return send_file_response(
+        response = send_file_response(
             filename=filename,
             content_to_send=io.BytesIO(blob),
             mtype=mtype or "image/jpeg",
             attachment=False,
             expiration=300,
         )
+        # Lets ConditionalGetMiddleware answer 304 when the browser has this thumbnail.
+        # A filetype icon has no ETag, so it is replaced once a thumbnail exists.
+        if index_data_item is not None and index_data_item.unique_sha256:
+            response["ETag"] = f'"{index_data_item.unique_sha256}"'
+        return response
 
     # Batch thumbnail generation lives in quickbbs.tasks.generate_missing_thumbnails
     # (suppress_save=True + one bulk_update). Image decode there is sequential by
@@ -697,7 +687,8 @@ class ThumbnailFiles(models.Model):
         """
         Return a queryset of file SHA256 hashes that don't have valid thumbnails.
 
-        A file needs a thumbnail when either:
+        Only filetypes that can have a thumbnail are included
+        (``filetypes.thumbnail_extensions()``). Such a file needs one when either:
         1. It has no ThumbnailFiles link (``new_ftnail__isnull=True``), or
         2. Its linked ThumbnailFiles row has ``small_thumb`` NULL — the canonical
            "no thumbnail data" state (a record is linked before generation
@@ -728,6 +719,6 @@ class ThumbnailFiles(models.Model):
                 "QuerySet[FileIndexModel]",
                 directory.files_in_dir(sort=sort_ordering, fields_only=("file_sha256",), select_related=()),
             )
-            .filter(Q(new_ftnail__isnull=True) | Q(new_ftnail_id__in=missing_thumb_ids))
+            .filter(Q(new_ftnail__isnull=True) | Q(new_ftnail_id__in=missing_thumb_ids), filetype__in=filetypes.thumbnail_extensions())
             .values_list("file_sha256", flat=True)
         )

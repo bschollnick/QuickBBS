@@ -1,4 +1,4 @@
-<nav class="navbar is-light" role="navigation" aria-label="main navigation">
+<nav class="navbar" role="navigation" aria-label="main navigation">
   <div class="navbar-brand">
     <a class="navbar-item" href="{{ url('home') }}">
       <img src="{{ site_header_image_settings[0] }}" width="{{ site_header_image_settings[1] }}" height="{{ site_header_image_settings[2] }}" alt="Logo">
@@ -53,6 +53,11 @@
     </div>
 
     <div class="navbar-end">
+      <button type="button" class="navbar-item theme-toggle" data-theme-toggle>
+        <span class="icon theme-icon-auto" role="img" title="Theme: auto (follows your device)" aria-label="Theme: auto (follows your device)"><i class="fas fa-adjust"></i></span>
+        <span class="icon theme-icon-light" role="img" title="Theme: light" aria-label="Theme: light"><i class="fas fa-sun"></i></span>
+        <span class="icon theme-icon-dark" role="img" title="Theme: dark" aria-label="Theme: dark"><i class="fas fa-moon"></i></span>
+      </button>
       <!-- User dropdown -->
       {% include 'components/user_menu.jinja' %}
     </div>

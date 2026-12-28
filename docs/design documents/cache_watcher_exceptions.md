@@ -1,7 +1,7 @@
 # cache_watcher — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-25  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-25
 
 **Companion to:** [`cache_watcher_design.md`](cache_watcher_design.md)
@@ -11,9 +11,10 @@
 
 ## What this is
 
-`cache_watcher` defines no custom exception classes. This document lists every
-standard exception it catches or raises on purpose, in `cache_watcher/apps.py`,
-`cache_watcher/models.py` and `cache_watcher/watchdogmon.py`. The catches fall into
+`cache_watcher` defines one exception, `WatcherTimeout` (`cache_watcher/exceptions.py`).
+This document lists it and every standard exception the app catches or raises on purpose,
+in `cache_watcher/apps.py`, `cache_watcher/startup.py`, `cache_watcher/models.py` and
+`cache_watcher/watchdogmon.py`. The catches fall into
 three groups: electing the one worker process that runs the watchdog, broad catches
 around the third-party `watchdog` library (which documents no exception types), and
 database errors while applying buffered filesystem events. `admin.py` and the
@@ -23,32 +24,23 @@ database errors while applying buffered filesystem events. `admin.py` and the
 
 ## Startup: electing one worker to run the watchdog
 
-[`CacheWatcherConfig.ready()`](cache_watcher_design.md#ready) and the helpers it calls
-in `apps.py` make sure exactly one worker process starts the watchdog in a
-multi-worker production deployment:
+[`CacheWatcherConfig.ready()`](cache_watcher_design.md#ready) starts the watchdog directly
+in the development server and through `WatcherStartup` (`startup.py`) in production workers:
 
-- **Stale-lock detection** (`_remove_stale_lock()`) — reads the PID recorded in
-  `/tmp/quickbbs_watchdog.lock` and signals it with `os.kill(pid, 0)` to check liveness.
-  `ProcessLookupError` means the PID is gone, so the lock is stale: the file is
-  removed and the removal is logged at INFO. `PermissionError` means the PID exists
-  but is owned by another user, so it is treated as still running and the file is
-  kept. `(FileNotFoundError, ValueError)` around reading and parsing the file — no
-  file, or no PID in it — is the normal first-start case and returns without action.
-- **Lock acquisition** (`_acquire_watchdog_lock()`) — catches `OSError` (which
-  includes `BlockingIOError`) around opening the lock file and
-  `fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)`. Failing to acquire the lock
-  means another worker already holds it, so this worker logs a WARNING, closes the
-  file, logs an INFO that the watchdog is running elsewhere, and does not start its
-  own watchdog.
-- **Watchdog start itself** — both the dev-server path and the production-worker path
-  call `watchdog_manager.start()` inside one `except (RuntimeError, OSError)` in
-  `ready()`, which logs at ERROR with a traceback and continues; the application
-  still boots when the watchdog fails to start. Any other exception type from
-  `start()` propagates out of `ready()`.
-- **[`_cleanup_lock`](cache_watcher_design.md#41-appspy)** (registered via `atexit`)
-  catches `OSError` around releasing the flock and removing the lock file, and logs it
-  at ERROR. `_logging_is_open()` skips that logging, and the INFO on success, when the
-  interpreter is finalizing or a stdout, stderr or handler stream is already closed.
+- **`WatcherTimeout`** — raised by `WatcherStartup.keep_trying()` when the server still
+  has no watcher after `WATCHER_STARTUP_TIMEOUT` seconds. `_retry_or_stop_server()`, on a
+  background thread, logs it at CRITICAL with a traceback, sends `SIGTERM` to the process
+  that manages the workers, and re-raises it. `ProcessLookupError` from that signal means
+  the managing process is gone, so the worker signals itself.
+- **Lock acquisition** (`_take_lock()`) — catches `OSError` (which includes
+  `BlockingIOError`) around opening, locking and writing the lock file, logs at DEBUG,
+  closes the file and returns False. `attempt()` then checks which server holds the lock.
+- **Reading the holder** (`_holder_server_pid()`) — catches `(OSError, ValueError,
+  IndexError)`: with no readable record, the holder is treated as another server.
+- **Watchdog start itself** — `WatcherStartup.attempt()` and the development server's path
+  in `ready()` each catch `(RuntimeError, OSError)` around `watchdog_manager.start()` and
+  log at ERROR with a traceback. A production worker tries again; the development server
+  continues without a watchdog. Any other exception type propagates.
 
 ## Broad catches around the `watchdog` library
 

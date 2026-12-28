@@ -1,10 +1,8 @@
-"""Story image/video linking for the interactive_fiction app.
+"""Story image and video URLs for the interactive_fiction app.
 
-`# image: <tag_name>` and `# video: <tag_name>` Ink tags map to a real
-`FileIndex` row already synced into the gallery by the normal scanner
-(`quickbbs/management/commands/scan.py`) — this app never stores or decodes
-any bytes of its own.
-for the design this module implements.
+`# image: <tag>` and `# video: <tag>` Ink tags name files inside the
+story's bundle. `DjangoMediaResolver` turns them into URLs that
+`story_views.py` serves.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ from __future__ import annotations
 import os
 
 from django.urls import reverse
+from ink_engine.media_resolver import ResolvedMedia, media_kind
 
 from interactive_fiction.bundle_media import resolve_tag_in_bundle
 from interactive_fiction.models import Story
@@ -21,12 +20,8 @@ from quickbbs.models import DirectoryIndex, FileIndex
 def find_file_by_path(full_filepathname: str, *, additional_filters: dict[str, object] | None = None) -> FileIndex | None:
     """Resolve a gallery file's full path directly to its live FileIndex row.
 
-    Shared by story_views.py's upload()/edit() (resolving a "reference an
-    existing gallery file" lookups, and by
-    `interactive_fiction.ingestion.find_inkj_file_by_path` (which passes
-    additional_filters to also require a .inkj filetype). Lives here
-    rather than in ingestion.py to avoid a circular import (ingestion.py
-    already imports from story_views.py, which needs this function).
+    Used by ingestion.py's `find_inkj_file_by_path()`, which adds a
+    filetype filter, and `find_game_file_by_path()`.
 
     Resolves in two steps, both through existing DirectoryIndex machinery
     rather than a bespoke FileIndex query: first the containing directory,
@@ -89,12 +84,12 @@ def find_file_by_path(full_filepathname: str, *, additional_filters: dict[str, o
 _MEDIA_KIND_URL_NAMES: dict[str, str] = {"image": "if_story_image", "video": "if_story_video"}
 
 
-class DjangoMediaResolver:  # pylint: disable=too-few-public-methods
+class DjangoMediaResolver:
     """Resolves a turn's media tags against the story's own bundle.
 
     `ink_engine.media_resolver.MediaResolver`'s Django-backed
-    implementation. The game's shipped `image_resolver.py` decides what a
-    tag means, so one fix to those rules reaches both applications.
+    implementation. A trusted game's shipped `image_resolver.py` decides
+    what a tag means, so one fix to those rules reaches both applications.
     """
 
     def __init__(self, story: Story) -> None:
@@ -126,8 +121,12 @@ class DjangoMediaResolver:  # pylint: disable=too-few-public-methods
         bundle = self._story.bundle_path
         if bundle is None:
             return []
-        # The game answers its own tags, by the rules it ships.
-        available = {tag_name for _kind, tag_name in requests if resolve_tag_in_bundle(bundle, _kind, tag_name) is not None}
+        # A trusted game answers its own tags, by the rules it ships.
+        available = {
+            tag_name
+            for _kind, tag_name in requests
+            if resolve_tag_in_bundle(bundle, tag_name, is_engine_trusted=self._story.is_engine_trusted) is not None
+        }
         grouped: dict[str, list[str]] = {kind: [] for kind in _MEDIA_KIND_URL_NAMES}
         for kind, tag_name in requests:
             if tag_name in available:
@@ -137,3 +136,29 @@ class DjangoMediaResolver:  # pylint: disable=too-few-public-methods
         for kind, url_name in _MEDIA_KIND_URL_NAMES.items():
             urls.extend(reverse(url_name, args=[self._story.slug, tag_name]) for tag_name in grouped[kind])
         return urls
+
+    def resolve_each(self, requests: list[tuple[str, str]]) -> list[ResolvedMedia | None]:
+        """Resolve media requests in order against the story's bundle.
+
+        Args:
+            requests: `ink_engine.media_resolver.parse_media_tags()`'s own
+                output.
+
+        Returns:
+            One entry per request, in request order: the kind of the bundle
+            file found (`media_kind()`) and its `if_story_image` or
+            `if_story_video` URL, or None when the game does not resolve the
+            tag or the story has no bundle.
+        """
+        bundle = self._story.bundle_path
+        if bundle is None:
+            return [None] * len(requests)
+        answers: list[ResolvedMedia | None] = []
+        for kind, tag_name in requests:
+            member = resolve_tag_in_bundle(bundle, tag_name, is_engine_trusted=self._story.is_engine_trusted)
+            if member is None:
+                answers.append(None)
+                continue
+            found_kind = media_kind(member, kind)
+            answers.append(ResolvedMedia(found_kind, reverse(_MEDIA_KIND_URL_NAMES[found_kind], args=[self._story.slug, tag_name])))
+        return answers

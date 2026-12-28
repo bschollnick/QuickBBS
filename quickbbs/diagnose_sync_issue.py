@@ -8,6 +8,7 @@ This simulates the sync process to identify what's causing the issue.
 from __future__ import annotations
 
 import os
+import traceback
 from pathlib import Path
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "quickbbs.settings")
@@ -139,10 +140,8 @@ def analyze_sync_for_directory(fqpn: str):
             print("✓ No case mismatches found")
         print()
 
-    except Exception as e:
+    except OSError as e:
         print(f"Error scanning filesystem: {e}")
-        import traceback
-
         traceback.print_exc()
 
 
@@ -184,7 +183,8 @@ def find_directories_with_issues():
             if case_mismatches > 0:
                 problematic_dirs.append((directory.fqpndirectory, case_mismatches, len(db_files)))
 
-        except Exception as error:  # noqa: BLE001  (a diagnostic scan reports and moves on)
+        # A diagnostic scan reports an unreadable directory and moves on.
+        except OSError as error:
             print(f"  skipped {directory.fqpndirectory}: {type(error).__name__}: {error}")
             continue
 

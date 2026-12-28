@@ -30,7 +30,6 @@ cannot load them itself.
 
 from __future__ import annotations
 
-import functools
 import importlib
 import logging
 import re
@@ -39,10 +38,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ink_engine.binding import resolve_bindings
+from ink_engine.discovery import game_package
 from ink_engine.engine import BindingSandbox, load_list_defs
 from ink_engine.game_folder import GameFolderError, plugin_denied_text
 from ink_engine.game_panel import CommandResult, GamePanel
 from ink_engine.game_source import GameSourceError
+
 from interactive_fiction.engine_api import discover_api_descriptors
 from interactive_fiction.ingestion import read_manifest_value
 from interactive_fiction.models import (
@@ -141,14 +142,6 @@ def binding_sandbox_for(story: Story, engine_state: dict[str, Any] | None = None
             )
             continue
         active_names.append(name)
-
-    # Activation order is precedence: a later plugin's binding wins a name
-    # collision. The game's manifest fixes that order; a name the manifest
-    # does not list (an opt-in row left over from before the game's own
-    # plugin took the name over) goes first, so it can never shadow the
-    # game's own binding.
-    manifest_order = [name for name in (story.game_required_plugins or []) if name in active_names]
-    active_names = [name for name in active_names if name not in manifest_order] + manifest_order
 
     list_defs = load_list_defs(story.compiled_json)
 
@@ -288,8 +281,9 @@ def _game_module(story: Story, module_stem: str) -> Any:
         module_stem: The bare filename, without `.py` (e.g. "sidebar").
 
     Returns:
-        The module, or None when this story is untrusted, has no game
-        folder, or that folder has no such file.
+        The module, imported from the package the folder or bundle holds,
+        or None when this story is untrusted, has no game folder, or the
+        game has no such file.
     """
     if not story.is_engine_trusted:
         return None
@@ -303,8 +297,8 @@ def _game_module(story: Story, module_stem: str) -> Any:
     # not matter.
     discover_api_descriptors()
     try:
-        return importlib.import_module(f"{game_dir.name}.{module_stem}")
-    except ModuleNotFoundError:
+        return importlib.import_module(f"{game_package(game_dir)}.{module_stem}")
+    except (ModuleNotFoundError, ValueError):
         return None
 
 
@@ -415,13 +409,13 @@ def game_panel_command_result(story: Story, engine_state: dict[str, Any], global
 _LINK_ATTRIBUTE_RE = re.compile(r'\s(?:href|src)="[^"]*"', re.IGNORECASE)
 
 
-@functools.cache
 def _screen_markdown() -> Any:
-    """Return the shared Markdown processor for plugin-denied screens.
+    """Return a new Markdown processor for one plugin-denied screen.
 
-    Deferred like `fileindex.py`'s own: markdown2 is only needed when an
-    untrusted story is actually opened. `safe_mode="escape"` because the
-    text comes from the untrusted Albums tree.
+    An instance holds the state of the document being converted, so threads
+    cannot share one. `safe_mode="escape"` because the text comes from the
+    untrusted Albums tree. markdown2 is imported here because it is only
+    needed when an untrusted story is opened.
     """
     # pylint: disable-next=import-outside-toplevel
     import markdown2

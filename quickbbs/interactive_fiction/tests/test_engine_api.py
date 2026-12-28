@@ -11,11 +11,11 @@ import sys
 import textwrap
 from pathlib import Path
 
+import ink_engine.engine_plugins
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
-
-import ink_engine.engine_plugins
 from ink_engine.engine import InkRuntimeState, load_story_root
+
 from interactive_fiction.engine_api import (
     clear_api_descriptor_cache,
     discover_api_descriptors,
@@ -75,7 +75,20 @@ class DiscoverApiDescriptorsTests(AlbumsRootMixin, SimpleTestCase):
         deliberately."""
         descriptors = discover_api_descriptors()
         self.assertEqual(
-            {"scheduling", "location_graph", "character_occupancy", "characters", "cost_table", "skills", "quests", "inventory"},
+            {
+                "scheduling",
+                "location_graph",
+                "character_occupancy",
+                "characters",
+                "cost_table",
+                "skills",
+                "quests",
+                "inventory",
+                "event_pool",
+                "notes_log",
+                "wardrobe",
+                "cheats",
+            },
             set(descriptors),
         )
 
@@ -491,6 +504,7 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
         )
 
     def test_a_trusted_bundle_is_importable(self):
+        """A bundle whose story row is trusted is in the importable module names."""
         bundle = self._make_bundle()
         self._story_for(bundle, trusted=True)
         self.addCleanup(sys.modules.pop, "trustgame", None)
@@ -514,6 +528,7 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
         self.assertNotIn("untrusted", _trusted_game_module_names())
 
     def test_a_bundle_with_no_story_row_is_not(self):
+        """A bundle with no story row is left out of the importable module names."""
         self._make_bundle("orphan")
 
         from interactive_fiction.engine_api import (  # pylint: disable=import-outside-toplevel

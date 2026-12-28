@@ -42,6 +42,8 @@ class filetypes(models.Model):
 
     icon_filename = models.CharField(max_length=384, default="", blank=True)  # FQFN of the file itself
     color = models.CharField(max_length=7, default="000000")
+    # Cell background in dark mode; color is the light mode one. Hex digits without the "#".
+    dark_bg_color = models.CharField(max_length=7, default="2E2E2E")
 
     # ftypes dictionary in constants / ftypes
     filetype = models.IntegerField(default=0, blank=True, null=True)
@@ -69,9 +71,6 @@ class filetypes(models.Model):
     dirs_filetype_data: "RelatedManager[DirectoryIndex]"  # From DirectoryIndex.filetype
     file_filetype_data: "RelatedManager[FileIndex]"  # From FileIndex.filetype
 
-    def __unicode__(self) -> str:
-        return f"{self.fileext}"
-
     def __str__(self) -> str:
         return f"{self.fileext}"
 
@@ -95,6 +94,28 @@ class filetypes(models.Model):
             attachment=False,
             expiration=300,
         )
+
+    @property
+    def can_have_thumbnail(self) -> bool:
+        """
+        Return True if thumbnails are made from files of this type.
+
+        Images, movies and PDFs have one. Generic types are shown with their
+        filetype icon, and links with the thumbnail of their target.
+        """
+        return not self.generic and not self.is_link and (self.is_image or self.is_movie or self.is_pdf)
+
+    @staticmethod
+    def thumbnail_extensions() -> list[str]:
+        """
+        Return the extensions of every type that can have a thumbnail.
+
+        Reads the in-memory dict loaded by get_ftype_dict() — no DB query.
+
+        Returns:
+            Values for a `filetype__in` filter, e.g. [".jpg", ".mp4", ".pdf"].
+        """
+        return [fileext for fileext, filetype in get_ftype_dict().items() if filetype.can_have_thumbnail]
 
     @staticmethod
     def _normalize_extension(fileext: str) -> str:

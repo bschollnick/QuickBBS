@@ -11,6 +11,7 @@ Tests cover:
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -215,12 +216,63 @@ class TestProcessLinkFileAlias(AliasResolutionTestBase):
             result = FileIndex.process_link_file(Path("/fake/x.alias"), alias_filetype, "x.alias")
         assert result is None
 
+    def test_stored_path_is_used_when_the_target_is_gone(self) -> None:
+        """A real alias to a deleted directory resolves through the path stored in it."""
+        foundation = pytest.importorskip("Foundation")
+        original = os.path.join(self.temp_dir, "masters", "videos", "diana")
+        os.makedirs(original, exist_ok=True)
+        alias = os.path.join(self.temp_dir, "diana-videos.alias")
+        kind = foundation.NSURLBookmarkCreationSuitableForBookmarkFile
+        bookmark, _ = foundation.NSURL.fileURLWithPath_(original).bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error_(
+            kind, None, None, None
+        )
+        foundation.NSURL.writeBookmarkData_toURL_options_error_(bookmark, foundation.NSURL.fileURLWithPath_(alias), kind, None)
+        shutil.rmtree(original)
+        with pytest.raises(ValueError, match="Error resolving bookmark data"):
+            FileIndex.resolve_macos_alias(alias)
+
+        with override_settings(ALIAS_MAPPING={}), self.assertNoLogs("quickbbs", level="INFO"):
+            result = FileIndex.process_link_file(Path(alias), SimpleNamespace(fileext=".alias"), "diana-videos.alias")
+        assert result is not None
+        assert result.pk == self.dirs["albums/hentai_idea/test/videos/diana"].pk
+
     def test_dangling_bookmark_returns_none(self) -> None:
         """A bookmark that raises ValueError (deleted master) returns None."""
         alias_filetype = SimpleNamespace(fileext=".alias")
         with patch.object(FileIndex, "resolve_macos_alias", side_effect=ValueError("Error creating bookmark data")):
             result = FileIndex.process_link_file(Path("/fake/dead.alias"), alias_filetype, "dead.alias")
         assert result is None
+
+
+# ===========================================================================
+# resolve_macos_alias — cache
+# ===========================================================================
+
+
+class TestAliasCache:
+    """FileIndex.resolve_macos_alias() caching."""
+
+    def test_unchanged_alias_is_resolved_once(self, tmp_path) -> None:
+        """A second call for the same file is answered from the cache."""
+        alias = tmp_path / "friend.alias"
+        alias.write_bytes(b"bookmark")
+        with patch.object(FileIndex, "_resolve_alias_uncached", side_effect=["/first", "/second"]):
+            assert FileIndex.resolve_macos_alias(str(alias)) == "/first"
+            assert FileIndex.resolve_macos_alias(str(alias)) == "/first"
+
+    def test_replaced_alias_of_the_same_size_is_resolved_again(self, tmp_path) -> None:
+        """A newer file at the same path is not answered from the old entry."""
+        alias = tmp_path / "friend.alias"
+        alias.write_bytes(b"bookmark")
+        with patch.object(FileIndex, "_resolve_alias_uncached", side_effect=["/first", "/second"]):
+            assert FileIndex.resolve_macos_alias(str(alias)) == "/first"
+            os.utime(alias, (0, alias.stat().st_mtime + 10))
+            assert FileIndex.resolve_macos_alias(str(alias)) == "/second"
+
+    def test_missing_alias_raises_value_error(self, tmp_path) -> None:
+        """A missing file raises the error process_link_file() handles."""
+        with pytest.raises(ValueError, match="Error reading alias file"):
+            FileIndex.resolve_macos_alias(str(tmp_path / "gone.alias"))
 
 
 # ===========================================================================

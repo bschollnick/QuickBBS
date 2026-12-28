@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from io import StringIO
+from unittest import mock
 
 import pytest
 from django.core.management import call_command
@@ -14,9 +16,11 @@ from filetypes.models import filetypes
 from quickbbs.common import normalize_fqpn
 from quickbbs.management.commands.add_directories import add_directories
 from quickbbs.management.commands.add_files import add_files
+from quickbbs.management.commands.management_helper import invalidate_directories_with_null_sha256
 from quickbbs.management.commands.scan import (
     _process_directory_verification_chunk,
     verify_directories,
+    verify_files,
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
@@ -35,6 +39,7 @@ class ScanCommandTestBase(AlbumsRootTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.keep_connection_open("quickbbs.management.commands.scan")
+        self.keep_connection_open("quickbbs.management.commands.add_directories")
 
 
 class TestHandleStartValidation(ScanCommandTestBase):
@@ -154,11 +159,71 @@ class TestVerifyDirectories(ScanCommandTestBase):
         assert present_dir is not None and stale_dir is not None
         shutil.rmtree(stale_path)
 
-        deleted_count = _process_directory_verification_chunk([present_dir.pk, stale_dir.pk], deleted_count=0)
+        deleted_count, changed_count = _process_directory_verification_chunk([present_dir.pk, stale_dir.pk], deleted_count=0, changed_count=0)
 
-        assert deleted_count == 1
+        assert (deleted_count, changed_count) == (1, 0)
         assert DirectoryIndex.objects.filter(pk=present_dir.pk).exists()
         assert not DirectoryIndex.objects.filter(pk=stale_dir.pk).exists()
+
+
+class TestVerifyDirectoriesFindsUnflaggedChanges(ScanCommandTestBase):
+    """--verify_directories compares every directory with the disk, whether or not it is flagged."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.paths = {name: os.path.join(self.albums_dir, name) for name in ("changed", "same", "removed")}
+        for path in self.paths.values():
+            os.makedirs(path)
+            os.utime(path, (1_000_000, 1_000_000))
+        add_directories()
+        DirectoryIndex.objects.update(cache_invalidated=False)
+
+    @staticmethod
+    def directory(name: str) -> DirectoryIndex | None:
+        """Return the record of a directory, by its name."""
+        return DirectoryIndex.objects.filter(fqpndirectory__endswith=f"/{name}/").first()
+
+    def test_a_changed_directory_is_flagged(self) -> None:
+        """Its modification time is saved, so it is not flagged again by the next run."""
+        os.utime(self.paths["changed"], (2_000_000, 2_000_000))
+        with mock.patch("quickbbs.management.commands.scan.invalidate_empty_directories"):
+            call_command("scan", "--verify_directories")
+            changed, same = self.directory("changed"), self.directory("same")
+            assert changed is not None and same is not None
+            assert (changed.cache_invalidated, changed.lastmod) == (True, 2_000_000)
+            assert not same.cache_invalidated
+
+            DirectoryIndex.objects.update(cache_invalidated=False)
+            call_command("scan", "--verify_directories")
+        assert not DirectoryIndex.objects.filter(cache_invalidated=True).exists()
+
+    def test_new_directories_are_added_at_any_depth(self) -> None:
+        """New directories are flagged, so that their files are scanned."""
+        os.makedirs(os.path.join(self.paths["same"], "new", "nested"))
+        call_command("scan", "--verify_directories")
+        nested = self.directory("same/new/nested")
+        assert nested is not None and nested.cache_invalidated
+
+    def test_an_unmounted_drive_removes_nothing(self) -> None:
+        """Every directory is missing when the drive is, so nothing is changed."""
+        before = DirectoryIndex.objects.count()
+        moved = self.albums_dir + "-unmounted"
+        os.rename(self.albums_dir, moved)
+        try:
+            verify_directories()
+            verify_files()
+        finally:
+            os.rename(moved, self.albums_dir)
+        assert DirectoryIndex.objects.count() == before
+
+    def test_an_unreadable_directory_is_kept(self) -> None:
+        """Only a directory that is gone is removed."""
+        directory = self.directory("removed")
+        assert directory is not None
+        with mock.patch("quickbbs.management.commands.scan.os.stat", side_effect=PermissionError("denied")):
+            counts = _process_directory_verification_chunk([directory.pk], deleted_count=0, changed_count=0)
+        assert counts == (0, 0)
+        assert self.directory("removed") is not None
 
 
 class TestAddDirectoriesIndependentValidation(ScanCommandTestBase):
@@ -166,6 +231,7 @@ class TestAddDirectoriesIndependentValidation(ScanCommandTestBase):
     without relying on scan.py.handle() having already validated it."""
 
     def test_rejects_out_of_tree_start_path(self):
+        """A start path outside the albums root adds nothing."""
         outside = tempfile.mkdtemp()
         try:
             add_directories(max_count=0, start_path=outside)
@@ -174,6 +240,7 @@ class TestAddDirectoriesIndependentValidation(ScanCommandTestBase):
             shutil.rmtree(outside, ignore_errors=True)
 
     def test_rejects_sibling_prefix_start_path(self):
+        """A start path beside the albums root that shares its name's prefix adds nothing."""
         sibling_root = self.albums_dir + "-backup"
         os.makedirs(sibling_root, exist_ok=True)
         try:
@@ -189,6 +256,7 @@ class TestAddFilesIndependentValidation(ScanCommandTestBase):
     fall back to processing the whole tree when that happens."""
 
     def test_rejects_out_of_tree_start_path(self):
+        """A start path outside the albums root adds nothing."""
         outside = tempfile.mkdtemp()
         try:
             initial_count = DirectoryIndex.objects.count()
@@ -212,10 +280,6 @@ class TestAddFilesIndependentValidation(ScanCommandTestBase):
         own, independent of whether the current query happens to already
         be harmless.
         """
-        from quickbbs.management.commands.management_helper import (
-            invalidate_directories_with_null_sha256,
-        )
-
         present_path = os.path.join(self.albums_dir, "present")
         os.makedirs(present_path, exist_ok=True)
         _, directory = DirectoryIndex.add_directory(present_path + os.sep)
@@ -238,3 +302,160 @@ class TestAddFilesIndependentValidation(ScanCommandTestBase):
             assert invalidated_count == 0
         finally:
             shutil.rmtree(outside, ignore_errors=True)
+
+
+class TestAddFilesGameIngestion(ScanCommandTestBase):
+    """--add_files ingests games only when the scan covers the games folder."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.keep_connection_open("quickbbs.management.commands.add_files")
+        for name in ("interactive_fiction/a_game", "interactive_fiction_notes", "people"):
+            os.makedirs(os.path.join(self.albums_dir, name))
+
+    def _ingests(self, *start: str) -> bool:
+        """Return True if an --add_files scan with these options ingests games."""
+        with mock.patch("quickbbs.management.commands.scan.ingest_stories", return_value=0) as ingest:
+            call_command("scan", "--add_files", *start)
+        return ingest.called
+
+    def test_scans_that_cover_the_games_folder_ingest(self) -> None:
+        """No --start, the albums root, the games folder and a game folder all ingest."""
+        assert self._ingests()
+        for name in ("", "interactive_fiction", "Interactive_Fiction", "interactive_fiction/a_game"):
+            with self.subTest(start=name):
+                assert self._ingests(f"--start={os.path.join(self.albums_dir, name)}")
+
+    def test_scans_elsewhere_do_not_ingest(self) -> None:
+        """A different folder, or one that only shares the name's prefix, does not ingest."""
+        for name in ("people", "interactive_fiction_notes"):
+            with self.subTest(start=name):
+                assert not self._ingests(f"--start={os.path.join(self.albums_dir, name)}")
+
+
+class TestLinkRepair(ScanCommandTestBase):
+    """Link files are repaired by scan and by repair_link_targets."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.keep_connection_open(
+            "quickbbs.management.commands.add_directories",
+            "quickbbs.management.commands.add_files",
+            "quickbbs.directoryindex",
+        )
+        self.add_directory("a_people")
+        with open(os.path.join(self.albums_dir, "a_people", "go*albums__z_videos.link"), "wb"):
+            pass
+
+    def link(self) -> FileIndex:
+        """Return the record of the link file."""
+        return FileIndex.objects.get(filetype__is_link=True)
+
+    def test_link_scanned_before_its_target_is_repaired_at_the_end(self):
+        """A target that appears during the scan is found by the closing check."""
+
+        def copy_target(**_options: object) -> None:
+            """Stand in for a scan step during which the target is copied."""
+            assert self.link().virtual_directory is None
+            os.makedirs(os.path.join(self.albums_dir, "z_videos"))
+
+        with mock.patch("quickbbs.management.commands.scan.add_thumbnails", side_effect=copy_target):
+            call_command("scan", "--add_files", "--add_thumbnails")
+        target = self.link().virtual_directory
+        assert target is not None and target.name == "z_videos"
+
+    def test_links_are_repaired_before_the_first_operation(self):
+        """A link that can be resolved is already correct when the first operation runs."""
+        call_command("scan", "--add_files")
+        os.makedirs(os.path.join(self.albums_dir, "z_videos"))
+
+        def check_link(**_options: object) -> None:
+            """Assert that the link has its target."""
+            assert self.link().virtual_directory is not None
+
+        with mock.patch("quickbbs.management.commands.scan.verify_directories", side_effect=check_link) as operation:
+            call_command("scan", "--verify_directories")
+        operation.assert_called_once()
+
+    def test_repair_command_repairs_a_broken_link(self):
+        """repair_link_targets gives a recorded link its target once the target exists."""
+        call_command("scan", "--add_files")
+        assert self.link().virtual_directory is None
+        os.makedirs(os.path.join(self.albums_dir, "z_videos"))
+        call_command("repair_link_targets")
+        target = self.link().virtual_directory
+        assert target is not None and target.name == "z_videos"
+
+    def test_repair_command_is_quiet_about_a_healthy_link(self):
+        """A link that is already correct is counted, and neither named nor logged."""
+        os.makedirs(os.path.join(self.albums_dir, "z_videos"))
+        call_command("scan", "--add_files")
+        output = StringIO()
+        with self.assertNoLogs("quickbbs", level="INFO"):
+            call_command("repair_link_targets", stdout=output)
+        assert "Checked: 1   Repointed: 0" in output.getvalue()
+        assert "z_videos" not in output.getvalue().lower()
+
+
+class TestUnflaggedChanges(AlbumsRootTestCase):
+    """--verify_files finds changes in directories that nothing flagged; --add_files does not look at them."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for module in ("directoryindex", "management.commands.scan", "management.commands.add_files", "management.commands.add_directories"):
+            self.keep_connection_open(f"quickbbs.{module}")
+        for name in ("added", "removed", "edited"):
+            os.makedirs(os.path.join(self.albums_dir, name))
+            for file_name in ("one.txt", "two.txt"):
+                self.write(name, file_name, f"{name} {file_name}")
+        call_command("scan", "--add_directories", "--add_files")
+        DirectoryIndex.objects.update(cache_invalidated=False)
+
+        self.edited_sha256 = self.files("edited")["two.txt"]
+        self.write("added", "three.txt", "new")
+        os.remove(os.path.join(self.albums_dir, "removed", "two.txt"))
+        self.write("edited", "two.txt", "different content")
+
+    def write(self, directory: str, name: str, content: str) -> None:
+        """Write a text file in a directory under the albums root."""
+        with open(os.path.join(self.albums_dir, directory, name), "w", encoding="utf-8") as file:
+            file.write(content)
+
+    @staticmethod
+    def files(directory: str) -> dict[str, str | None]:
+        """Return the SHA256 of each file the database holds for a directory, by lowercase name."""
+        rows = FileIndex.objects.filter(home_directory__fqpndirectory__endswith=f"/{directory}/", delete_pending=False)
+        return {name.lower(): sha256 for name, sha256 in rows.values_list("name", "file_sha256")}
+
+    def test_verify_files_rescans_every_directory(self) -> None:
+        """Added, removed and edited files are all found, and no directory is left flagged."""
+        call_command("scan", "--verify_files")
+        assert set(self.files("added")) == {"one.txt", "two.txt", "three.txt"}
+        assert set(self.files("removed")) == {"one.txt"}
+        assert self.files("edited")["two.txt"] != self.edited_sha256
+        assert not DirectoryIndex.objects.filter(cache_invalidated=True).exists()
+
+    def test_verify_files_stays_under_start(self) -> None:
+        """--start limits the rescan to one part of the tree."""
+        call_command("scan", "--verify_files", f"--start={os.path.join(self.albums_dir, 'added')}")
+        assert len(self.files("added")) == 3
+        assert len(self.files("removed")) == 2
+
+    def test_add_files_rescans_only_flagged_directories(self) -> None:
+        """An unflagged directory is skipped; once flagged, it is rescanned."""
+        call_command("scan", "--add_files")
+        assert len(self.files("added")) == 2
+        DirectoryIndex.objects.filter(fqpndirectory__endswith="/added/").update(cache_invalidated=True)
+        call_command("scan", "--add_files")
+        assert len(self.files("added")) == 3
+        assert len(self.files("removed")) == 2
+
+    def test_the_documented_full_scan_finds_directory_changes(self) -> None:
+        """The two --verify operations together also handle new and deleted directories."""
+        shutil.rmtree(os.path.join(self.albums_dir, "removed"))
+        os.makedirs(os.path.join(self.albums_dir, "created"))
+        self.write("created", "one.txt", "created")
+        call_command("scan", "--verify_directories", "--verify_files")
+        assert set(self.files("created")) == {"one.txt"}
+        assert not DirectoryIndex.objects.filter(fqpndirectory__endswith="/removed/").exists()
+        assert len(self.files("added")) == 3

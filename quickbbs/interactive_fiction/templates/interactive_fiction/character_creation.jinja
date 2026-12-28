@@ -3,7 +3,7 @@
 {% block title %}{{ story.title }} — New Adventure{% endblock %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="/resources/css/interactive-fiction.css?v=8">
+<link rel="stylesheet" href="/resources/css/interactive-fiction.css?v=12">
 {% endblock %}
 
 {% block content %}
@@ -34,7 +34,9 @@
                 <label class="if-character-creation-option">
                     <input type="radio" name="{{ field.var }}" value="{{ loop.index0 }}"
                         {% if is_checked %}checked{% endif %}>
+                    {% if option.image %}
                     <img src="{{ url('if_story_image', kwargs={'slug': story.slug, 'tag_name': 'newgame:' ~ option.image}) }}" alt="{{ option.label }}" title="{{ option.label }}">
+                    {% endif %}
                     <span>{{ option.label }}</span>
                 </label>
                 {% endfor %}

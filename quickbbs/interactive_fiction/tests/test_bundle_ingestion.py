@@ -7,14 +7,15 @@ which decides whether a bundle is ingested at all.
 
 from __future__ import annotations
 
+import json
 import shutil
-import zipfile
 from pathlib import Path
 from unittest import mock
 
 from django.contrib.auth import get_user_model
-
+from ink_engine.bundler import build_bundle, select_bundle_contents
 from ink_engine.plugin import Plugin
+
 from interactive_fiction.ingestion import (
     _ingest_one_bundle,
     canonical_game_path,
@@ -23,7 +24,7 @@ from interactive_fiction.ingestion import (
     verify_stories,
 )
 from interactive_fiction.models import Story
-from interactive_fiction.tests.bundle_fixtures import write_bundle
+from interactive_fiction.tests.bundle_fixtures import copy_bundle_with_appended_bytes, write_bundle, write_game_directory
 from quickbbs.tests.albums_root import AlbumsRootTestCase
 
 
@@ -168,13 +169,7 @@ class TamperedBundleIngestionTests(BundleIngestionTestCase):
         """Rewrite one member inside an already-ingested bundle, keeping
         the archive comment -- the hashes then describe what it WAS."""
         rebuilt = bundle.parent / (bundle.name + ".rebuilt")
-        with zipfile.ZipFile(bundle) as source, zipfile.ZipFile(rebuilt, "w") as copy:
-            copy.comment = source.comment
-            for info in source.infolist():
-                if info.filename.endswith("/"):
-                    continue
-                data = source.read(info.filename)
-                copy.writestr(info.filename, data + b"\n# injected\n" if info.filename.endswith("story.inkj") else data)
+        copy_bundle_with_appended_bytes(bundle, rebuilt, member="story.inkj", extra=b"\n# injected\n")
         bundle.unlink()
         rebuilt.rename(bundle)
 
@@ -207,6 +202,24 @@ class TamperedBundleIngestionTests(BundleIngestionTestCase):
         broken.write_bytes(b"not a zip at all")
         self.assertFalse(_ingest_one_bundle(self.owner, broken))
         self.assertTrue(Story.objects.filter(game_ingestion_error__contains="broken.zip").exists())
+
+    def test_an_external_with_no_ink_fallback_is_accepted(self):
+        """A bundle's EXTERNAL needs no Ink fallback: its plugins bind it."""
+        game_dir = write_game_directory(self.tmp / "src" / "unbound")
+        story = {**STORY_CALLING_AN_EXTERNAL, "root": [*STORY_CALLING_AN_EXTERNAL["root"][:2], {"global decl": ["ev", "/ev", "end", None]}]}
+        (game_dir / "story.inkj").write_text(json.dumps(story), encoding="utf-8")
+        bundle = self.games_root / "unbound.zip"
+        build_bundle(select_bundle_contents(game_dir), bundle)
+        self.assertTrue(_ingest_one_bundle(self.owner, bundle))
+        self.assertEqual(Story.objects.get(source_fqfn=str(canonical_game_path(bundle))).game_ingestion_error, "")
+
+    def test_a_long_failure_reason_is_recorded_in_full(self):
+        """A reason longer than any column limit is stored whole, and the scan goes on."""
+        bundle = self._place_bundle()
+        reason = "unbound: " + ", ".join(f"function_{number}" for number in range(400))
+        with mock.patch("interactive_fiction.ingestion.validate_story_upload", return_value=(None, [reason])):
+            self.assertFalse(_ingest_one_bundle(self.owner, bundle))
+        self.assertIn(reason, Story.objects.get(game_ingestion_error__contains="function_399").game_ingestion_error)
 
 
 class GameBundleDiscoveryTests(BundleIngestionTestCase):

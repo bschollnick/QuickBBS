@@ -1,10 +1,10 @@
 # filetypes — Design Document
 
-**Version:** 4.3
+**Version:** 4.4
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-10  
-**Last Updated:** 2026-09-19  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`filetypes_erd.md`](filetypes_erd.md) for the entity-relationship
@@ -118,7 +118,8 @@ The single ORM model, keyed by `fileext`.
 | `fileext` | `CharField(PK, max_length=10)` | Lowercase, dot-prefixed |
 | `generic` | `BooleanField` | `True` = serve a stock icon; `False` = generate/serve a real thumbnail |
 | `icon_filename` | `CharField` | Bare filename of the fallback icon. Retained but currently unreferenced: `settings.IMAGES_PATH`, the path constant it was joined with, has no remaining consumer now that `return_any_icon_filename()` is gone — icons are served from the `thumbnail` blob column via `send_thumbnail()`, not from a path on disk |
-| `color` | `CharField(max_length=7)` | Hex RGB (no `#`), used by the UI |
+| `color` | `CharField(max_length=7)` | Hex RGB (no `#`), the gallery cell background in light mode |
+| `dark_bg_color` | `CharField(max_length=7)` | Hex RGB (no `#`), the gallery cell background in dark mode |
 | `filetype` | `IntegerField` | Numeric category from `settings.FTYPES` — legacy display grouping, not the runtime capability check (Section 1.1) |
 | `mimetype` | `CharField` | Standard MIME type string |
 | `is_image` / `is_archive` / `is_pdf` / `is_movie` / `is_audio` / `is_dir` / `is_text` / `is_html` / `is_markdown` / `is_link` | `BooleanField` | Per-capability flags — the authoritative type discriminators at runtime (Section 1.1) |
@@ -156,6 +157,18 @@ knows how to handle, before doing anything else with it.
 
 **What is its purpose?** Returns `True` if the normalized extension is registered and is
 not the `".none"` fallback, `False` otherwise.
+
+---
+
+#### `can_have_thumbnail` and `thumbnail_extensions()`
+
+**What does this do?** Decides whether a file gets a thumbnail of its own.
+
+**What is its purpose?** `can_have_thumbnail` is `True` for images, movies and PDFs that
+are neither `generic` nor links. A generic type is shown with its stock icon, and a link
+with its target's thumbnail. `thumbnail_extensions()` returns every such extension, for a
+`filetype__in` filter. The gallery's missing-thumbnail check, `scan --add_thumbnails`,
+the thumbnail generator and cover selection all use this rule.
 
 ---
 
@@ -405,7 +418,7 @@ filetypes/
 ├── management/
 │   └── commands/
 │       └── refresh_filetypes.py        # Seed/update the table from settings extension lists
-├── migrations/                         # 4 migrations (0001-0004)
+├── migrations/                         # 5 migrations (0001-0005)
 ├── tests/                              # Package scaffold only — no test modules currently present
 └── old/
     └── #constants.py                   # Archived pre-database constants — not imported

@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-09-09  
-**Last Updated:** 2026-09-26  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`interactive_fiction_and_quickbbs.md`](interactive_fiction_and_quickbbs.md)
@@ -45,7 +45,7 @@ Status markers used throughout:
    (main design document Section 1.2, Section 5).
 3. Rename the compiled file's extension from `.json` to `.inkj`
    (`story.ink.json` → `story.inkj`). Plain `.json` is not a registered gallery
-   extension, and the interactive-fiction scanner only ever looks for `.inkj`.
+   extension. For a bundle, `MAIN_STORY_FILE` must name this file exactly.
 4. Sanity-check the compiled JSON has the structure the interpreter expects: a top-level
    object with `inkVersion`, `root`, and `listDefs` keys, and an `inkVersion` within
    `SUPPORTED_INK_VERSIONS` (`quickbbs_settings.py`; currently `(21,)`). Inky/`inklecate`
@@ -54,58 +54,61 @@ Status markers used throughout:
 
 ### 2.2 Choose an ingestion path — ✅ Built
 
-Both paths run the same validation (Section 2.4). Every game — regardless of which path
-creates its `Story` row — is a **directory** under `Albums/interactive_fiction/`,
-containing exactly one mandatory manifest file, `__init__.py`, and the game's
-compiled `.inkj` file. One game folder produces exactly one `Story` row; any other
-`.inkj` files present in the same folder are ignored, since a compiled Ink file is a
-complete, self-contained game rather than a chapter of a larger one.
+Both paths run the validation in Section 2.4.
+
+- **Upload form:** one compiled story file. An uploaded story has no images, video,
+  cover or manifest.
+- **Game bundle:** one `.zip` holding the compiled story, its `manifest.yaml`, its media
+  and any Python the game ships. One bundle produces one `Story` row.
+
+A game that has pictures must be a bundle. Build one from a game folder with the
+`ink-bundle` command from `ink_engine`:
+
+```bash
+ink-bundle build <game_folder>
+ink-bundle verify <game>.zip
+```
 
 The manifest declares:
 
-```python
-# Albums/interactive_fiction/<game_name>/__init__.py
-GAME_TITLE = "..."
-GAME_AUTHOR = "..."
-REQUIRED_PLUGINS = ["scheduling", "character_occupancy"]  # names from engine_plugins/
-MAIN_STORY_FILE = "story.inkj"
-NEW_GAME_FIELDS = [...]        # character-creation form field definitions
-SOURCE_GAME_VERSION = "..."
+```yaml
+MANIFEST_VERSION: 1
+GAME_TITLE: The Lighthouse
+GAME_AUTHOR: A. Marlow
+GAME_VERSION: "1.2"
+MAIN_STORY_FILE: lighthouse.inkj
+REQUIRED_PLUGINS: [scheduling, character_occupancy]
+COVER_IMAGE: images/cover.png
+MEDIA_DIRECTORIES: [images]
 ```
 
-`ingestion.py` parses this file with `ast.literal_eval` on its top-level assignments
-only — it is never imported or executed, because the folder lives in the same
-untrusted `Albums/` tree as any other gallery content and must be readable before any
-`Story` row exists to grant it engine trust (main design document Section 1.7).
+`ink_engine`'s `docs/game_manifest_guide.md` describes every field, and its
+`docs/building_a_game_bundle.md` describes the build. The manifest is YAML, so reading it
+runs none of the game's code.
 
 **Path A — Upload form.** ✅ Built. `story_views.upload()`, gated to
 `quickbbs.common.can_upload_story()` (staff/superuser by default). The author uploads
 the compiled `.inkj`; QuickBBS validates it (Section 2.4) and creates a `Story` row with
 `owner` set to the uploading user, `is_public=False` by default.
 
-**Path B — Scanner ingestion, from a game folder under `Albums/`.** ✅ Built, two ways:
+**Path B — Scanner ingestion, from a bundle under `Albums/`.** ✅ Built. Put the `.zip` in
+`Albums/interactive_fiction/`, or one level down in the game's own folder
+(`<game>/<game>.zip`), then run `manage.py scan_if_stories`. The command runs, in order:
 
-1. **Batch, via `manage.py scan_if_stories`.** Walks
-   `Albums/interactive_fiction/` (and nowhere else in the gallery), then runs
-   `interactive_fiction.ingestion.verify_stories()` (drift/removal handling for
-   existing games) followed by `interactive_fiction.ingestion.ingest_stories()`
-   (creates a `Story` for every game folder not yet ingested), then
-   `interactive_fiction.models.sync_engine_apis()` (registers any newly-discovered
-   plugin as an `EngineAPI` row, disabled by default). Accepts `--max_count N` to cap
-   work per run.
-2. **Live, on first browse.** `ingestion.ingest_stories_in_directory()` runs as an
-   additive step right after the ordinary gallery scan's `sync_files()`, whenever the
-   directory being scanned is a direct child of `Albums/interactive_fiction/` — so a
-   game folder becomes playable the moment its directory is visited, without waiting
-   for a batch scan.
+1. `ingestion.verify_stories()`, which marks a story unavailable when its source file is
+   gone.
+2. `ingestion.ingest_stories()`, which creates or refreshes the `Story` of every bundle.
+3. `models.sync_engine_apis()`, which registers any new plugin as an `EngineAPI` row,
+   disabled by default.
 
-Either way, the resulting `Story` is owned by the account named in
+A game folder with no bundle is not ingested, and browsing a directory in the gallery
+ingests nothing.
+
+The resulting `Story` is owned by the account named in
 `IF_SCAN_DEFAULT_OWNER` (`quickbbs_settings.py`; currently `if_librarian`), not by
-whoever ran the scan or browsed the directory. Ingestion failure — a missing
-manifest, a `MAIN_STORY_FILE` that doesn't match a real tracked gallery file, invalid
-compiled content — is never silent: `Story.game_ingestion_error` is set and surfaced
-as a filterable column in Django admin, and the row is retried (not recreated) on the
-next scan once the problem is fixed.
+whoever ran the scan. When ingestion fails, the reason is stored in
+`Story.game_ingestion_error`, which Django admin shows as a filterable column. The next
+scan tries the bundle again and reuses the same row.
 
 ### 2.3 Publish it
 
@@ -132,15 +135,16 @@ Both ingestion paths run the same checks before a `Story` row is created or upda
   A non-empty `listDefs` is fine — LISTs are supported.
 - `inkVersion` falls within `SUPPORTED_INK_VERSIONS`; a story compiled against an
   unvalidated Ink version is rejected rather than silently misinterpreted.
-- Every `EXTERNAL` function the story declares has a same-named in-story fallback
-  function defined. A story with an unbound `EXTERNAL` is rejected, naming the
-  missing function(s), rather than accepted and left to fail mid-play — this check
-  runs regardless of whether the story will ever be granted engine trust.
-- For scanner ingestion specifically: `MAIN_STORY_FILE` must resolve to an
-  already-scanned `FileIndex` row (`images.find_file_by_path()`, itself built on
-  `DirectoryIndex.search_for_directory()`); an untracked file fails ingestion with an
-  explicit "run the gallery scanner first" error rather than being read directly off
-  disk.
+- For the upload form: every `EXTERNAL` function the story declares has a
+  same-named in-story fallback function, or the upload is rejected, naming the
+  missing functions (`story_creation.validate_story_upload()`). A game bundle skips
+  this check, since its plugins bind its `EXTERNAL` functions
+  (`ingestion._ingest_one_bundle()`).
+- For a bundle: its contents match the hashes recorded inside it, and the file
+  `MAIN_STORY_FILE` names is in the bundle.
+- For a bundle that was ingested before: if its contents changed, `GAME_VERSION` changed
+  too. A bundle with new contents and the old version is refused as modified
+  (`ingestion.check_bundle_integrity()`), so raise `GAME_VERSION` for every release.
 
 A file that fails validation is never stored as a `Story` — for scanner ingestion,
 the failure is recorded on the row via `Story.game_ingestion_error` and surfaced in
@@ -239,8 +243,8 @@ the application has no place to put it — one-shot facts are better as plain In
 This does *not* mean bindings can't take flags as ordinary arguments; passing
 state in is fine and normal.
 
-Prefer a **stateful binding over a shadow VAR**: `set_location_now(...)` /
-`where_is_now(...)` reading the engine's own store beats a VAR that has to be
+Prefer a **stateful binding over a shadow VAR**: `set_location(...)` /
+`where_is(...)` reading the engine's own store beats a VAR that has to be
 kept in sync by hand (Section 2.4).
 
 **The worst outcome this project had: every binding silently falling through
@@ -336,29 +340,49 @@ You step into a clearing. Sunlight filters through the leaves.
 * [Keep walking] -> deeper_woods
 ```
 
-The tag's value (`forest_clearing.jpg`) must match, case-insensitively, the filename
-of a real gallery file — a video tag (`# video: clip.mp4`) works the same way. There
-is no separate upload step for story images: the referenced file is expected to
-already exist as a real gallery file (typically in the same game folder, or wherever
-the author places it under `Albums/`) and already be a tracked `FileIndex` row. An
-author or an admin links a tag to its file via `images.link_story_image()`, which
-creates the `StoryImage` mapping row and eagerly generates the linked file's
-thumbnail through the gallery's existing thumbnail engine, rather than deferring
-thumbnail generation to the first play request. A tag referenced in the story with no
-matching linked image simply renders text-only for that turn — not a hard error, so a
-work-in-progress game with placeholder tags still plays while art is pending.
+A video tag (`# video: clip.mp4`) works the same way. The tag names a file inside the
+game's bundle, by its path from the game's root: `# image: church/front.jpg` is the file
+`church/front.jpg`. Upper and lower case must match. The files need no gallery entry and
+no separate linking step; a file is available once it is in an ingested bundle.
 
-One `StoryImage` per story can be marked `is_cover=True` (enforced by a partial
-unique constraint); `Story.cover_image` is a computed property that returns it, not a
-stored field. Whichever image is the cover gets a small library-grid thumbnail
-generated the same way, via `STORY_COVER_THUMB_SIZE`.
+`bundle_media.resolve_tag_in_bundle()` finds the file. It tries, in order:
 
-There is no separate content-type whitelist or size cap specific to story images —
-because the referenced file is already a scanned gallery file, it has already passed
-whatever validation the gallery's own scan applies to that file type, and it is
-served back to players through the gallery's existing serving path
-(`FileIndex.inline_sendfile`/`async_inline_sendfile`, `ThumbnailFiles.send_thumbnail`),
-not a bespoke one.
+1. The game's own `resolve_tag()` function, when the bundle ships an `image_resolver.py`
+   and `Story.is_engine_trusted` is set. A game uses this when its tags are not file paths.
+2. The tag as a path.
+3. For a tag with no extension, the tag with each of `.png`, `.jpg`, `.jpeg`, `.webp`,
+   `.gif`, `.mp4`, `.webm` and `.mov` added.
+
+A tag that matches nothing draws no picture, and the turn's text still appears. A story
+with no bundle resolves no tags.
+
+An untrusted game's `image_resolver.py` is never imported, so its tags are looked up as
+paths only. A game whose tags are not file paths shows no pictures until an administrator
+marks its story trusted.
+
+**How a picture reaches the player.** `images.DjangoMediaResolver` turns each resolved
+tag into a URL, and these views in `story_views.py` answer it:
+
+| URL under `/if/` | View | Response |
+|---|---|---|
+| `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle |
+| `<slug>/video/<tag>/` | `story_video()` | The same, with Range requests so a player can seek |
+| `<slug>/cover/` | `story_cover()` | The stored cover thumbnail, as JPEG |
+
+Each view makes the same access check as playing the story (Section 6.3), so an image URL
+does not expose a private story's art. `bundle_media._CONTENT_TYPES` lists the file types
+sent with their own content type; any other file is sent as `application/octet-stream`.
+SVG is not in the list. No setting limits the size of a story image.
+
+Up to 8 bundles stay open per server process (`bundle_media.MAX_OPEN_BUNDLES`). A bundle
+replaced on disk is reopened at its next use. If its `image_resolver.py` changed, restart
+the server: the imported copy stays in memory.
+
+**The cover.** `COVER_IMAGE` in the manifest names it. Without that field, the cover is
+the first `cover.png`, `.jpg`, `.jpeg`, `.webp` or `.gif` in the game's root, then in
+`images/`, then in `Images/`. Ingestion thumbnails it once at the gallery's `IMAGE_SIZE`
+sizes and stores the result in `Story.cover_thumbnail`, so the library page never opens a
+bundle to draw a cover.
 
 ### 4.1 Two authoring rules that bite
 
@@ -380,9 +404,65 @@ knot visit (see the Ink guide's Randomness section), so re-rolling inside the
 tag makes a character change appearance mid-scene. Roll once into a VAR, then
 read the VAR from the tag.
 
-After any tag change, re-run `scan_if_stories` and confirm the reconcile still
-reports `0 unlinked`; a typo or a rename surfaces there rather than as a
-missing image in play.
+`scan_if_stories` does not check tags. To check one, open `/if/<slug>/image/<tag>/`: a 404
+means no file in the bundle matches it.
+
+### 4.2 Pictures in the text, and tables
+
+A turn is drawn in the order the story writes it: a picture tagged on its own
+line comes before the next line's text, and a picture tagged at a line's end
+comes after that line's text (`if_session/turn_sections.py`). An `# image:` or
+`# video:` tag is a media cell; the text between two media tags is a text cell. A media cell is drawn as a
+video when the file its tag resolves to is a video (`.mp4`, `.webm`, `.mov`), whatever the tag's prefix
+(`ink_engine.media_resolver.media_kind()`).
+A turn is drawn stacked, one cell per row, until a layout tag says otherwise.
+Three optional tags lay a turn out, each taking effect where it is written:
+
+| Tag | Effect |
+|---|---|
+| `# layout: columns` | Starts a table of two cells per row. `columns 3` gives three; `columns 20% 80%` gives one column per width. |
+| `# layout: stacked` | Ends a table. The end of the turn ends one too. |
+| `# row` | Ends the current row; the next cell starts a new one. |
+| `# cell` | Ends the current text cell, so two text cells can sit side by side. `# cell: span 2` also makes the next cell span two columns. |
+
+A row ends once its cells fill the table's columns. Columns hold whatever their
+cells hold: a picture is first in its row when the story writes it before its
+text. In a table, a tag the game does not resolve still makes its cell, empty,
+so the cells after it keep their places. Below 768 px wide a table is drawn one
+cell per row. An unknown layout is drawn stacked and logged as a warning.
+
+```ink
+=== high_street ===
+A quiet street of large houses.
+# layout: columns 20% 80%
+{ knows_number_10:
+    # image: house10.jpg
+    Number 10, a gothic old house.
+}
+{ knows_number_12:
+    # image: house12.jpg
+    Number 12, a luxurious one.
+}
+# layout: stacked
+-> DONE
+```
+
+Three more tags mark the line whose end they are written at, and end no cell.
+`# class: sophie` draws the line as `<p class="line-sophie">`, styled by the
+game's own stylesheet (`interactive_fiction/views.py` `_prose_styles_url()`).
+`# portrait: <image tag>` draws that picture first inside the line, as
+`<img class="turn-portrait">`, resolved like an `# image:` tag; this
+application's stylesheet gives it a default size, which the game's stylesheet
+can change (`resources/css/interactive-fiction.css`). Either value can be
+computed while the game runs, and an empty value marks nothing.
+`# option: <variable> <value>` draws the line as a radio button of the
+choices form (`<input form="if-choices-form">`), named after the variable;
+the lines naming one variable are one question, and `checked` marks the
+answer chosen to begin with. `play_submit` sets each variable to the answer
+sent before it takes the choice (`if_session.turn_form`).
+
+"Story so far" keeps each turn's tags and their places, and draws each earlier
+turn as it was shown, its options as plain text.
 
 ---
 
@@ -412,7 +492,7 @@ missing image in play.
      refresh to continue" response before anything is rebuilt (Section 6.5).
    - Rehydrates an `InkRuntimeState` from `CurrentGame.state`, resolving this
      story's real `EXTERNAL` bindings via `engine_services.bindings_for()`
-     (trust-gated per main design document Section 1.7 — re-derived fresh on every load,
+     (trust-gated per main design document Section 1.8 — re-derived fresh on every load,
      never itself part of the saved state).
    - Calls the interpreter to follow the chosen option and advance to the next
      stopping point (`choose()` then `continue_story()`).
@@ -463,18 +543,22 @@ The compiled story plus ownership/visibility/trust/game-manifest metadata.
 | `compiled_json` | `JSONField` | The compiled `.ink.json` content |
 | `ink_version` | `CharField` | From the compiled JSON, for compatibility checks |
 | `is_public` | `BooleanField`, default `False` | Owner-only by default |
-| `is_engine_trusted` | `BooleanField`, default `False` | Admin-only decision gating real EXTERNAL/plugin dispatch (Section 1.7 of the main design document) — never exposed on any user-facing form |
-| `source_fqfn` | `CharField`, blank default | Scanner-ingestion origin path; `""` for upload-form stories |
-| `source_sha256` | `CharField`, blank default | For drift detection on scanner verification |
+| `is_engine_trusted` | `BooleanField`, default `False` | Admin-only decision gating real EXTERNAL/plugin dispatch (Section 1.8 of the main design document) — never exposed on any user-facing form |
+| `source_fqfn` | `CharField`, blank default | Path of the bundle; `""` for upload-form stories |
+| `source_sha256` | `CharField`, blank default | `""` for a bundle, which is checked by the three hashes below |
 | `is_available` | `BooleanField`, default `True` | `False` when the scanner-ingested source file has vanished (tombstoned, content cleared) |
-| `game_author` | `CharField`, blank default | From the game folder's manifest |
+| `game_author` | `CharField`, blank default | From the manifest |
 | `game_required_plugins` | `JSONField`, default `list` | Plugin names the manifest declares — a declaration, not a grant of trust |
 | `game_new_game_fields` | `JSONField`, default `list` | Character-creation form field definitions from the manifest |
-| `game_ingestion_error` | `CharField`, blank default | Set when scanner ingestion fails for this game folder; filterable in admin |
+| `game_ingestion_error` | `TextField`, blank default | Why ingestion refused the game; filterable in admin |
+| `game_version` | `CharField`, blank default | The manifest's `GAME_VERSION` |
+| `bundle_manifest_sha256`, `bundle_directory_sha256`, `bundle_story_sha256` | `CharField`, blank default | The bundle's hashes at its last ingestion (Section 2.4) |
+| `main_story_member` | `CharField`, blank default | The file in the bundle that `compiled_json` was read from |
+| `cover_thumbnail` | FK → `ThumbnailFiles`, null | `DB_SET_NULL`; the cover, thumbnailed at ingestion |
 | `created_at` / `updated_at` | `DateTimeField` | |
 
-`cover_image` is a computed property (the story's `StoryImage` with `is_cover=True`,
-if any) — not a stored field.
+`bundle_path` is a property: the path of the story's `.zip`, or `None` for a story with no
+bundle.
 
 Every other query on `Story` besides the actual play/step path (library listing, slot
 manager, edit-page metadata, ingestion existence checks) should `.defer("compiled_json")`
@@ -517,34 +601,13 @@ if handed an `AnonymousUser`, since FK filters can't accept one. Any view that m
 serve an anonymous request must branch before reaching that query, not rely on this
 function alone to short-circuit safely.
 
-### 6.4 `StoryImage` ✅ Built
+### 6.4 Story images have no model ✅ Built
 
-Maps one Ink tag name to one real gallery file. There is no per-story blob storage —
-a story image is a reference into the gallery's own `FileIndex`/`ThumbnailFiles`
-machinery, not a copy of file bytes belonging to this app (main design document Section 1.6).
+No table records which file a tag names. Each tag is resolved against the bundle when a
+turn is drawn (Section 4). The one stored image is the cover, in `Story.cover_thumbnail`.
 
-```python
-class StoryImage(models.Model):
-    story = models.ForeignKey(Story, on_delete=models.DB_CASCADE, related_name="images")
-    tag_name = models.CharField(max_length=255, db_index=True)
-    file_index = models.ForeignKey(
-        "quickbbs.FileIndex", on_delete=models.DB_SET_NULL, null=True,
-        related_name="story_images",
-    )
-    is_cover = models.BooleanField(default=False)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(fields=["story", "tag_name"], name="unique_story_image_tag"),
-            models.UniqueConstraint(fields=["story"], condition=models.Q(is_cover=True),
-                                     name="unique_story_cover_image"),
-        ]
-```
-
-`on_delete=DB_SET_NULL` on `file_index` means a `StoryImage` row survives its
-underlying gallery file being removed — it becomes an unresolvable tag (renders
-text-only, same as a tag with no linked image at all) rather than cascading away the
-mapping itself.
+A `ThumbnailFiles` row is keyed by the SHA-256 of the image's bytes, so a cover has a row
+there without a `FileIndex` row.
 
 ### 6.5 `CurrentGame` / `SaveState` ✅ Built
 
@@ -633,15 +696,15 @@ The contract is `ink_engine`'s own `Plugin` (a frozen dataclass): `name`,
 `validate_config` and `default_config`, `queries`, and — for a plugin that needs
 per-session state — a `state_key`, `init_state`, and `bind`. A module is
 discoverable by defining a module-level `PLUGIN`, in the generic
-`engine_plugins/` directory or inside a trusted game folder.
+`engine_plugins/` directory or inside a trusted game's bundle.
 
 `discover_api_descriptors()` is this application's wrapper around the engine's
-`discover_plugins()`. It passes the generic plugin package plus every game folder
+`discover_plugins()`. It passes the generic plugin package plus every game
 that has at least one `Story` row with `is_engine_trusted=True`, and caches the
-result until `clear_api_descriptor_cache()` is called — a game-folder scan or a
-`Story` save both clear it. A game folder's own `.py` files are never imported at
-all until that trust check passes. Two sources declaring the same plugin name
-raise `ValueError` rather than one silently winning.
+result until `clear_api_descriptor_cache()` is called — a scan or a `Story` save
+both clear it. None of a game's `.py` files are imported until that trust check passes;
+`image_resolver.py` has the same check where a tag is resolved (Section 4). Two sources
+declaring the same plugin name raise `ValueError` rather than one silently winning.
 
 ### 7.2 `engine_services.py` — resolving one story's real bindings ✅ Built
 
@@ -672,7 +735,7 @@ module of dataclasses and functions, with no import of any sibling plugin:
 - **`character_occupancy.py`** — evaluates a first-match-wins schedule (flags,
   time-of-day ranges, arbitrary story-defined rules) to determine which opaque
   location-id string a character currently occupies. Stateful: exposes
-  `set_location_now`/`where_is_now`/`who_is_at_now` as real `EXTERNAL` bindings once a
+  `set_location`/`where_is`/`who_is_at` as real `EXTERNAL` bindings once a
   trusted story's session state is bound.
 
   **Pass the declared map on every write.** `place()` takes a
@@ -775,9 +838,6 @@ MAX_SAVE_SLOTS_PER_STORY = 5          # per-user cap on named save slots per sto
 MAX_SAVE_FILE_UPLOAD_BYTES = 2_000_000     # cap on an imported save-file upload
 MAX_STORY_UPLOAD_BYTES = 20_000_000         # cap on an uploaded compiled story
 SUPPORTED_INK_VERSIONS = (21,)               # inkVersion values the interpreter accepts
-STORY_IMAGE_CONTENT_TYPES = {...}             # jpeg/png/gif/webp — no SVG
-MAX_STORY_IMAGE_UPLOAD_BYTES = 8_000_000       # cap per uploaded/linked image
-STORY_COVER_THUMB_SIZE = {"cover": (300, 300)}  # cover thumbnail size
 MAX_TRANSCRIPT_TURNS = 200                       # rolling scrollback cap in CurrentGame.state
 IF_SCAN_DEFAULT_OWNER = "if_librarian"            # scanner-ingested stories' owner account
 IF_LIBRARY_ITEMS_PER_PAGE = 30                     # library pagination
@@ -787,17 +847,12 @@ IF_LIBRARY_ITEMS_PER_PAGE = 30                     # library pagination
 
 **Existing QuickBBS infrastructure this app reuses:**
 
-- `send_file_response` + `sanitize_filename_for_http` (`frontend/serve_up.py`) — for
-  save-file export downloads (a JSON attachment with a user-influenced filename,
-  where the header-injection sanitizer matters).
-- `FileIndex.inline_sendfile`/`async_inline_sendfile` and
-  `ThumbnailFiles.send_thumbnail` — the actual serving path for story images/video and
-  cover thumbnails, since a `StoryImage` is a reference into these tables, not a
-  separate blob store.
-- The thumbnail engine's in-memory entry points — for cover thumbnail generation at
-  link time, without ever writing to disk first.
-- `DirectoryIndex.search_for_directory()` / `files_in_dir()` — for resolving a game
-  manifest's declared filenames to real `FileIndex` rows.
+- `ThumbnailFiles` and `create_thumbnails_from_bytes()` (`thumbnails/engine/engine.py`) —
+  for cover thumbnails, made in memory from the bundle's bytes.
+- `ThreadSafeLRUCache` (`quickbbs/MonitoredCache.py`) — holds the open bundles.
+- `DirectoryIndex.search_for_directory()` / `files_in_dir()` — through
+  `images.find_file_by_path()`, for the play page's link back to the story's file in the
+  gallery.
 - `quickbbs.common.can_upload_story()` — the single shared predicate gating the
   upload form, so loosening it later (a per-user flag, a dedicated permission) is a
   one-line change rather than a hunt through view logic.
@@ -833,7 +888,7 @@ remaining known gap, not a longer backlog.
 | Per-story analytics (choice popularity, completion rate) | Not requested |
 | Group-based sharing | Considered and declined; `StoryAccess` grants individuals only |
 | Multiple rendered sizes for inline story images | Inline images render at one size; only the cover image gets a generated thumbnail variant |
-| Story favorites (library star toggle) | Left for later; would be a new model, not a reuse of the gallery's own unused `Favorites` stub |
+| Story favorites (library star toggle) | Left for later; would be a new model, not a reuse of the gallery's own `Favorite`, which targets only files and directories |
 | Transcript file download/export | The in-page scrollback is in scope; exporting it to a file is a later addition |
 | Self-service sharing UI (add-user-by-username, grant list/revoke) | Admin-only grants |
 | In-app story deletion | No delete route by design — unpublish or remove-from-disk are the lifecycle paths; hard deletion is a Django-admin-only action |
@@ -853,23 +908,22 @@ remaining known gap, not a longer backlog.
       "story has moved on" response, not silently applied
 - [x] Library view under `AnonymousUser` returns public stories only and does not
       raise; play/save routes redirect an anonymous request to login
-- [x] A game folder with a missing manifest, a `MAIN_STORY_FILE` mismatch, or invalid
-      compiled content fails ingestion loudly (`game_ingestion_error` set, visible in
-      admin), never silently skipped or partially created
+- [x] A corrupt or modified bundle fails ingestion with `game_ingestion_error` set and
+      the story unavailable, and does not stop the scan
 - [x] `Story.is_engine_trusted` actually gates real Python dispatch: an untrusted
       story's `EXTERNAL` calls always run the in-story Ink fallback even when a
       matching plugin exists and is globally enabled
 - [x] Engine/game split holds (Section 7.6): no `engine_plugins/` module names a specific
       game's facts, and no game-named test file sits in `interactive_fiction/tests/`
       — both checkable with one `grep` each, and clean as of 2026-08-27
-- [x] A game's own extension module is only ever imported/executed once its story has
-      been marked trusted, never before
+- [x] A game's Python, both its plugin modules and its `image_resolver.py`, is imported
+      only once its story has been marked trusted
 - [ ] Save-compatibility repair: loading a slot against a story that was re-uploaded
       with a removed knot falls back to the nearest valid ancestor and tells the
       player, rather than silently degrading (Section 9, item 1 — not yet built)
-- [x] Scanner ingestion: a game folder dropped into `Albums/interactive_fiction/`
+- [x] Scanner ingestion: a bundle under `Albums/interactive_fiction/`
       becomes a `Story` owned by `IF_SCAN_DEFAULT_OWNER`; removing its source file
       tombstones the story without cascading away existing saves
-- [x] Undo restores the previous turn exactly (state and transcript entry both), one
-      level deep — a second undo with no intervening choice is a no-op, not a second
-      rollback
+- [x] Undo restores the previous turn exactly (state and transcript entry both). A
+      second undo with no intervening choice restores the turn before that, down to
+      5 turns back (`session_state.MAX_UNDO_TURNS`)

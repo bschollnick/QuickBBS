@@ -15,17 +15,29 @@ Usage:
     python manage.py scan --add_files [--max_count N] [--start PATH]
     python manage.py scan --add_thumbnails [--max_count N]
     python manage.py scan --verify_thumbnails
+
+The --verify operations check everything, so they find changes that nothing
+flagged, such as those made while the web server was stopped:
+--verify_directories compares every directory with the disk, and --verify_files
+rescans the files of every directory in the database.
+
+The --add operations are faster and do less: --add_directories only adds
+directories that the database lacks, and --add_files rescans only the
+directories already flagged, by the web server's watcher or by an earlier scan.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import time
+from itertools import batched
 
 from cachetools.keys import hashkey
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, close_old_connections, transaction
+from django.db.models.functions import Length
 
 from interactive_fiction.ingestion import ingest_stories, verify_stories
 from quickbbs.common import normalize_fqpn
@@ -35,8 +47,9 @@ from quickbbs.management.commands.add_files import add_files
 from quickbbs.management.commands.add_thumbnails import add_thumbnails
 from quickbbs.management.commands.management_helper import (
     invalidate_directories_with_null_sha256,
-    invalidate_directories_with_null_virtual_directory,
     invalidate_empty_directories,
+    repair_links,
+    resolve_albums_root,
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from thumbnails.models import ThumbnailFiles, is_all_white_thumbnail
@@ -48,30 +61,45 @@ BULK_UPDATE_BATCH_SIZE = 250
 def _process_directory_verification_chunk(
     directory_pks: list[int],
     deleted_count: int,
-) -> int:
+    changed_count: int,
+) -> tuple[int, int]:
     """
-    Process a chunk of directories for verification.
+    Remove the directories that are gone from disk, and flag the ones that have changed.
 
-    A "directory missing its cache entry" state no longer exists — the
-    invalidation flag lives on DirectoryIndex itself — so this now only
-    removes directories that are gone from the filesystem.
+    A directory that cannot be read for any reason other than being gone,
+    such as a permission or drive error, is left as it is.
 
     Args:
         directory_pks: List of DirectoryIndex primary keys to process
         deleted_count: Current count of deleted directories
+        changed_count: Current count of directories flagged for rescanning
 
     Returns:
-        Updated deleted_count
+        Tuple of (updated deleted_count, updated changed_count)
     """
     # Fetch full directory objects for this chunk
     directories = list(DirectoryIndex.objects.filter(pk__in=directory_pks).order_by("fqpndirectory"))
 
     missing_dirs = []
+    changed_dirs = []
 
     for directory in directories:
-        if not os.path.exists(directory.fqpndirectory):
+        try:
+            lastmod = os.stat(directory.fqpndirectory).st_mtime
+        except (FileNotFoundError, NotADirectoryError):
             print(f"Directory: {directory.fqpndirectory} does not exist")
             missing_dirs.append(directory)
+            continue
+        except OSError as e:
+            print(f"Directory: {directory.fqpndirectory} could not be read: {e}")
+            continue
+        if directory.lastmod != lastmod:
+            directory.lastmod = lastmod
+            changed_dirs.append(directory)
+
+    if changed_dirs:
+        DirectoryIndex.save_modification_times(changed_dirs)
+        changed_count += len(changed_dirs)
 
     # Bulk-remove cache entries and delete missing directories in one pass each
     if missing_dirs:
@@ -79,14 +107,23 @@ def _process_directory_verification_chunk(
         DirectoryIndex.objects.filter(pk__in=[d.pk for d in missing_dirs]).delete()
         deleted_count += len(missing_dirs)
 
-    return deleted_count
+    return deleted_count, changed_count
 
 
 def verify_directories(start_path: str | None = None, max_count: int = 0):
     """
-    Verify directories in the database against the filesystem.
+    Compare every directory in the database with the filesystem.
 
-    Uses chunked PK processing to avoid loading all directories into memory.
+    Every directory is checked, whether or not it is flagged, so this finds
+    changes made while no watcher was running. add_directories() only adds.
+
+    - Removes directories that are gone from disk
+    - Flags directories whose modification time has changed for rescanning
+    - Adds and flags directories that the database lacks, at any depth
+    - Repairs directories that have no parent
+
+    Nothing is changed when the starting directory is not on disk, as when its
+    drive is not mounted. Uses chunked PK processing to avoid loading all directories into memory.
     Includes timing statistics and batch processing for efficiency.
 
     Args:
@@ -99,14 +136,10 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
     print("=" * 60)
     print("Checking for invalid directories in Database (eg. Deleted, Moved, etc).")
     print("=" * 60)
+    if resolve_albums_root(start_path) is None:
+        return
     start_time = time.time()
     albums_root = DirectoryIndex.get_albums_root()
-
-    # Invalidate directories with link files missing virtual_directory
-    print("-" * 30)
-    print("Invalidating directories with NULL virtual_directory link files...")
-    invalidate_directories_with_null_virtual_directory(start_path=start_path, verbose=True)
-    print("-" * 30)
 
     # NOTE: The pre-verification invalidate_empty_directories call below appears
     # redundant — at this point no deletions have occurred yet, so any empty
@@ -144,13 +177,14 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
     print("Starting Scan")
     processed_count = 0
     deleted_count = 0
+    changed_count = 0
     scan_start = time.time()
 
     # Process in chunks
     for i in range(0, len(all_pks), BULK_UPDATE_BATCH_SIZE):
         chunk_pks = all_pks[i : i + BULK_UPDATE_BATCH_SIZE]
 
-        deleted_count = _process_directory_verification_chunk(chunk_pks, deleted_count)
+        deleted_count, changed_count = _process_directory_verification_chunk(chunk_pks, deleted_count, changed_count)
 
         processed_count += len(chunk_pks)
 
@@ -165,7 +199,7 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
 
     end_count = DirectoryIndex.objects.count()
     print("-" * 30)
-    print(f"Verification complete: Deleted {deleted_count} directories")
+    print(f"Verification complete: Deleted {deleted_count} directories, flagged {changed_count} changed directories")
     print(f"Starting Count: {start_count}, Ending Count: {end_count}, Difference: {start_count - end_count}")
 
     # Check for unlinked parents
@@ -197,6 +231,8 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
 
         print(f"Fixed {fixed_count} unlinked parent directories")
 
+    add_directories(max_count=max_count, start_path=start_path)
+
     # Invalidate empty directories after all verification operations
     print("-" * 30)
     print("Invalidating empty directories (after verification)...")
@@ -209,6 +245,7 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
     print(f"  Total time: {total_time:.1f} seconds")
     print(f"  Directories processed: {processed_count}")
     print(f"  Directories deleted: {deleted_count}")
+    print(f"  Directories changed: {changed_count}")
     print("=" * 60)
 
 
@@ -218,7 +255,11 @@ def _process_verify_files_chunk(
     start_time: float,
 ) -> int:
     """
-    Process a chunk of directories for file verification.
+    Flag a chunk of directories for rescanning, then rescan them.
+
+    update_database_from_disk() skips a directory that is not flagged. One
+    chunk is flagged at a time, so an interrupted run leaves at most one
+    chunk flagged.
 
     Args:
         directory_pks: List of DirectoryIndex primary keys to process
@@ -228,29 +269,41 @@ def _process_verify_files_chunk(
     Returns:
         Updated processed_count
     """
+    DirectoryIndex.objects.filter(pk__in=directory_pks).update(cache_invalidated=True, cache_lastscan=time.time())
+    loaded_at = time.time()
     directories = list(DirectoryIndex.objects.select_related("parent_directory").filter(pk__in=directory_pks).order_by("fqpndirectory"))
+    unchanged: list[DirectoryIndex] = []
 
-    for directory in directories:
-        update_database_from_disk(directory)
-        processed_count += 1
+    try:
+        for directory in directories:
+            update_database_from_disk(directory, unchanged=unchanged)
+            processed_count += 1
 
-        # Progress indicator every 500 directories
-        if processed_count % 500 == 0:
-            elapsed = time.time() - start_time
-            rate = processed_count / elapsed if elapsed > 0 else 0
-            print(f"\tProcessed {processed_count} directories ({rate:.1f} dirs/sec)...")
+            # Progress indicator every 500 directories
+            if processed_count % 500 == 0:
+                elapsed = time.time() - start_time
+                rate = processed_count / elapsed if elapsed > 0 else 0
+                print(f"\tProcessed {processed_count} directories ({rate:.1f} dirs/sec)...")
+    finally:
+        DirectoryIndex.mark_scanned_in_bulk(unchanged, loaded_at)
 
     return processed_count
 
 
 def verify_files(start_path: str | None = None, max_count: int = 0):
     """
-    Verify files in the database against the filesystem and perform cleanup.
+    Compare every directory in the database with the filesystem and perform cleanup.
 
-    - Invalidates directories with NULL SHA256 files
-    - Invalidates directories with NULL virtual_directory link files
+    Every directory is rescanned, whether or not it is flagged, so this finds
+    files added, removed or edited while no watcher was running. add_files()
+    rescans only flagged directories and is faster.
+
     - Deletes orphaned FileIndex records (where home_directory is None)
-    - Verifies all files exist on disk and syncs database with filesystem
+    - Adds, updates and removes FileIndex records to match each directory
+    - Adds and flags new subdirectories; add_files() then scans their files
+
+    Nothing is changed when the starting directory is not on disk, as when its
+    drive is not mounted.
 
     Uses chunked PK processing to avoid loading all directories into memory.
     Includes timing statistics and batch processing for efficiency.
@@ -265,13 +318,12 @@ def verify_files(start_path: str | None = None, max_count: int = 0):
     print("=" * 60)
     print("Verifying files in database against filesystem")
     print("=" * 60)
+    if resolve_albums_root(start_path) is None:
+        return
     overall_start = time.time()
 
     # Invalidate directories containing files with NULL SHA256
     invalidate_directories_with_null_sha256(start_path=start_path)
-
-    # Invalidate directories with link files missing virtual_directory
-    invalidate_directories_with_null_virtual_directory(start_path=start_path)
 
     # Delete orphaned FileIndex records (where home_directory is None)
     print("-" * 60)
@@ -287,16 +339,13 @@ def verify_files(start_path: str | None = None, max_count: int = 0):
     start_count = FileIndex.objects.count()
     print(f"\tStarting File Count: {start_count}")
 
-    # Build base queryset — only directories flagged for rescan need to be
-    # touched here; is_cached directories would just hit update_database_from_disk's
-    # early-return, so filtering them out at the DB level avoids materialising
-    # and looping over PKs that have nothing to do.
+    # Every directory is included: one changed while no watcher was running is not flagged.
     if start_path:
         normalized_start = normalize_fqpn(start_path)
         print(f"\tFiltering directories under: {normalized_start}")
-        base_qs = DirectoryIndex.objects.filter(fqpndirectory__startswith=normalized_start, cache_invalidated=True).order_by("fqpndirectory")
+        base_qs = DirectoryIndex.objects.filter(fqpndirectory__startswith=normalized_start).order_by("fqpndirectory")
     else:
-        base_qs = DirectoryIndex.objects.filter(cache_invalidated=True).order_by("fqpndirectory")
+        base_qs = DirectoryIndex.objects.order_by("fqpndirectory")
 
     # Fetch only primary keys (lightweight - avoids loading full objects into memory)
     all_pks = list(base_qs.values_list("pk", flat=True))
@@ -361,11 +410,6 @@ def verify_thumbnails(max_count: int = 0):
     Returns:
         None
     """
-    import sys
-    from itertools import batched
-
-    from django.db.models.functions import Length
-
     print("=" * 80)
     print("THUMBNAIL VERIFICATION - Scanning for all-white corrupted thumbnails")
     print("=" * 80)
@@ -559,6 +603,34 @@ def _report_story_verification(result: tuple[int, int, int]) -> None:
         print(f"Interactive Fiction: {tombstoned} tombstoned, {restored} restored, {refreshed} refreshed")
 
 
+def _check_links(start_path: str | None, list_broken: bool) -> None:
+    """Repair the link files under start_path and print what was found.
+
+    Args:
+        start_path: Normalized --start path, or None for the whole albums tree.
+        list_broken: Whether to name each broken link as well as count them.
+    """
+    result = repair_links(start_path=start_path)
+    print(f"Link files: {result.checked} checked, {len(result.repointed)} repaired, {len(result.broken)} broken")
+    for link_path, _, target in result.repointed:
+        print(f"    repaired {link_path} → {target}")
+    if list_broken:
+        for link_path in result.broken:
+            print(f"    broken {link_path}")
+
+
+def _scan_covers_games(start_path: str | None) -> bool:
+    """Return True if a scan from start_path reaches any part of the games folder.
+
+    Args:
+        start_path: Normalized --start path, or None for the whole albums tree.
+    """
+    if start_path is None:
+        return True
+    games_root = normalize_fqpn(os.path.join(DirectoryIndex.get_albums_root(), "interactive_fiction"))
+    return games_root.startswith(start_path) or start_path.startswith(games_root)
+
+
 def _report_story_ingestion(ingested: int) -> None:
     """Print a summary line for ingest_stories()'s result, if anything was created.
 
@@ -597,22 +669,35 @@ class Command(BaseCommand):
         parser.add_argument(
             "--verify_directories",
             action="store_true",
-            help="Trigger a Verification/Validation scan on the existing directories in the database",
+            help=(
+                "Compare every directory with the disk: remove the ones that are gone, add new ones, and flag changed ones for "
+                "rescanning. Finds changes made while the web server was stopped. Includes --add_directories"
+            ),
         )
         parser.add_argument(
             "--verify_files",
             action="store_true",
-            help="Trigger a Verification/Validation scan on the existing files in the database",
+            help=(
+                "Rescan every directory in the database and add, update or remove files to match the disk. "
+                "Finds changes made while the web server was stopped. Slower than --add_files"
+            ),
         )
         parser.add_argument(
             "--add_directories",
             action="store_true",
-            help="Walk albums directory and add any missing directories to DirectoryIndex (marked invalidated for rescan)",
+            help=(
+                "Add directories that are missing from the database, flagged for rescanning. "
+                "Use --verify_directories to also find removed and changed directories"
+            ),
         )
         parser.add_argument(
             "--add_files",
             action="store_true",
-            help="Walk albums directory and add any missing files to FileIndex",
+            help=(
+                "Rescan only the directories flagged for rescanning, by the web server or by an earlier scan, and add, update or "
+                "remove their files. Use --verify_files to check every directory. "
+                "Ingests games when --start is absent or covers interactive_fiction"
+            ),
         )
         parser.add_argument(
             "--add_thumbnails",
@@ -659,6 +744,8 @@ class Command(BaseCommand):
         (must be an existing directory under the albums root), then runs each
         requested operation: verify_directories, verify_files,
         add_directories, add_files, add_thumbnails, verify_thumbnails.
+        Link files are checked and repaired before the first operation, and
+        again after the last one, when directories added by the scan exist.
 
         Args:
             *args: Unused positional arguments from Django.
@@ -701,17 +788,24 @@ class Command(BaseCommand):
             # instead of re-deriving it independently at each call site.
             start_path = normalized_start_path
 
+        _check_links(start_path, list_broken=False)
+
         if options["verify_directories"]:
             verify_directories(start_path=start_path, max_count=max_count)
         if options["verify_files"]:
             verify_files(start_path=start_path, max_count=max_count)
             _report_story_verification(verify_stories())
-        if options["add_directories"]:
+        # verify_directories() has already added the missing directories.
+        if options["add_directories"] and not options["verify_directories"]:
             add_directories(max_count=max_count, start_path=start_path)
         if options["add_files"]:
             add_files(max_count=max_count, start_path=start_path)
-            _report_story_ingestion(ingest_stories())
+            # Every bundle is re-read on each ingestion, whatever --start names.
+            if _scan_covers_games(start_path):
+                _report_story_ingestion(ingest_stories())
         if options["add_thumbnails"]:
             add_thumbnails(max_count=max_count)
         if options["verify_thumbnails"]:
             verify_thumbnails(max_count=max_count)
+
+        _check_links(start_path, list_broken=True)

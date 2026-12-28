@@ -116,6 +116,27 @@ class CharacterCreationViewTests(TestCase):
         self.assertIn(b"Female", response.content)
         self.assertIn(b"Futa", response.content)
 
+    def test_an_option_without_a_picture_draws_no_picture(self):
+        """A radio_image option with no `image` shows its label alone."""
+        text_options = [
+            {
+                "var": "player_gender",
+                "type": "radio_image",
+                "label": "Are you a man or a woman?",
+                "default": {"player_gender": "man"},
+                "options": [
+                    {"value": {"player_gender": "man"}, "label": "Male"},
+                    {"value": {"player_gender": "woman"}, "label": "Female", "image": "female.png"},
+                ],
+            }
+        ]
+        self.story.game_new_game_fields = text_options
+        self.story.save(update_fields=["game_new_game_fields"])
+        response = self.client.get(f"/if/{self.story.slug}/new-game/", secure=True)
+        self.assertEqual(response.content.count(b"newgame:"), 1)
+        self.assertIn(b"newgame:female.png", response.content)
+        self.assertIn(b"Male", response.content)
+
     def test_anonymous_is_redirected_to_login(self):
         """The form is gated behind login, matching every other game view."""
         self.client.logout()
@@ -192,6 +213,7 @@ class CharacterCreationResubmitTests(TestCase):
         self.client.post(f"/if/{self.story.slug}/new-game/submit/", {"player_name": "Alice"}, secure=True)
 
     def test_resubmitting_leaves_the_game_in_progress_untouched(self):
+        """Posting the form again leaves the game in progress as it was."""
         game = CurrentGame.objects.get(user=self.user, story=self.story)
         before = game.state
 
@@ -208,10 +230,12 @@ class CharacterCreationResubmitTests(TestCase):
         self.assertEqual(game.state["globals"]["player_name"], "Alice")
 
     def test_resubmitting_redirects_to_the_game_in_progress(self):
+        """Posting the form again redirects to the game in progress."""
         response = self.client.post(f"/if/{self.story.slug}/new-game/submit/", {"player_name": "Bob"}, secure=True)
         self.assertRedirects(response, f"/if/{self.story.slug}/", fetch_redirect_response=False)
 
     def test_resubmitting_creates_no_second_game_row(self):
+        """Posting the form again creates no second game."""
         self.client.post(f"/if/{self.story.slug}/new-game/submit/", {"player_name": "Bob"}, secure=True)
         self.assertEqual(CurrentGame.objects.filter(user=self.user, story=self.story).count(), 1)
 
@@ -260,6 +284,7 @@ class PlayRestartWithCharacterCreationTests(TestCase):
         self.assertFalse(CurrentGame.objects.filter(user=self.user, story=self.story).exists())
 
     def test_the_form_after_a_restart_shows_the_previous_answers(self):
+        """After a restart the form shows the previous answers."""
         self.client.post(f"/if/{self.story.slug}/restart/", secure=True)
         html = self.client.get(f"/if/{self.story.slug}/new-game/", secure=True).content.decode()
         self.assertIn('name="player_name" value="Alicia"', html)
@@ -267,11 +292,13 @@ class PlayRestartWithCharacterCreationTests(TestCase):
         self.assertNotRegex(html, r'name="player_gender" value="0"\s+checked')
 
     def test_showing_the_prefilled_form_starts_no_game(self):
+        """Showing the form with previous answers starts no game."""
         self.client.post(f"/if/{self.story.slug}/restart/", secure=True)
         self.client.get(f"/if/{self.story.slug}/new-game/", secure=True)
         self.assertFalse(CurrentGame.objects.filter(user=self.user, story=self.story).exists())
 
     def test_a_first_visit_shows_the_declared_defaults(self):
+        """A first visit shows each field's declared default."""
         other = Client()
         other.force_login(get_user_model().objects.create_user(username="firstvisit", password="pw"))
         html = other.get(f"/if/{self.story.slug}/new-game/", secure=True).content.decode()

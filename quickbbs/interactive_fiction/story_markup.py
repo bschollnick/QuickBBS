@@ -31,16 +31,56 @@ import re
 
 from markupsafe import Markup
 
-# Inline emphasis only. Deliberately no `<img>`, `<a>`, or anything
+# Inline emphasis and the line break. Deliberately no `<img>`, `<a>`, or anything
 # carrying attributes: attributes are where `onerror=`/`javascript:`
 # payloads live, and images belong to the `# image:` tag pipeline
 # (interactive_fiction.bundle_media), which resolves them against the
 # game's own bundle instead of letting story text address arbitrary URLs.
-ALLOWED_TAGS: frozenset[str] = frozenset({"i", "b", "em", "strong"})
+ALLOWED_TAGS: frozenset[str] = frozenset({"i", "b", "em", "strong", "br"})
 
-# Matches an escaped tag with NO attributes, e.g. "&lt;i&gt;" or
-# "&lt;/b&gt;". Attribute-bearing tags never match, so they stay escaped.
-_ESCAPED_TAG_RE = re.compile(r"&lt;(/?)([a-zA-Z][a-zA-Z0-9]*)&gt;")
+# Allowed tags with no content; story text writes them `<br>`, `<br/>` or `<br />`.
+VOID_TAGS: frozenset[str] = frozenset({"br"})
+
+# Matches an escaped tag with NO attributes, e.g. "&lt;i&gt;", "&lt;/b&gt;"
+# or "&lt;br /&gt;". Attribute-bearing tags never match, so they stay escaped.
+_ESCAPED_TAG_RE = re.compile(r"&lt;(/?)([a-zA-Z][a-zA-Z0-9]*)( ?/)?&gt;")
+
+# Matches an escaped `<style=name>` or `</style>`: the inline tag naming a
+# prose style, which becomes `<span class="style-name">` so a game's own
+# stylesheet can define it. The name is letters, digits, "-" and "_" only.
+_ESCAPED_STYLE_RE = re.compile(r"&lt;(?:style=([A-Za-z0-9_-]+)|(/)style)&gt;")
+
+
+# Matches an escaped `<link=id>words</link>`: words that take the turn's
+# choice tagged `# link: id` (`ink_engine.turn_tags.link_id()`). They become
+# `<span class="if-inline-choice" data-link="id">`; the play page makes the
+# span take the choice when the turn offers it, and leaves it as text when not.
+_ESCAPED_LINK_RE = re.compile(r"&lt;link=([A-Za-z0-9_-]+)&gt;(.*?)&lt;/link&gt;")
+
+
+def _link_spans(escaped: str) -> str:
+    """Return escaped text with each link run as an `if-inline-choice` span; an unmatched link tag stays escaped."""
+    return _ESCAPED_LINK_RE.sub(r'<span class="if-inline-choice" data-link="\1">\2</span>', escaped)
+
+
+def _style_spans(escaped: str) -> str:
+    """Return escaped text with its style tags as spans; an unmatched close stays escaped, an open one closes at the end."""
+    parts: list[str] = []
+    depth = 0
+    position = 0
+    for match in _ESCAPED_STYLE_RE.finditer(escaped):
+        parts.append(escaped[position : match.start()])
+        position = match.end()
+        if match.group(1):
+            depth += 1
+            parts.append(f'<span class="style-{match.group(1)}">')
+        elif depth:
+            depth -= 1
+            parts.append("</span>")
+        else:
+            parts.append(match.group(0))
+    parts.append(escaped[position:])
+    return "".join(parts) + "</span>" * depth
 
 
 def _unescape_allowed(match: re.Match[str]) -> str:
@@ -48,20 +88,27 @@ def _unescape_allowed(match: re.Match[str]) -> str:
 
     Args:
         match: A match of `_ESCAPED_TAG_RE`, group 1 being "/" for a
-            closing tag and group 2 the tag name.
+            closing tag, group 2 the tag name and group 3 the slash of a
+            self-closing tag.
 
     Returns:
-        The real tag (e.g. `<i>`) when allowed, otherwise the matched
-        text unchanged so it stays escaped and renders literally.
+        The real tag (e.g. `<i>`, `<br>`) when allowed, otherwise the
+        matched text unchanged so it stays escaped and renders literally.
+        A void tag is allowed only as an opening tag, and a self-closing
+        slash only on a void tag.
     """
-    closing, name = match.group(1), match.group(2)
-    if name.lower() in ALLOWED_TAGS:
-        return f"<{closing}{name.lower()}>"
-    return match.group(0)
+    closing, name, self_closing = match.group(1), match.group(2).lower(), match.group(3)
+    if name not in ALLOWED_TAGS:
+        return match.group(0)
+    if name in VOID_TAGS:
+        return match.group(0) if closing else f"<{name}>"
+    if self_closing:
+        return match.group(0)
+    return f"<{closing}{name}>"
 
 
 def story_html(text: str | None) -> Markup:
-    """Escape story text, then re-enable the allowed inline emphasis tags.
+    """Escape story text, then re-enable the allowed inline emphasis tags and style tags.
 
     Escape-then-selectively-unescape (rather than strip-the-bad-tags) is
     the safe direction: anything this function does not explicitly permit
@@ -74,9 +121,11 @@ def story_html(text: str | None) -> Markup:
             callers need no guard.
 
     Returns:
-        Markup safe to render, with allowlisted tags live and everything
-        else escaped.
+        Markup safe to render, with allowlisted tags live, each
+        `<style=name>` run a `<span class="style-name">`, each
+        `<link=id>` run a `<span class="if-inline-choice" data-link="id">`,
+        and everything else escaped.
     """
     if not text:
         return Markup("")
-    return Markup(_ESCAPED_TAG_RE.sub(_unescape_allowed, html.escape(str(text))))
+    return Markup(_link_spans(_style_spans(_ESCAPED_TAG_RE.sub(_unescape_allowed, html.escape(str(text))))))

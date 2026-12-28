@@ -12,15 +12,16 @@ from django.http import HttpRequest
 
 
 def site_branding(request: HttpRequest) -> dict[str, object]:
-    """Expose site name and header image settings to Django-engine templates.
+    """Expose site branding and the sign-up state to Django-engine templates.
 
     Args:
         request: The current request (unused, required by context processor signature).
 
     Returns:
-        Dict with site_name and site_header_image_settings for template use.
+        Dict with site_name, site_header_image_settings and signup_enabled.
     """
     return {
         "site_name": settings.SITE_NAME,
         "site_header_image_settings": settings.SITE_HEADER_IMAGE_SETTINGS,
+        "signup_enabled": settings.ACCOUNT_SIGNUP_ENABLED,
     }

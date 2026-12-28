@@ -1,9 +1,10 @@
 """
 Function to add missing files from filesystem to database.
 
-This module iterates through directories in the database and adds any missing
-files to FileIndex. It uses the update_database_from_disk function to properly
-scan directories and add files.
+This module rescans the directories flagged for rescanning
+(cache_invalidated=True) with update_database_from_disk(). A directory that
+changed without being flagged is skipped; `scan --verify_files` rescans every
+directory.
 
 Memory-optimized: Uses chunked processing to avoid loading all directories into
 memory at once. Tracks file additions locally instead of expensive count() queries.
@@ -19,7 +20,6 @@ from django.db import close_old_connections
 from quickbbs.directoryindex import update_database_from_disk
 from quickbbs.management.commands.management_helper import (
     invalidate_directories_with_null_sha256,
-    invalidate_directories_with_null_virtual_directory,
     invalidate_empty_directories,
     resolve_albums_root,
 )
@@ -49,37 +49,46 @@ def _process_directory_chunk(
     Returns:
         Tuple of (updated processed_count, reached_max_count flag)
     """
+    loaded_at = time.time()
     directories = list(DirectoryIndex.objects.select_related("parent_directory").filter(pk__in=directory_pks).order_by("fqpndirectory"))
+    unchanged: list[DirectoryIndex] = []
 
-    for directory in directories:
-        try:
-            update_database_from_disk(directory)
+    try:
+        for directory in directories:
+            try:
+                update_database_from_disk(directory, unchanged=unchanged)
 
-            processed_count += 1
+                processed_count += 1
 
-            if processed_count % 500 == 0:
-                elapsed_time = time.time() - start_time
-                dir_rate = processed_count / elapsed_time if elapsed_time > 0 else 0
-                print(f"Processed {processed_count} directories ({dir_rate:.1f} dirs/sec)...")
+                if processed_count % 500 == 0:
+                    elapsed_time = time.time() - start_time
+                    dir_rate = processed_count / elapsed_time if elapsed_time > 0 else 0
+                    print(f"Processed {processed_count} directories ({dir_rate:.1f} dirs/sec)...")
 
-            if 0 < max_count <= processed_count:
-                print(f"Reached max_count limit of {max_count}")
-                return processed_count, True
+                if 0 < max_count <= processed_count:
+                    print(f"Reached max_count limit of {max_count}")
+                    return processed_count, True
 
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.exception("Error processing directory %s", directory.fqpndirectory)
-            continue
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Error processing directory %s", directory.fqpndirectory)
+                continue
+    finally:
+        DirectoryIndex.mark_scanned_in_bulk(unchanged, loaded_at)
 
     return processed_count, False
 
 
 def add_files(max_count: int = 0, start_path: str | None = None) -> None:
     """
-    Iterate through directories in database and add any missing files.
+    Rescan the directories flagged for rescanning, and add, update or remove their files.
 
-    Uses update_database_from_disk to properly scan directories and add files.
+    The web server's watcher flags a directory that changes while it runs, and
+    add_directories() flags the directories it adds. A directory that changed
+    without being flagged, for example while the web server was stopped, is
+    skipped: verify_files() rescans every directory.
+
     Performs pre- and post-scan invalidation of empty directories and directories
-    containing files with NULL SHA256 or virtual_directory links.
+    containing files with NULL SHA256.
 
     Memory-optimized: Fetches directory PKs in chunks instead of loading all
     directory objects into memory at once.
@@ -96,7 +105,6 @@ def add_files(max_count: int = 0, start_path: str | None = None) -> None:
     print("=" * 60)
 
     invalidate_directories_with_null_sha256(start_path=start_path, verbose=True)
-    invalidate_directories_with_null_virtual_directory(start_path=start_path, verbose=True)
 
     # NOTE: Pre-scan invalidation appears redundant — no directory modifications have
     # occurred at this point, so empty directories found here will still be caught by

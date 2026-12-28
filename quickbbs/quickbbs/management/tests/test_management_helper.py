@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 
@@ -10,8 +11,8 @@ import pytest
 from filetypes.models import filetypes
 from quickbbs.management.commands.management_helper import (
     invalidate_directories_with_null_sha256,
-    invalidate_directories_with_null_virtual_directory,
     invalidate_empty_directories,
+    repair_links,
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
@@ -100,23 +101,61 @@ class TestInvalidateDirectoriesWithNullSha256(ManagementHelperTestBase):
         assert count == 1
 
 
-class TestInvalidateDirectoriesWithNullVirtualDirectory(ManagementHelperTestBase):
-    """Tests for invalidate_directories_with_null_virtual_directory."""
+class TestRepairLinks(ManagementHelperTestBase):
+    """Tests for repair_links()."""
 
-    def test_no_broken_links_returns_zero(self):
-        """When no link files are missing virtual_directory, nothing is invalidated."""
-        count = invalidate_directories_with_null_virtual_directory(verbose=False)
-        assert count == 0
+    def make_link(self, home: DirectoryIndex, name: str, target: DirectoryIndex | None = None) -> FileIndex:
+        """Create a .link file on disk with a record that points at target."""
+        with open(os.path.join(home.fqpndirectory, name), "wb"):
+            pass
+        return _make_fileindex(home, name, self.ft_link, file_sha256=_sha("c"), unique_sha256=_sha(f"u{home.pk}"), virtual_directory=target)
 
-    def test_broken_link_file_invalidates_parent_directory(self):
-        """A link file with NULL virtual_directory causes its parent directory to be invalidated."""
-        _make_fileindex(
-            self.dir_with_files,
-            "shortcut.link",
-            self.ft_link,
-            file_sha256=_sha("c"),
-            unique_sha256=_sha("uc"),
-            virtual_directory=None,
-        )
-        count = invalidate_directories_with_null_virtual_directory(verbose=False)
-        assert count == 1
+    def test_broken_link_is_repaired_once_its_target_exists(self):
+        """A link with no target stays broken until the target is on disk, then points at it."""
+        home = self.add_directory("home")
+        link = self.make_link(home, "go*albums__later.link")
+        assert len(repair_links().broken) == 1
+
+        os.makedirs(os.path.join(self.albums_dir, "later"))
+        assert len(repair_links(dry_run=True).repointed) == 1
+        link.refresh_from_db()
+        assert link.virtual_directory is None
+
+        assert len(repair_links().repointed) == 1
+        link.refresh_from_db()
+        assert link.virtual_directory is not None and link.virtual_directory.name == "later"
+        assert not repair_links().repointed
+
+    def test_wrong_target_is_corrected(self):
+        """A link recorded with another directory is pointed at the one it names."""
+        home, right, wrong = (self.add_directory(name) for name in ("home", "right", "wrong"))
+        link = self.make_link(home, "go*albums__right.link", target=wrong)
+        repair_links()
+        link.refresh_from_db()
+        assert link.virtual_directory_id == right.pk
+
+    def test_target_removed_from_disk_is_broken(self):
+        """A record for the target does not make the link valid when the directory is gone."""
+        home, target = self.add_directory("home"), self.add_directory("target")
+        self.make_link(home, "go*albums__target.link", target=target)
+        assert not repair_links().broken
+        os.rmdir(target.fqpndirectory)
+        assert len(repair_links().broken) == 1
+
+    def test_unresolvable_link_keeps_a_target_that_exists(self):
+        """A link that no longer resolves keeps its recorded gallery directory."""
+        home, target = self.add_directory("home"), self.add_directory("target")
+        link = self.make_link(home, "go*albums__gone.link", target=target)
+        result = repair_links()
+        assert (len(result.kept), result.broken) == (1, [])
+        link.refresh_from_db()
+        assert link.virtual_directory_id == target.pk
+
+    def test_start_path_and_missing_files(self):
+        """Only links under start_path are checked; one missing from disk is reported."""
+        inside, outside = self.add_directory("inside"), self.add_directory("outside")
+        for home in (inside, outside):
+            self.make_link(home, "go*albums__inside.link")
+        os.remove(os.path.join(inside.fqpndirectory, "go*albums__inside.link"))
+        result = repair_links(start_path=inside.fqpndirectory)
+        assert (result.checked, len(result.missing_files), result.repointed) == (1, 1, [])

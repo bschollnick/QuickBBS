@@ -12,7 +12,7 @@ import logging
 import os
 import time
 
-from django.db import close_old_connections
+from django.db import DatabaseError, close_old_connections
 
 from quickbbs.common import normalize_fqpn
 from quickbbs.management.commands.management_helper import resolve_albums_root
@@ -20,23 +20,27 @@ from quickbbs.models import DirectoryIndex
 
 logger = logging.getLogger(__name__)
 
-# Batch size for bulk DB write operations (matches settings.BATCH_SIZES["db_write"])
-BULK_UPDATE_BATCH_SIZE = 250
-
 # Batch size for filesystem-scan existence checks (matches settings.BATCH_SIZES["db_read"])
 FS_SCAN_BATCH_SIZE = 500
 
 
-def _flush_cache_invalidations(dir_pks: list[int]) -> None:
-    """
-    Mark a batch of DirectoryIndex rows as cache-invalidated with a single UPDATE.
+def _add_missing_subdirectories(parent_path: str, paths: list[str]) -> list[DirectoryIndex]:
+    """Add one directory's missing subdirectories together, or one at a time if the database rejects the group."""
+    try:
+        return DirectoryIndex.add_subdirectories(parent_path, paths)
+    except DatabaseError:
+        logger.exception("Error adding the subdirectories of %s together; adding them one at a time", parent_path)
 
-    Args:
-        dir_pks: Primary keys of DirectoryIndex rows to mark as invalidated
-    """
-    if not dir_pks:
-        return
-    DirectoryIndex.objects.filter(pk__in=dir_pks).update(cache_invalidated=True)
+    records: list[DirectoryIndex] = []
+    for path in paths:
+        try:
+            _, record = DirectoryIndex.add_directory(path)
+        except DatabaseError:
+            logger.exception("Error adding directory %s", path)
+            continue
+        if record is not None:
+            records.append(record)
+    return records
 
 
 def _process_missing_directories(
@@ -46,14 +50,13 @@ def _process_missing_directories(
     start_time: float,
 ) -> tuple[int, bool]:
     """
-    Process a list of missing directory paths, adding them to the database.
+    Add missing directories to the database, one parent directory at a time.
 
-    Adds each path to DirectoryIndex via add_directory(), records the scan via
-    mark_scanned(), then marks the batch invalidated in a single UPDATE so the
-    directories are rescanned when accessed via the web.
+    Every added directory is marked invalidated, so that it is rescanned when
+    accessed via the web.
 
     Args:
-        missing_paths: List of normalized directory paths to add
+        missing_paths: List of normalized directory paths to add, parents first
         added_count: Current count of successfully added directories
         max_count: Maximum number of directories to add (0 = unlimited)
         start_time: Start time for rate calculations
@@ -61,40 +64,37 @@ def _process_missing_directories(
     Returns:
         Tuple of (updated added_count, reached_max_count flag)
     """
-    pending_dir_pks: list[int] = []
+    paths_by_parent: dict[str, list[str]] = {}
+    for path in missing_paths:
+        paths_by_parent.setdefault(os.path.dirname(path.rstrip(os.sep)), []).append(path)
 
-    for normalized_root in missing_paths:
+    albums_root = DirectoryIndex.get_albums_root()
+    for parent_path, paths in paths_by_parent.items():
+        if max_count > 0:
+            paths = paths[: max_count - added_count]
         try:
-            _, dir_record = DirectoryIndex.add_directory(normalized_root)
-
-            if dir_record:
-                dir_record.mark_scanned()
-                pending_dir_pks.append(dir_record.pk)
-                added_count += 1
-
-                # Flush invalidations when batch is full
-                if len(pending_dir_pks) >= BULK_UPDATE_BATCH_SIZE:
-                    _flush_cache_invalidations(pending_dir_pks)
-                    pending_dir_pks = []
-
-                # Progress indicator
-                if added_count % 100 == 0:
-                    elapsed_time = time.time() - start_time
-                    add_rate = added_count / elapsed_time if elapsed_time > 0 else 0
-                    print(f"Added {added_count} directories ({add_rate:.1f} added/sec)...")
-                    close_old_connections()
-
-                # Check if we've hit the max_count limit
-                if 0 < max_count <= added_count:
-                    print(f"Reached max_count limit of {max_count}")
-                    _flush_cache_invalidations(pending_dir_pks)
-                    return added_count, True
-
+            if paths == [albums_root]:
+                _, root_record = DirectoryIndex.add_directory(albums_root)
+                records = [root_record] if root_record is not None else []
+            else:
+                records = _add_missing_subdirectories(parent_path, paths)
+            DirectoryIndex.objects.filter(pk__in=[record.pk for record in records]).update(cache_invalidated=True, cache_lastscan=time.time())
         except Exception:  # pylint: disable=broad-exception-caught
-            logger.exception("Error adding directory %s", normalized_root)
+            logger.exception("Error adding the subdirectories of %s", parent_path)
             continue
 
-    _flush_cache_invalidations(pending_dir_pks)
+        previous_count = added_count
+        added_count += len(records)
+        if added_count // 100 > previous_count // 100:
+            elapsed_time = time.time() - start_time
+            add_rate = added_count / elapsed_time if elapsed_time > 0 else 0
+            print(f"Added {added_count} directories ({add_rate:.1f} added/sec)...")
+            close_old_connections()
+
+        if 0 < max_count <= added_count:
+            print(f"Reached max_count limit of {max_count}")
+            return added_count, True
+
     return added_count, False
 
 
@@ -103,7 +103,9 @@ def add_directories(max_count: int = 0, start_path: str | None = None) -> None:
     Walk the albums directory and add any missing directories to the database.
 
     Adds directories to DirectoryIndex, marked cache_invalidated to ensure
-    they will be scanned when accessed via the web interface.
+    they will be scanned when accessed via the web interface. Directories
+    already in the database are not checked: verify_directories() also finds
+    removed and changed directories.
 
     Uses batch existence checks for performance: collects paths in batches and
     queries the database with __in lookups instead of individual exists() calls.

@@ -1,10 +1,10 @@
 # cache_watcher — Design Document
 
-**Version:** 4.5  
+**Version:** 4.7  
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-08  
-**Last Updated:** 2026-09-25  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-25
 
 **See also:** [`cache_watcher_erd.md`](cache_watcher_erd.md) for the entity-relationship
@@ -149,7 +149,7 @@ repeating the same work.
 |---|---|---|
 | `dev_server`: the development server's reloader child | `manage.py runserver`/`runserver_plus` with `RUN_MAIN` or `WERKZEUG_RUN_MAIN` set to `"true"` | Start the watchdog directly, with no lock |
 | `not_a_server`: any other `manage.py` command, or the development server's reloader parent | `argv[0]` ends with `manage.py` and the row above does not match | Skip |
-| `production_server`: an ASGI server worker | `QUICKBBS_SERVER=1` in the environment; every `start_*.sh` server script exports it | Start the watchdog only in the worker that wins the `fcntl` lock |
+| `production_server`: an ASGI server worker | `QUICKBBS_SERVER=1` in the environment; every `start_*.sh` server script exports it | `WatcherStartup` starts the watchdog only in the worker that wins the `fcntl` lock |
 | `not_a_server`: everything else — pytest, scripts that call `django.setup()`, the `django-ai-boost` MCP server | none of the above | Skip |
 
 A server started by hand, without a start script, needs `QUICKBBS_SERVER=1` set, or it
@@ -157,10 +157,29 @@ serves requests with no watchdog and skips `QuickbbsConfig.ready()`'s start-up c
 The development server's reloader child takes no lock, so a development server and a
 production server started at the same time each run a watchdog.
 
-The production election (`_acquire_watchdog_lock()`) writes the winning worker's PID to
-`WATCHDOG_LOCK_PATH` (`/tmp/quickbbs_watchdog.lock`) and releases it via `atexit`. Before
-the attempt, `_remove_stale_lock()` deletes a lock file whose recorded PID is no longer
-running; a PID owned by another user counts as running, and its file is kept.
+#### `startup.py` — `WatcherStartup`
+
+Each production worker calls `run()`, which tries once and returns; retries happen on a
+background thread, so the server serves pages meanwhile.
+
+1. Take a non-blocking `fcntl` lock on `WATCHDOG_LOCK_PATH`
+   (`/tmp/quickbbs_watchdog.lock`). The winner records its own PID and its server's PID,
+   then starts the watchdog.
+2. A worker that is refused compares the recorded server PID with its own server's. If
+   they match, another worker of this server has the watcher, and nothing more is done.
+3. Otherwise another server has the lock. The worker tries again every
+   `WATCHER_RETRY_INTERVAL` seconds. A watchdog that failed to start is retried the same
+   way by the worker that holds the lock.
+4. After `WATCHER_STARTUP_TIMEOUT` seconds it raises `WatcherTimeout`, logs it at
+   CRITICAL, and sends `SIGTERM` to the process that manages the workers, which stops the
+   whole server.
+
+`server_pid()` finds that managing process: the `multiprocessing` parent for Granian,
+Hypercorn and Uvicorn, the parent process for Gunicorn, and the process itself for a
+server without separate workers.
+
+The operating system releases the lock when its holder exits. The file stays: deleting it
+would let one process lock the deleted file while another locks its replacement.
 
 ---
 
@@ -242,11 +261,11 @@ up a separate record for every individual file event inside a bulk operation.
 within one debounce window — collapse to a single entry at insert time rather than
 being deduplicated later.
 
-`max_size` (200) caps *unique* directories pending, not raw events. When an insert takes
-the set past that cap, arbitrary entries are removed until 100 (half of `max_size`)
+`max_size` (500) caps *unique* directories pending, not raw events. When an insert takes
+the set past that cap, arbitrary entries are removed until 250 (half of `max_size`)
 remain, and a warning logs how many were dropped. A set has no order, so which
 directories are dropped is not predictable, and their invalidations are lost. The cap
-guards against one burst spanning more than 200 distinct directories; a bulk copy
+guards against one burst spanning more than 500 distinct directories; a bulk copy
 into a few directories does not approach it.
 
 ---
@@ -380,8 +399,8 @@ invalidated.
 1. Return at once if `expected_generation` no longer matches the handler's
    `timer_generation` (see the generation counter above).
 2. Acquire `processing_semaphore` (non-blocking). If another thread already holds it,
-   clear the timer reference and return. The buffered paths stay in the buffer until
-   the next event starts a new timer, or the next restart flushes them.
+   release the timer as in step 5 and return. The buffered paths stay in the buffer for
+   the next timer.
 3. `get_events_to_process()` — drain the buffer to a deduplicated set of paths.
 4. `_apply_directory_changes()`, which `_process_pending_events()` also calls before a
    restart:
@@ -391,7 +410,8 @@ invalidated.
      `DirectoryIndex.add_directory()` creates a row, born `cache_invalidated=True` (the
      field's default). The new rows' parent directories are then invalidated, so each
      parent's subdirectory listing picks up the new entry on its next scan.
-5. Release the semaphore, clear the timer reference, `close_old_connections()`.
+5. Release the semaphore and release the timer (`_finish_timer()`), which starts another
+   timer if events arrived during the run; then `close_old_connections()`.
 
 `invalidate_caches()` itself — expanding to ancestor directories, clearing the layout and
 `directoryindex_cache` entries — lives in `quickbbs.directoryindex.DirectoryIndex`, not
@@ -484,7 +504,8 @@ event-driven invalidation path.
 
 **What does this do?** Gives an operator a manual button to force every directory to
 rescan, for the cases the filesystem watcher itself cannot cover — most notably changes
-made while no server was running.
+made while no server was running. It only flags them: each is rescanned when next viewed,
+or by `scan --add_files`. `scan --verify_files` rescans every directory at once.
 
 **What is its purpose?** Calls `DirectoryIndex.invalidate_all_caches()` directly. It
 also accepts a `--clear_cache` flag, which changes nothing: every run invalidates. This
@@ -516,13 +537,15 @@ prevent.
 
 ## 6. Configuration
 
-All three are Django settings; the first two are defined in
+All five are Django settings; all but `ALBUMS_PATH` are defined in
 `quickbbs/quickbbs_settings.py`.
 
 | Setting | Purpose |
 |---|---|
 | `EVENT_PROCESSING_DELAY` | Debounce window, in seconds, before buffered events are processed (default: 5) |
 | `WATCHDOG_RESTART_INTERVAL` | Seconds between periodic `Observer` restarts (default: 14400 — 4 hours) |
+| `WATCHER_RETRY_INTERVAL` | Seconds between attempts to start the watcher while another server has it (default: 300 — 5 minutes) |
+| `WATCHER_STARTUP_TIMEOUT` | Seconds without a watcher before a production server stops itself (default: 1800 — 30 minutes) |
 | `ALBUMS_PATH` | Root path; the watcher observes `{ALBUMS_PATH}/albums` |
 
 ---
@@ -538,9 +561,9 @@ idempotent, and it is OS-level behavior rather than a bug in this app.
 
 ### Event buffer overflow
 
-`LockFreeEventBuffer` caps at 200 unique pending directories; beyond that, arbitrary
-entries are dropped until 100 remain, with a logged warning (Section 4.3). Ordinary
-gallery use does not approach this limit; only a burst spanning more than 200 distinct
+`LockFreeEventBuffer` caps at 500 unique pending directories; beyond that, arbitrary
+entries are dropped until 250 remain, with a logged warning (Section 4.3). Ordinary
+gallery use does not approach this limit; only a burst spanning more than 500 distinct
 directories at once reaches it.
 
 ### ASGI / WSGI dual-mode
@@ -557,7 +580,9 @@ own database connections afterward with `close_old_connections()`.
 ```
 cache_watcher/
 ├── __init__.py              # Version metadata; wires SIGINT to watchdog.shutdown
-├── apps.py                  # Django AppConfig; single-instance startup/lock logic
+├── apps.py                  # Django AppConfig; starts the watchdog according to the process role
+├── startup.py               # WatcherStartup: one watcher per server, retries, stop on timeout
+├── exceptions.py            # WatcherTimeout
 ├── models.py                # WatchdogManager, CacheFileMonitorEventHandler,
 │                            #   LockFreeEventBuffer, CacheStatisticsTracking
 ├── watchdogmon.py           # WatchdogMonitor: thin watchdog.Observer wrapper + singleton
@@ -567,7 +592,8 @@ cache_watcher/
 │       └── clear_cache.py   # "python manage.py clear_cache" — full invalidation
 ├── migrations/               # Schema history: CacheStatisticsTracking and the removed fs_Cache_Tracking model
 ├── tests/
-│   ├── test_apps.py              # Stale watchdog lock-file handling
+│   ├── test_apps.py              # Which process roles start the watchdog
+│   ├── test_startup.py           # Watcher lock, retries and server stop
 │   ├── test_cache_statistics.py  # CacheStatisticsTracking
 │   ├── test_event_handling.py    # Event buffer and event handler
 │   └── test_watchdog_manager.py  # WatchdogManager lifecycle (mocked)

@@ -2,7 +2,7 @@
 Tests for quickbbs/directoryindex.py using red/green TDD methodology.
 
 Tests cover:
-- DirectoryIndex.add_directory()
+- DirectoryIndex.add_directory() / add_subdirectories()
 - DirectoryIndex.search_for_directory() / search_for_directory_by_sha()
 - DirectoryIndex.invalidate_thumb()
 - DirectoryIndex.get_all_parent_shas()
@@ -23,9 +23,12 @@ from __future__ import annotations
 import os
 
 import pytest
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from filetypes.models import filetypes
+from frontend.views import DirectoryInvalidError, _find_directory
 from quickbbs.cache_registry import (
     clear_layout_cache_for_directories,
     file_counts_cache,
@@ -34,6 +37,9 @@ from quickbbs.common import get_dir_sha, normalize_fqpn
 from quickbbs.directoryindex import (
     DIRECTORYINDEX_SR_PARENT,
     DirectoryIndex,
+    directoryindex_cache,
+    get_ordered_sibling_dirs,
+    update_database_from_disk,
 )
 from quickbbs.fileindex import FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
@@ -173,8 +179,6 @@ class TestAlbumsRootEnforcement(DirectoryIndexTestBase):
 
     def test_update_database_from_disk_refuses_out_of_tree_record(self) -> None:
         """A legacy out-of-tree record is not synced (no children created)."""
-        from quickbbs.directoryindex import update_database_from_disk
-
         outside = self._make_out_of_tree()
         os.makedirs(os.path.join(outside, "child"), exist_ok=True)
         # Simulate a legacy row via direct ORM create — add_directory refuses.
@@ -194,8 +198,6 @@ class TestAlbumsRootEnforcement(DirectoryIndexTestBase):
 
     def test_find_directory_rejects_escaped_path(self) -> None:
         """_find_directory raises DirectoryInvalidError for a path outside albums."""
-        from frontend.views import DirectoryInvalidError, _find_directory
-
         outside = self._make_out_of_tree()
         with pytest.raises(DirectoryInvalidError):
             _find_directory({"album_viewing": outside})
@@ -763,6 +765,23 @@ class TestGetPrevNextSiblings(VerificationSuiteTestBase):
         assert isinstance(result, tuple)
         assert len(result) == 2
 
+    def test_second_call_runs_no_query(self) -> None:
+        """The ordered sibling list is cached."""
+        first = self.middle_child.get_prev_next_siblings(sort_order=0)
+        with self.assertNumQueries(0):
+            assert self.middle_child.get_prev_next_siblings(sort_order=0) == first
+
+    def test_new_sibling_appears_after_the_list_was_cached(self) -> None:
+        """add_directory() clears the parent's cached sibling list."""
+        parent = self.middle_child.parent_directory
+        assert parent is not None
+        before = get_ordered_sibling_dirs(parent.pk, 0)
+        new_path = os.path.join(parent.fqpndirectory, "zz new sibling")
+        os.makedirs(new_path, exist_ok=True)
+        _, record = DirectoryIndex.add_directory(new_path)
+        assert record is not None
+        assert len(get_ordered_sibling_dirs(parent.pk, 0)) == len(before) + 1
+
     def test_child_siblings_are_dicts_or_none(self) -> None:
         """Each element of the siblings tuple is either a dict or None."""
         prev, nxt = self.middle_child.get_prev_next_siblings(sort_order=0)
@@ -871,3 +890,64 @@ class TestDeleteDirectoryRecord(DirectoryIndexTestBase):
         pk = self.dir_obj.pk
         DirectoryIndex.delete_directory_record(self.dir_obj, cache_only=True)
         assert DirectoryIndex.objects.filter(pk=pk).exists()
+
+
+class TestAddSubdirectories(DirectoryIndexTestBase):
+    """DirectoryIndex.add_subdirectories() follows the rules of add_directory()."""
+
+    FIELDS = ("fqpndirectory", "dir_fqpn_sha256", "lastmod", "parent_directory_id", "filetype_id", "name_sort", "thumbnail_id", "is_generic_icon")
+
+    def make(self, *names: str) -> list[str]:
+        """Create directories under the albums root and return their paths."""
+        paths = [os.path.join(self.albums_dir, name) for name in names]
+        for path in paths:
+            os.makedirs(path, exist_ok=True)
+        return paths
+
+    def rows(self) -> list[tuple]:
+        """Return the compared fields of every row, in path order."""
+        return list(DirectoryIndex.objects.order_by("fqpndirectory").values_list(*self.FIELDS))
+
+    def test_rows_match_add_directory(self) -> None:
+        """New and stale rows end up as add_directory() leaves them."""
+        paths = self.make("The Set 2", "Set 10", "Set 3")
+        for path in paths:
+            DirectoryIndex.add_directory(path)
+        expected = self.rows()
+        DirectoryIndex.objects.filter(name_sort=expected[1][5]).delete()
+        DirectoryIndex.objects.filter(parent_directory__isnull=False).update(parent_directory=None, lastmod=1.0, name_sort="")
+        directoryindex_cache.clear()
+
+        written = DirectoryIndex.add_subdirectories(self.albums_dir, paths)
+
+        assert self.rows() == expected
+        assert {record.pk for record in written} == set(DirectoryIndex.objects.filter(parent_directory__isnull=False).values_list("pk", flat=True))
+
+    def test_query_count_does_not_grow_with_the_number_of_subdirectories(self) -> None:
+        """Two subdirectories and twenty take the same number of queries."""
+        path_groups = (self.make("a1", "a2"), self.make(*(f"b{number}" for number in range(20))))
+        DirectoryIndex.add_directory(self.albums_dir)
+        counts = []
+        for paths in path_groups:
+            directoryindex_cache.clear()
+            with CaptureQueriesContext(connection) as queries:
+                assert len(DirectoryIndex.add_subdirectories(self.albums_dir, paths)) == len(paths)
+            counts.append(len(queries))
+        assert counts[0] == counts[1]
+
+    def test_missing_path_is_skipped(self) -> None:
+        """A path that is not on disk gets no row, and its siblings are added."""
+        paths = self.make("kept")
+        written = DirectoryIndex.add_subdirectories(self.albums_dir, [*paths, os.path.join(self.albums_dir, "gone")])
+        assert [record.name for record in written] == ["kept"]
+
+    def test_symlinks_are_resolved_like_add_directory(self) -> None:
+        """A link to another folder in the tree adds the target under its own parent; a link out of the tree is rejected."""
+        nested = self.make("outer/nested")[0]
+        inside, outside = os.path.join(self.albums_dir, "inside"), os.path.join(self.albums_dir, "outside")
+        os.symlink(nested, inside)
+        os.symlink("/usr", outside)
+        written = DirectoryIndex.add_subdirectories(self.albums_dir, [inside, outside])
+        assert [record.name for record in written] == ["nested"]
+        parent = written[0].parent_directory
+        assert parent is not None and parent.name == "outer"

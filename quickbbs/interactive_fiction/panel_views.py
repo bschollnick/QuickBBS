@@ -17,18 +17,22 @@ from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.views.decorators.http import require_GET, require_POST
 from if_session import session_state
-
 from ink_engine.engine import InterludeError
 from ink_engine.game_panel import (
     action_sections,
     fill_action_sections,
+    fill_exit_choices,
+    fill_exit_conditions,
+    fill_exit_labels,
     fill_followers_sections,
+    fill_map_sections,
     find_action,
     find_exit,
     followers_sections,
     play_reaction,
 )
-from ink_engine.travel import take_exit
+from ink_engine.travel import take_panel_exit
+
 from interactive_fiction.engine_services import (
     game_panel_action,
     game_panel_command_result,
@@ -36,11 +40,12 @@ from interactive_fiction.engine_services import (
 )
 from interactive_fiction.images import DjangoMediaResolver
 from interactive_fiction.models import CurrentGame
+from interactive_fiction.story_access import get_accessible_story
 from interactive_fiction.views import (
     _append_transcript_entry,
-    _get_accessible_story,
     _load_game_state,
     _play_turn,
+    _play_turn_and_render,
     _render_play_content,
     _Turn,
 )
@@ -75,7 +80,7 @@ def play_panel_tab(request: WSGIRequest, slug: str, tab_id: str) -> HttpResponse
     Raises:
         Http404: If no accessible Story exists.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -92,9 +97,14 @@ def play_panel_tab(request: WSGIRequest, slug: str, tab_id: str) -> HttpResponse
         except session_state.SaveFormatError:
             state = None
         if state is not None:
-            resolver = DjangoMediaResolver(story)
-            panel = fill_action_sections(panel, state, resolver=resolver) or panel
-            panel = fill_followers_sections(panel, state, resolver=resolver) or panel
+            media_resolver = DjangoMediaResolver(story)
+            panel = fill_action_sections(panel, state, media_resolver=media_resolver) or panel
+            panel = fill_followers_sections(panel, state, media_resolver=media_resolver) or panel
+            panel = fill_exit_conditions(panel, state) or panel
+            panel = fill_exit_labels(panel, state) or panel
+            panel = fill_exit_choices(panel, state) or panel
+    # A map needs only the story's media, not its state.
+    panel = fill_map_sections(panel, media_resolver=DjangoMediaResolver(story)) or panel
 
     # The game decides which tabs exist; honour the request only when it
     # names one of them, so a hand-typed id cannot select a face the game
@@ -147,7 +157,7 @@ def play_panel_action(request: WSGIRequest, slug: str, action_id: str, target_id
     Raises:
         Http404: If no accessible Story exists.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -193,7 +203,8 @@ def play_panel_command(request: WSGIRequest, slug: str, command_id: str, target_
     Returns:
         The panel's detail fragment plus an OOB-refreshed panel (so item
         counts/rows reflect the write immediately), a 409 Conflict partial
-        if the concurrent-tab guard rejects the submission, or an empty
+        if the concurrent-tab guard rejects the submission, 400 when the
+        story has ended (nothing is run or saved), or an empty
         fragment for a story with no panel, or a command/target the game
         does not answer.
 
@@ -203,14 +214,16 @@ def play_panel_command(request: WSGIRequest, slug: str, command_id: str, target_
             not have -- a fault in the game, not the request. The
             transaction rolls back.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
-    def run_command(turn: _Turn) -> str:
+    def run_command(turn: _Turn) -> str | HttpResponse:
+        if turn.state.done and not turn.state.current_choices:
+            return HttpResponse("The story has ended.", status=400)
         result = game_panel_command_result(story, turn.engine_state, turn.state.globals, command_id, target_id)
         if play_reaction(turn.state, result) is not None:
-            turn.transcript = _append_transcript_entry(turn.transcript, turn.state.last_turn_text, result.label)
+            turn.transcript = _append_transcript_entry(turn.transcript, turn.state, result.label)
         return result.message
 
     played = _play_turn(request, story, run_command)
@@ -247,24 +260,21 @@ def play_take_exit(request: WSGIRequest, slug: str) -> HttpResponse:
         TravelError: The exit's arrival knot does not exist, or the turn
             offers no movement choice -- a fault in the game, not the request.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     exit_id = request.POST.get("exit_id", "")
 
     def take(turn: _Turn) -> HttpResponse | None:
-        exit_ = find_exit(game_panel_context(story, turn.engine_state, turn.state.globals), exit_id)
+        panel = fill_exit_conditions(game_panel_context(story, turn.engine_state, turn.state.globals), turn.state)
+        exit_ = find_exit(fill_exit_choices(panel, turn.state), exit_id)
         if exit_ is None:
             return HttpResponse("That way is not open.", status=400)
-        take_exit(turn.state, exit_["arrival_knot"], exit_["travel_text"])
-        turn.transcript = _append_transcript_entry(turn.transcript, turn.state.last_turn_text, exit_["label"])
+        take_panel_exit(turn.state, exit_)
+        turn.transcript = _append_transcript_entry(turn.transcript, turn.state, exit_["label"])
         return None
 
-    played = _play_turn(request, story, take)
-    if isinstance(played, HttpResponse):
-        return played
-    turn, _ = played
-    return HttpResponse(_render_play_content(request, story, turn.state, turn.current_game.state))
+    return _play_turn_and_render(request, story, take)
 
 
 @login_required
@@ -292,7 +302,7 @@ def play_take_action(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     group = request.POST.get("group", "")
@@ -302,6 +312,7 @@ def play_take_action(request: WSGIRequest, slug: str) -> HttpResponse:
         panel = game_panel_context(story, turn.engine_state, turn.state.globals)
         panel = fill_action_sections(panel, turn.state)
         panel = fill_followers_sections(panel, turn.state)
+        panel = fill_exit_labels(panel, turn.state)
         action = find_action(panel, group, label)
         if action is None:
             return HttpResponse("That is not possible now.", status=400)
@@ -309,11 +320,7 @@ def play_take_action(request: WSGIRequest, slug: str) -> HttpResponse:
             turn.state.start_interlude(action["target"])
         except InterludeError:
             return HttpResponse("That is not possible now.", status=400)
-        turn.transcript = _append_transcript_entry(turn.transcript, turn.state.last_turn_text, label)
+        turn.transcript = _append_transcript_entry(turn.transcript, turn.state, label)
         return None
 
-    played = _play_turn(request, story, take)
-    if isinstance(played, HttpResponse):
-        return played
-    turn, _ = played
-    return HttpResponse(_render_play_content(request, story, turn.state, turn.current_game.state))
+    return _play_turn_and_render(request, story, take)

@@ -5,6 +5,30 @@
     position: sticky;
     top: 0;
     z-index: 40;
+    background-color: var(--bulma-scheme-main-ter);
+}
+
+/* The logo is black and red: this turns the black white and keeps the red. */
+[data-theme=dark] .navbar-brand img {
+    filter: invert(1) hue-rotate(180deg);
+}
+
+/* Theme button: shows the icon of the current mode. */
+.theme-toggle {
+    background: none;
+    border: none;
+    cursor: pointer;
+    font-size: 1rem;
+}
+
+.theme-toggle .icon {
+    display: none;
+}
+
+[data-theme-mode=auto] .theme-toggle .theme-icon-auto,
+[data-theme-mode=light] .theme-toggle .theme-icon-light,
+[data-theme-mode=dark] .theme-toggle .theme-icon-dark {
+    display: inline-flex;
 }
 
 .navbar-brand {
@@ -45,7 +69,7 @@
 }
 
 .navbar-dropdown form button.navbar-item:hover {
-    background-color: whitesmoke;
+    background-color: var(--bulma-background);
 }
 
 /* Search input sizing */

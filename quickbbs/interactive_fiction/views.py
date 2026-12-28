@@ -39,7 +39,7 @@ from django.views.decorators.http import require_POST
 from if_session import session_state
 from if_session.character_creation import answers_to_globals
 from if_session.game_saves import has_quicksave
-
+from if_session.turn_form import turn_option_globals
 from ink_engine.engine import (
     Container,
     InkRuntimeState,
@@ -51,9 +51,15 @@ from ink_engine.engine import (
 from ink_engine.game_panel import (
     choices_beside_panel,
     fill_action_sections,
+    fill_exit_choices,
+    fill_exit_conditions,
+    fill_exit_labels,
     fill_followers_sections,
+    fill_map_sections,
 )
 from ink_engine.plugin import ListDefs
+
+from interactive_fiction.bundle_media import prose_styles_member
 from interactive_fiction.engine_services import (
     binding_sandbox_for,
     game_panel_context,
@@ -68,8 +74,8 @@ from interactive_fiction.models import (
     CurrentGame,
     SaveState,
     Story,
-    user_can_access,
 )
+from interactive_fiction.story_access import get_accessible_story
 from quickbbs.common import require_login_if_configured
 from quickbbs.request_types import signed_in_user
 from user_preferences.models import UserPreferences
@@ -153,39 +159,10 @@ def _start_new_game(user: _User, story: Story, initial_globals: dict[str, Any] |
     """
     engine_state: dict[str, Any] = {}
     state = _new_game_state(story, engine_state, initial_globals=initial_globals)
-    transcript = _append_transcript_entry([], state.last_turn_text, chosen_label=None)
+    transcript = _append_transcript_entry([], state, chosen_label=None)
     saved = session_state.build_saved_state(state, None, transcript, engine_state)
     CurrentGame.objects.update_or_create(user=user, story=story, defaults={"state": saved, "turn_count": state.turn_count})
     return state, saved
-
-
-def _get_accessible_story(request: WSGIRequest, slug: str, *, defer_compiled: bool = False) -> Story | HttpResponse:
-    """Look up a story by slug and enforce `user_can_access()`.
-
-    The lookup-then-access-check pair every view in this app needs before
-    doing anything else with a story. `defer_compiled=True` skips loading
-    `compiled_json` for views that never touch the Ink graph itself (image/
-    video/cover serving, save-slot management) — the same optimization
-    every one of those views already applied by hand.
-
-    Args:
-        request: The incoming request.
-        slug: The story's slug.
-        defer_compiled: Whether to defer loading `compiled_json`.
-
-    Returns:
-        The story on success, or a 403 `HttpResponse` — callers must check
-        `isinstance(result, HttpResponse)` and return it as-is rather than
-        using it as a `Story`.
-
-    Raises:
-        Http404: If no available Story matches slug.
-    """
-    queryset = Story.objects.defer("compiled_json") if defer_compiled else Story.objects
-    story = get_object_or_404(queryset, slug=slug, is_available=True)
-    if not user_can_access(story, request.user):
-        return HttpResponse(status=403)
-    return story
 
 
 @login_required
@@ -211,7 +188,7 @@ def character_creation(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     previous_answers = request.session.get(_NEW_GAME_ANSWERS_SESSION_KEY, {}).get(story.slug)
@@ -238,7 +215,7 @@ def character_creation_submit(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -359,6 +336,24 @@ class _Turn:
     transcript: list[dict[str, object]]
 
 
+def _play_turn_and_render(request: WSGIRequest, story: Story, step: Callable[[_Turn], HttpResponse | None]) -> HttpResponse:
+    """Play one turn through `_play_turn()` and return the new turn's play-content partial.
+
+    Args:
+        request: The incoming request, as `_play_turn()` takes it.
+        story: The story being played.
+        step: What the turn does; it returns a response to refuse the turn, else None.
+
+    Returns:
+        The play-content partial, or the response `_play_turn()` or `step` sends instead.
+    """
+    played = _play_turn(request, story, step)
+    if isinstance(played, HttpResponse):
+        return played
+    turn, _ = played
+    return HttpResponse(_render_play_content(request, story, turn.state, turn.current_game.state))
+
+
 def _play_turn[T](request: WSGIRequest, story: Story, step: Callable[[_Turn], T | HttpResponse]) -> tuple[_Turn, T] | HttpResponse:
     """Run one guarded turn: lock the row, check the tab is current, rebuild, `step`, save.
 
@@ -474,24 +469,23 @@ def _play_content_context(request: WSGIRequest, story: Story, state: InkRuntimeS
             "previous_state".
 
     Returns:
-        `session_state.turn_context()`'s own seven keys plus this
+        `session_state.turn_context()`'s own keys plus this
         application's "story", "user", "has_quicksave" and
         "has_game_panel", and the game's own panel keys when its layout
         draws a panel. While that panel draws a compass, "choices" leaves
-        out the story's movement choice. "image_urls"
-        resolves every image:/video: tag active on this turn to a servable
-        URL, grouped by kind; a tag the game does not resolve is dropped,
-        so a work-in-progress story with placeholder tags still plays.
-        Each entry in "choices" is a dict, since a choice can carry its
-        own pictures.
+        out the story's movement choice. "sections" lays the turn out
+        in story order, each media cell carrying a servable URL, or None
+        when the game does not resolve its tag, so a work-in-progress
+        story with placeholder tags still plays. Each entry in "choices"
+        is a dict, since a choice can carry its own pictures.
     """
     context = session_state.turn_context(
         state,
-        resolver=DjangoMediaResolver(story),
+        media_resolver=DjangoMediaResolver(story),
         transcript=saved.get("transcript", []),
         can_undo=bool(saved.get("previous_state")),
     )
-    # This application's own additions, on top of the shared seven: the
+    # This application's own additions, on top of the shared eight: the
     # template needs the story row, the viewer, and whether the sidebar
     # should offer Quickload.
     context["story"] = story
@@ -508,15 +502,19 @@ def _play_content_context(request: WSGIRequest, story: Story, state: InkRuntimeS
 def _game_panel_context(story: Story, saved: dict[str, Any], state: InkRuntimeState) -> dict[str, Any] | None:
     """Return the game's side-panel data, `{}` if it supplies none, or None when the story's layout draws no panel.
 
-    Action and followers sections come back listed for `state`, with
-    their images resolved.
+    Action and followers sections come back listed for `state`, and map
+    sections with their images resolved.
     """
     if play_layout_for(story) not in LAYOUTS_WITH_PANEL:
         return None
     panel = game_panel_context(story, saved.get("engine_state", {}), state.globals)
-    resolver = DjangoMediaResolver(story)
-    panel = fill_action_sections(panel, state, resolver=resolver)
-    panel = fill_followers_sections(panel, state, resolver=resolver)
+    media_resolver = DjangoMediaResolver(story)
+    panel = fill_action_sections(panel, state, media_resolver=media_resolver)
+    panel = fill_followers_sections(panel, state, media_resolver=media_resolver)
+    panel = fill_map_sections(panel, media_resolver=media_resolver)
+    panel = fill_exit_conditions(panel, state)
+    panel = fill_exit_labels(panel, state)
+    panel = fill_exit_choices(panel, state)
     return panel or {}
 
 
@@ -554,12 +552,15 @@ def _render_play_content(
     return html
 
 
-def _append_transcript_entry(transcript: list[dict[str, object]], text: str, chosen_label: str | None) -> list[dict[str, object]]:
+def _append_transcript_entry(
+    transcript: list[dict[str, object]], state: session_state.StoryEngine, chosen_label: str | None
+) -> list[dict[str, object]]:
     """Append one turn to a transcript list, capped at MAX_TRANSCRIPT_TURNS.
 
     Args:
         transcript: The existing transcript (oldest first).
-        text: The text produced by this turn.
+        state: The engine, just advanced to this turn; its text and tag
+            offsets are stored.
         chosen_label: The label of the choice that led to this turn, or
             None for the story's opening turn (no choice preceded it).
 
@@ -567,7 +568,13 @@ def _append_transcript_entry(transcript: list[dict[str, object]], text: str, cho
         A new list with the entry appended, trimmed to the configured cap
         by dropping the oldest entries first.
     """
-    return session_state.append_transcript_entry(transcript, text, chosen_label, cap=settings.MAX_TRANSCRIPT_TURNS)
+    return session_state.append_transcript_entry(
+        transcript,
+        state.last_turn_text,
+        chosen_label,
+        cap=settings.MAX_TRANSCRIPT_TURNS,
+        tag_offsets=state.last_turn_tag_offsets(),
+    )
 
 
 def _story_play_statuses(user: _AnyUser, stories: list[Story]) -> dict[int, str]:
@@ -624,6 +631,14 @@ def _source_gallery_item_sha256(story: Story) -> str | None:
     return file_entry.unique_sha256 if file_entry is not None else None
 
 
+def _prose_styles_url(story: Story) -> str | None:
+    """Return the URL of the game's own stylesheet, or None when its bundle ships none or it has no bundle."""
+    bundle = story.bundle_path
+    if bundle is None or prose_styles_member(bundle) is None:
+        return None
+    return reverse("if_story_styles", args=[story.slug])
+
+
 @require_login_if_configured
 def library(request: WSGIRequest) -> HttpResponse:
     """Render the (paginated) list of stories the current user may access.
@@ -635,15 +650,18 @@ def library(request: WSGIRequest) -> HttpResponse:
             a stale bookmarked page number).
 
     Returns:
-        A rendered library page listing owned, public, and granted stories
-        (public only, for anonymous users), each annotated with its play
+        A rendered library page listing the available stories
+        `user_can_access()` admits (every one for a superuser, public only
+        for anonymous users), each annotated with its play
         status (not started / continue / finished), and a sidebar
         (mirrors the main gallery's components/sidebar_base.jinja) with
         first/prev/next/last page controls and a page selector — the
         library has no directory tree to navigate, so only pagination and
         a link back to the gallery are needed.
     """
-    if request.user.is_authenticated:
+    if request.user.is_superuser:
+        story_qs = Story.objects.filter(is_available=True)
+    elif request.user.is_authenticated:
         story_qs = Story.objects.filter(Q(owner=request.user) | Q(is_public=True) | Q(grants__user=request.user), is_available=True).distinct()
     else:
         story_qs = Story.objects.filter(is_public=True, is_available=True)
@@ -703,7 +721,7 @@ def play(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug (via get_object_or_404).
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -741,6 +759,7 @@ def play(request: WSGIRequest, slug: str) -> HttpResponse:
     context["if_font_size"] = user_prefs.if_font_size
     context["if_text_width"] = user_prefs.if_text_width
     context["gallery_item_sha256"] = _source_gallery_item_sha256(story)
+    context["prose_styles_url"] = _prose_styles_url(story)
     # A game picks one of the engine's own play layouts in its manifest
     # (PLAY_LAYOUT); a story that names none gets the classic single-column
     # page, exactly as before layouts existed.
@@ -758,8 +777,10 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
 
     Args:
         request: The incoming request. POST body: "choice" (int index
-            into current_choices) and "turn_count" (int, the turn the
-            submitting tab last rendered).
+            into current_choices), "turn_count" (int, the turn the
+            submitting tab last rendered), and one answer per form
+            question the turn asks, keyed by its variable
+            (`if_session.turn_form`), set before the choice is taken.
         slug: The story's slug.
 
     Returns:
@@ -771,7 +792,7 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     try:
@@ -783,16 +804,13 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
         if not 0 <= choice_index < len(turn.state.current_choices):
             return HttpResponse(status=400)
         chosen_label = turn.state.current_choices[choice_index].text
+        turn.state.globals.update(turn_option_globals(turn.state.last_turn_tag_offsets(), request.POST))
         turn.state.choose(choice_index)
         turn.state.continue_story()
-        turn.transcript = _append_transcript_entry(turn.transcript, turn.state.last_turn_text, chosen_label)
+        turn.transcript = _append_transcript_entry(turn.transcript, turn.state, chosen_label)
         return None
 
-    played = _play_turn(request, story, choose)
-    if isinstance(played, HttpResponse):
-        return played
-    turn, _ = played
-    return HttpResponse(_render_play_content(request, story, turn.state, turn.current_game.state))
+    return _play_turn_and_render(request, story, choose)
 
 
 @login_required
@@ -800,11 +818,11 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
 def play_undo(request: WSGIRequest, slug: str) -> HttpResponse:
     """Undo the last choice, restoring CurrentGame to its previous turn.
 
-    One level only — the restored row's own "previous_state" (whatever it
+    One turn back — the restored row's own "previous_state" (whatever it
     held before *that* turn) becomes the new undo target, so a second
     consecutive undo continues walking backward one turn at a time rather
-    than jumping straight back to the start; there is no bounded history
-    stack. A game with no previous_state (the very first turn) has nothing
+    than jumping straight back to the start, down to
+    `session_state.MAX_UNDO_TURNS` turns. A game with no previous_state (the very first turn) has nothing
     to undo, so the request is rejected with 400 rather than silently
     doing nothing.
 
@@ -819,7 +837,7 @@ def play_undo(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -863,7 +881,7 @@ def play_restart(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = _get_accessible_story(request, slug)
+    story = get_accessible_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 

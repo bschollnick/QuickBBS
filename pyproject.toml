@@ -6,7 +6,7 @@ authors = [
 ]
 description = "Experimental Gallery / File Browser"
 readme = "README.md"
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.12,<3.16"
 license = "MIT"
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -115,13 +115,15 @@ omit = [
 
 [tool.isort]
 profile = "black"
+# The black profile defaults to 88; this matches [tool.black].
+line_length = 150
 src_paths = ["quickbbs"]
 skip_gitignore = true
 extend_skip = ["migrations"]
-known_first_party = ["quickbbs", "frontend", "cache_watcher", "filetypes", "thumbnails", "ink_engine"]
+known_first_party = ["quickbbs", "frontend", "cache_watcher", "filetypes", "thumbnails"]
 
 [tool.poetry.dependencies]
-python = "^3.12,<3.15"
+python = "^3.12,<3.16"
 pymupdf = "^1.24.14"
 django-icons = "^26"
 django-htmx = "^1.21.0"
@@ -222,6 +224,8 @@ select = ["E4", "E7", "E9", "F", "UP", "RUF", "B", "SIM", "PYI", "BLE", "S", "FU
 # under `python -O` changes nothing.
 "quickbbs/quickbbs/favorite.py" = ["RUF012", "S101"]
 "quickbbs/thumbnails/models.py" = ["RUF012", "S101"]
+# S603: the test runs this repository's own server_address.sh.
+"quickbbs/quickbbs/tests/test_server_address.py" = ["S101", "S106", "S603"]
 # S603: a benchmark runs the load-test command it was told to run.
 "quickbbs/benchmarks/run_download_benchmark.py" = ["S603"]
 # S311: sampling for a benchmark and a random walk through a story's
@@ -238,8 +242,8 @@ select = ["E4", "E7", "E9", "F", "UP", "RUF", "B", "SIM", "PYI", "BLE", "S", "FU
 "quickbbs/quickbbs/fileindex.py" = ["RUF012", "S101", "SIM115"]
 "quickbbs/frontend/tests/test_serve_up.py" = ["S101", "S106", "SIM115"]
 # SIM115: the lock handle is held for the life of the process, because
-# closing it releases the flock. atexit does the cleanup.
-"quickbbs/cache_watcher/apps.py" = ["S108", "SIM115"]
+# closing it releases the flock.
+"quickbbs/cache_watcher/startup.py" = ["S108", "SIM115"]
 # A standalone script must call django.setup() before it can import a
 # model, so its model imports cannot sit at the top of the file.
 "quickbbs/SCRIPT_test_case_sensitivity.py" = ["E402"]
@@ -249,6 +253,7 @@ select = ["E4", "E7", "E9", "F", "UP", "RUF", "B", "SIM", "PYI", "BLE", "S", "FU
 
 # These modules import names so that Django can read them as settings.
 # Nothing in the module uses them, which is the point.
-"quickbbs/quickbbs/settings.py" = ["F401"]
+# F403/F405: settings.py re-exports quickbbs_settings.py by star import.
+"quickbbs/quickbbs/settings.py" = ["F401", "F403", "F405"]
 # S104: a self-hosted gallery binds all interfaces on purpose.
 "quickbbs/quickbbs/quickbbs_settings.py" = ["F401", "S104"]

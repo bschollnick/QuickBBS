@@ -1,10 +1,10 @@
 # thumbnails — Design Document
 
-**Version:** 4.6  
+**Version:** 4.7  
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-10  
-**Last Updated:** 2026-09-24  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`thumbnails_erd.md`](thumbnails_erd.md) for the entity-relationship
@@ -539,6 +539,13 @@ that case. Otherwise it builds a fresh `io.BytesIO` from the requested blob on e
 call — Django closes the stream after sending, so a cached stream would already be
 exhausted on the second request — and raises `ThumbnailGenerationError` if the blob is
 empty rather than serving nothing silently.
+
+A thumbnail is sent with the file's `unique_sha256` as its `ETag`, so
+`ConditionalGetMiddleware` answers `304 Not Modified` when the browser already has it.
+The value changes with the file's content or path, and a directory's changes with its
+cover file. It does not change when a thumbnail is regenerated from the same file, so a
+browser keeps the earlier one until its cache is cleared or the page is force-reloaded.
+A filetype icon has no `ETag`.
 
 ---
 

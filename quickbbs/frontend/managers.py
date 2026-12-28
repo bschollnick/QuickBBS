@@ -25,7 +25,10 @@ from frontend.utilities import (
 from interactive_fiction.models import Story
 from quickbbs.cache_registry import layout_manager_cache
 from quickbbs.common import normalize_sha_input
-from quickbbs.directoryindex import get_ordered_sibling_dirs
+from quickbbs.directoryindex import (
+    drop_outdated_caches_for_sha,
+    get_ordered_sibling_dirs,
+)
 from quickbbs.fileindex import FILEINDEX_SR_FILETYPE_HOME_VIRTUAL
 from quickbbs.models import FileIndex
 from thumbnails.models import ThumbnailFiles
@@ -52,7 +55,7 @@ def build_context_info(
     per-object caches: FileIndex.get_by_sha256 (fileindex_cache),
     get_distinct_file_shas (distinct_files_cache), get_all_file_shas
     (all_files_shas_cache), and get_dir_counts (dir_counts_cache), so repeat
-    item views for the same directory issue few or no queries.
+    item views for the same directory issue few queries.
 
     Args:
         unique_file_sha256: The unique SHA256 hash of the item
@@ -76,6 +79,10 @@ def build_context_info(
     directory_entry = entry.home_directory
     if directory_entry is None:
         return HttpResponseBadRequest(content="Entry has no home directory.")
+
+    # Another server process may have rescanned this directory.
+    if directory_entry.dir_fqpn_sha256:
+        drop_outdated_caches_for_sha(directory_entry.dir_fqpn_sha256)
 
     # Get navigation data from the directory's cached ordered SHA list.
     # Both branches share the same shape: fetch the (directory, sort)-keyed

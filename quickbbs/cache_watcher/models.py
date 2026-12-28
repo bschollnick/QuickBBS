@@ -62,7 +62,7 @@ class LockFreeEventBuffer:
 
     __slots__ = ("_events", "_lock", "_max_size")
 
-    def __init__(self, max_size: int = 200):
+    def __init__(self, max_size: int = 500):
         """
         Args:
             max_size: Maximum number of unique directories to buffer before auto-cleanup
@@ -448,20 +448,30 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
                 # NOTE: Don't check is_alive() - timer thread completes when it fires,
                 # even though processing is still ongoing. Only check if None.
                 if self.event_timer is None:
-                    # No active timer - create one to process accumulated events
-                    self.timer_generation += 1
-                    current_generation = self.timer_generation
-
-                    # Create new timer with current generation captured in lambda
-                    self.event_timer = threading.Timer(EVENT_PROCESSING_DELAY, lambda: self._process_buffered_events(current_generation))
-                    self.event_timer.daemon = True
-                    self.event_timer.start()
-                # else: Timer exists - events will be picked up when it fires or after processing completes
+                    self._start_timer()
+                # else: Timer exists - it picks the event up when it fires, or _finish_timer() starts another
 
         # Runs on watchdog's observer thread: an exception escaping it would
         # stop event delivery for the rest of the process.
         except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             logger.error("Error buffering event %s: %s", event.src_path, e)
+
+    def _start_timer(self) -> None:
+        """Start the timer for the next processing run. The caller holds timer_lock."""
+        self.timer_generation += 1
+        current_generation = self.timer_generation
+        self.event_timer = threading.Timer(EVENT_PROCESSING_DELAY, lambda: self._process_buffered_events(current_generation))
+        self.event_timer.daemon = True
+        self.event_timer.start()
+
+    def _finish_timer(self, expected_generation: int) -> None:
+        """Release this run's timer, and start another if events arrived during the run."""
+        with self.timer_lock:
+            if expected_generation != self.timer_generation:
+                return
+            self.event_timer = None
+            if optimized_event_buffer.size():
+                self._start_timer()
 
     def _process_buffered_events(self, expected_generation: int) -> None:
         """Process all buffered events at once.
@@ -487,10 +497,8 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
         # If we can't acquire it, another thread is already processing
         # Non-blocking, so `with` cannot be used; the finally below releases it.
         if not processing_semaphore.acquire(blocking=False):  # pylint: disable=consider-using-with
-            # Another thread is processing - clear our timer reference and exit
-            with self.timer_lock:
-                if expected_generation == self.timer_generation:
-                    self.event_timer = None
+            # Another thread is processing - release our timer and exit
+            self._finish_timer(expected_generation)
             return
 
         try:
@@ -504,11 +512,9 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
         finally:
             # Release the global semaphore to allow next processing run
             processing_semaphore.release()
-            # Clear timer reference AFTER processing completes
-            # This prevents new timer creation during processing (race condition fix)
-            with self.timer_lock:
-                if expected_generation == self.timer_generation:
-                    self.event_timer = None
+            # The timer reference is kept until here, so that no second timer
+            # starts during processing.
+            self._finish_timer(expected_generation)
             # Watchdog runs in background thread - must close connections
             close_old_connections()
 

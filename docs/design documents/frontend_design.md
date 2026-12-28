@@ -1,10 +1,10 @@
 # frontend — Design Document
 
-**Version:** 4.16  
+**Version:** 4.19  
 **Author:** Benjamin Schollnick  
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-09-24  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`frontend_erd.md`](frontend_erd.md) for the entity-relationship diagram;
@@ -242,7 +242,7 @@ views.py  (sync views; download_file is async)
     │   └── calculate_page_bounds()  Pure pagination arithmetic
     │
     ├── file_listings.py
-    │   └── return_disk_listing_sync()  Filtered os.scandir → dict
+    │   └── return_disk_listing_sync()  Filtered os.scandir → DiskListing
     │
     ├── utilities.py
     │   ├── convert_to_webpath()   Filesystem path → web-relative path (cached)
@@ -320,13 +320,17 @@ that hold until the filesystem watchdog reports a change.
  6. _create_base_context() — shared base dict
  7. layout_manager() — paginated SHA lists (cached)
  8. get_prev_next_siblings() — prev/next directory URIs
- 9. dirs_in_dir() filtered by layout SHA list — annotated with file/dir counts
+ 9. dirs_in_dir() filtered by layout SHA list — cards read cached file/dir counts
 10. files_in_dir() filtered by layout SHA list — split into files + links
 11. _check_and_enqueue_missing_thumbnails() — enqueue thumbnail tasks
 12. render() with the Jinja2 engine
 13. Set Cache-Control: private, no-cache, must-revalidate for authenticated users
 14. snapshot_cache_statistics() if CACHE_MONITORING is enabled
 ```
+
+**Last viewed folder:** `request.session["gallery_last_viewed"]` is where the Gallery
+menu link (`gallery_home()`) returns to. It is assigned only when the folder changes,
+because every assignment saves the session to the database.
 
 **Item ordering on page:** shortcuts are identified by `filetype.is_link`; files and
 links are split from a single fetched list rather than queried separately.
@@ -406,13 +410,17 @@ cannot show the first one's results.
 
 1. `_get_paginated_search_results()` — COUNT dirs and files; clamp the requested page
    into `1..total_pages`; compute `calculate_page_bounds()`; fetch only SHA values for
-   the current page using LIMIT/OFFSET slices. This phase passes empty prefetch tuples
-   and `include_annotations=False`, so the sliced query stays a plain filtered scan
-   with no LEFT JOIN/GROUP BY.
-2. Hydrate full objects for this page only via `__in` lookups with `prefetch_related`
-   and `annotate` (file/dir counts).
+   the current page using LIMIT/OFFSET slices. This phase passes empty prefetch tuples,
+   so the sliced query stays a plain filtered scan.
+2. Hydrate full objects for this page only via `__in` lookups with `prefetch_related`,
+   then put them back in the order of the SHA lists,
+   because an `__in` lookup returns rows in no particular order.
 
 This mirrors the `layout_manager` pattern: only current-page data is ever loaded.
+
+**Folder counts** on search and favorites cards come from `get_file_counts()` and
+`get_dir_counts()`, as in the gallery: one cached count each. Counting both in a single
+query would join every file of a folder to every subfolder.
 
 **Page clamping** happens inside `_get_paginated_search_results()` *before* slicing, so
 an out-of-range page (`?page=999` on a 3-page result) returns the last page's items
@@ -471,7 +479,7 @@ stays valid regardless of which directory the file is being viewed from.
 `sync_to_async` call left in the view layer — then handed to
 `FileIndex.async_inline_sendfile()`, which chooses between an async ranged streaming
 response (videos) and a `RangedFileResponse` over a `SizedFileWrapper` (everything
-else). `asyncio.CancelledError` is re-raised without logging.
+else). `asyncio.CancelledError`, raised when the client disconnects, is not caught.
 
 Raises `Http404` when no identifier is supplied or no matching file exists.
 
@@ -686,7 +694,8 @@ returns `dirs_on_page`. Shared by `layout_manager()` and
 as a separate question so the answer doesn't get frozen into the cached page layout.
 
 **What is its purpose?** Thin delegation to
-`ThumbnailFiles.get_files_needing_thumbnail_shas()`.
+`ThumbnailFiles.get_files_needing_thumbnail_shas()`, which lists only files whose
+filetype can have a thumbnail (`filetypes.thumbnail_extensions()`).
 
 ---
 
@@ -733,7 +742,7 @@ streaming.
 
 ---
 
-#### `build_async_ranged_response(request, path, file_size, content_type, filename, expiration)`
+#### `build_async_ranged_response(request, path, file_stat, content_type, filename, expiration)`
 
 **What does this do?** Lets a user scrub to any point in a video and have it start
 playing there immediately, whether the file is two megabytes or two gigabytes.
@@ -760,6 +769,11 @@ always sets `Accept-Ranges: bytes` and an explicit `Content-Length`. The Range h
 is parsed by `_parse_range_header()`, which handles suffix form (`bytes=-N`) but
 rejects multipart ranges (browsers never send them for video); an unparseable or
 unsatisfiable header degrades to a streaming 200 rather than a 416.
+
+Every response carries the file's modification date as `Last-Modified`, so
+`ConditionalGetMiddleware` answers `304 Not Modified` when the browser's copy is
+current. A browser resuming a download sends that date back as `If-Range`; if the file
+has changed since, the whole file is sent instead of the requested range.
 
 Responses from this function are excluded from compression — see
 `quickbbs/middleware/compression.py`.
@@ -866,8 +880,8 @@ should consider to be in it.
 This is the point where the raw filesystem contents enter the gallery, and the list it
 returns is already filtered — not a plain directory listing. Entries the gallery is
 configured to ignore, or does not recognize as a usable file type, are left out before
-anything else sees the result. Subdirectories are included in the listing too, tagged
-as directories rather than files.
+anything else sees the result. Subdirectories are returned separately from files, so
+callers need no further `is_dir()` check.
 
 Names are normalized on the way out, because filesystems disagree about filename case
 and the same directory must produce the same keys on every platform.
@@ -879,8 +893,9 @@ never mistaken for "everything was deleted" (Section 1.8).
 
 **This is the function the codebase actually calls.** `quickbbs/directoryindex.py`
 imports `return_disk_listing_sync` directly for `update_database_from_disk()`. It
-returns `(success: bool, data: dict)`, where `data` maps a title-cased filename (via
-`normalize_string_title`) to a `pathlib.Path`; `(False, {})` signals
+returns `(success: bool, listing: DiskListing)`. `DiskListing` has two dictionaries,
+`directories` and `files`, each mapping a title-cased name (via
+`normalize_string_title`) to a `pathlib.Path`. `False` with an empty listing signals
 `FileNotFoundError`, `NotADirectoryError`, or `OSError`.
 
 **Filtering rules (from settings):**
@@ -1123,6 +1138,7 @@ _find_directory(paths)
     ├── normalize_fqpn(paths["album_viewing"])
     ├── DirectoryIndex.is_in_albums_tree(dirpath)   ← reject escapes, raise DirectoryInvalidError
     ├── get_dir_sha(dirpath)
+    ├── drop_outdated_caches_for_sha(sha)           ← another process may have rescanned
     ├── search_for_directory_by_sha(sha)  →  not found
     ├── add_directory(dirpath)
     │   ├── physical path validation

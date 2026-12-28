@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from urllib.parse import quote, unquote
@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 # Async-safe caches for database object lookups
 directoryindex_cache = create_cache(settings.DIRECTORYINDEX_CACHE_SIZE, "directoryindex", monitored=settings.CACHE_MONITORING)
 
+# Directory pk -> the cache_lastscan value this process's cached data was built
+# from. See drop_outdated_caches().
+_scan_times_seen = create_cache(settings.DIRECTORYINDEX_CACHE_SIZE, "directory_scan_times")
+
 # Separate cache for get_view_url() — keyed by DirectoryIndex instance (hashes to PK).
 # fqpndirectory never changes for a given directory so this cache never needs invalidation.
 # Kept separate from directoryindex_cache to avoid key-type confusion with SHA-based keys.
@@ -78,6 +82,8 @@ if TYPE_CHECKING:
 # after the module-level cache initialisation above.
 from .fileindex import (  # noqa: E402  # pylint: disable=wrong-import-position
     FILEINDEX_SR_FILETYPE,
+    FILEINDEX_SR_FILETYPE_VIRTUAL,
+    clear_fileindex_caches,
 )
 
 # =============================================================================
@@ -97,6 +103,49 @@ DIRECTORYINDEX_SR_FILETYPE_THUMB_PARENT = ("filetype", "thumbnail", "parent_dire
 DIRECTORYINDEX_SR_PARENT = ("parent_directory",)
 
 
+def drop_outdated_caches(directories: Iterable[DirectoryIndex]) -> None:
+    """
+    Drop this process's cached data for directories that have changed since it was built.
+
+    Every scan and invalidation writes cache_lastscan, whichever server process
+    does it, so a different value means the cached data may be out of date. A
+    directory with no recorded value is treated as changed.
+
+    Args:
+        directories: Records just read from the database.
+    """
+    outdated = [directory for directory in directories if _scan_times_seen.get(directory.pk) != directory.cache_lastscan]
+    if not outdated:
+        return
+    for directory in outdated:
+        directoryindex_cache.pop(hashkey(directory.dir_fqpn_sha256), None)
+    clear_layout_cache_for_directories({directory.pk for directory in outdated})
+    for directory in outdated:
+        _scan_times_seen[directory.pk] = directory.cache_lastscan
+
+
+def drop_outdated_caches_for_sha(dir_sha256: str) -> None:
+    """
+    Check one directory and its parent, with one query, and drop cached data that is out of date.
+
+    The parent is included because its cached list supplies the previous and
+    next links. Call this before reading the directory to serve a page.
+
+    Args:
+        dir_sha256: The SHA256 hash of the directory's fully qualified pathname
+    """
+    directory = (
+        DirectoryIndex.objects.filter(dir_fqpn_sha256=dir_sha256, delete_pending=False)
+        .select_related(*DIRECTORYINDEX_SR_PARENT)
+        .only("dir_fqpn_sha256", "cache_lastscan", "parent_directory__dir_fqpn_sha256", "parent_directory__cache_lastscan")
+        .first()
+    )
+    if directory is None:
+        directoryindex_cache.pop(hashkey(dir_sha256), None)
+        return
+    drop_outdated_caches([directory] if directory.parent_directory is None else [directory, directory.parent_directory])
+
+
 def _clear_directoryindex_cache(directories: list[DirectoryIndex]) -> None:
     """
     Clear directoryindex_cache entries for invalidated directories.
@@ -111,22 +160,27 @@ def _clear_directoryindex_cache(directories: list[DirectoryIndex]) -> None:
     Args:
         directories: List of DirectoryIndex objects that were invalidated.
     """
-    try:
-        cleared_count = 0
-        for directory in directories:
-            if directory and directory.dir_fqpn_sha256:
-                cached_obj = directoryindex_cache.pop(hashkey(directory.dir_fqpn_sha256), None)
-                if cached_obj is not None:
-                    _, dir_record = cached_obj
-                    if dir_record is not None:
-                        # Refresh so any remaining reference sees updated invalidation state
-                        dir_record.refresh_from_db()
-                    cleared_count += 1
+    removed: dict[int, DirectoryIndex] = {}
+    for directory in directories:
+        cached_entry = directoryindex_cache.pop(hashkey(directory.dir_fqpn_sha256), None)
+        if cached_entry is not None:
+            _, record = cached_entry
+            removed[record.pk] = record
 
-        logger.debug("Cleared %d DirectoryIndex cache entries for %d directories", cleared_count, len(directories))
+    _refresh_records(removed)
+    logger.debug("Cleared %d DirectoryIndex cache entries for %d directories", len(removed), len(directories))
 
-    except (KeyError, AttributeError, models.ObjectDoesNotExist) as e:
-        logger.error("Error clearing DirectoryIndex cache for directories: %s", e)
+
+def _refresh_records(records: dict[int, DirectoryIndex]) -> None:
+    """Reload records (keyed by pk) with one query, as refresh_from_db() would; a deleted row is left as it is."""
+    if not records:
+        return
+    for pk, current in DirectoryIndex.objects.in_bulk(records).items():
+        record = records[pk]
+        for field in DirectoryIndex._meta.concrete_fields:
+            setattr(record, field.attname, getattr(current, field.attname))
+            if isinstance(field, models.ForeignKey) and field.is_cached(record):
+                field.delete_cached_value(record)
 
 
 class DirectoryIndex(models.Model):
@@ -292,9 +346,8 @@ class DirectoryIndex(models.Model):
 
         # DirectoryIndex only indexes the albums tree. Out-of-tree paths
         # (masters volumes, traversal escapes) are rejected outright — this
-        # is the single chokepoint every creation path funnels through
-        # (sync_subdirectories, watchdog placeholders, web discovery,
-        # .link processing, management commands).
+        # is the check for every creation path (watchdog placeholders, web
+        # discovery, .link processing, and the parent in add_subdirectories).
         if not DirectoryIndex.is_in_albums_tree(fqpn_directory, albums_root):
             logger.warning("Rejected add_directory outside albums root: %s", fqpn_directory)
             return (False, None)
@@ -351,19 +404,10 @@ class DirectoryIndex(models.Model):
         ):
             return True, existing
 
-        defaults = {
-            "fqpndirectory": fqpn_directory,  # Already normalized
-            "lastmod": stat_info.st_mtime,
-            "lastscan": time.time(),
-            "filetype": filetypes.return_filetype(fileext=".dir"),
-            "dir_fqpn_sha256": dir_sha256,  # Already computed
-            "parent_directory": parent_dir_link,
-            "is_generic_icon": False,
-            "thumbnail": None,
-        }
+        defaults = DirectoryIndex._row_values(fqpn_directory, parent_dir_link, stat_info.st_mtime)
 
         # Use update_or_create with dir_fqpn_sha256 as the unique lookup field
-        new_rec, _created = DirectoryIndex.objects.update_or_create(
+        new_rec, created = DirectoryIndex.objects.update_or_create(
             dir_fqpn_sha256=defaults["dir_fqpn_sha256"],
             defaults=defaults,
             create_defaults=defaults,
@@ -372,7 +416,79 @@ class DirectoryIndex(models.Model):
         # the fast path above compares against the fresh row on the next call
         # instead of falling through to a redundant rewrite.
         directoryindex_cache.pop(hashkey(dir_sha256), None)
+        if created and parent_dir_link is not None:
+            # The parent's cached subdirectory lists and counts lack the new row.
+            clear_layout_cache_for_directories({parent_dir_link.pk})
         return True, new_rec
+
+    @staticmethod
+    def _row_values(fqpn_directory: str, parent: DirectoryIndex | None, lastmod: float) -> dict[str, Any]:
+        """Return the field values written when a directory is added or updated."""
+        return {
+            "fqpndirectory": fqpn_directory,
+            "lastmod": lastmod,
+            "lastscan": time.time(),
+            "filetype": filetypes.return_filetype(fileext=".dir"),
+            "dir_fqpn_sha256": get_dir_sha(fqpn_directory),
+            "parent_directory": parent,
+            "is_generic_icon": False,
+            "thumbnail": None,
+        }
+
+    @staticmethod
+    def add_subdirectories(parent_path: str, subdirectory_paths: Iterable[str]) -> list[DirectoryIndex]:
+        """
+        Create or update the entries for several subdirectories of one directory.
+
+        Equivalent to calling add_directory() for each path, with one INSERT
+        for all of them. The parent is added or updated by add_directory(). A
+        path that does not resolve to a direct child of parent_path, such as a
+        symlink, is passed to add_directory().
+
+        Args:
+            parent_path: Pathname of the directory that holds the subdirectories.
+            subdirectory_paths: Pathnames of the subdirectories.
+
+        Returns:
+            The records written. A path that is missing from the filesystem or
+            outside the albums root has no record.
+        """
+        parent_path = normalize_fqpn(parent_path)
+        # Sorted so that concurrent calls lock rows in the same order.
+        paths = sorted({normalize_fqpn(path) for path in subdirectory_paths})
+        children = [path for path in paths if str(Path(path).parent) + os.sep == parent_path]
+        records: list[DirectoryIndex] = []
+        for path in set(paths).difference(children):
+            _, record = DirectoryIndex.add_directory(path)
+            if record is not None:
+                records.append(record)
+
+        if not children:
+            return records
+        _, parent = DirectoryIndex.add_directory(parent_path)
+        if parent is None:
+            return records
+
+        new_rows: list[dict[str, Any]] = []
+        for path in children:
+            try:
+                new_rows.append(DirectoryIndex._row_values(path, parent, Path(path).stat().st_mtime))
+            except OSError:
+                continue
+        if not new_rows:
+            return records
+
+        with transaction.atomic():
+            written = DirectoryIndex.objects.bulk_create(
+                [DirectoryIndex(**row) for row in new_rows],
+                batch_size=settings.DIRECTORY_SYNC_BATCH_SIZE,
+                update_conflicts=True,
+                unique_fields=["dir_fqpn_sha256"],
+                update_fields=[*(name for name in new_rows[0] if name != "dir_fqpn_sha256"), "name_sort"],
+            )
+        for record in written:
+            directoryindex_cache.pop(hashkey(record.dir_fqpn_sha256), None)
+        return records + written
 
     def invalidate_thumb(self) -> None:
         """
@@ -465,6 +581,27 @@ class DirectoryIndex(models.Model):
         self.cache_lastscan = scan_time
         directoryindex_cache.pop(hashkey(self.dir_fqpn_sha256), None)
         logger.debug("Marked directory scanned: %s", self.fqpndirectory)
+
+    @staticmethod
+    def mark_scanned_in_bulk(directories: list[DirectoryIndex], loaded_at: float) -> None:
+        """
+        Record a completed scan for several directories with one UPDATE.
+
+        A directory invalidated after loaded_at keeps its flag and is rescanned
+        on the next pass. Every invalidation writes cache_lastscan, which is
+        what the comparison relies on. The instances are not updated.
+
+        Args:
+            directories: The directories that were scanned.
+            loaded_at: Unix timestamp taken before the directories were loaded.
+        """
+        if not directories:
+            return
+        DirectoryIndex.objects.filter(pk__in=[directory.pk for directory in directories], cache_lastscan__lt=loaded_at).update(
+            cache_invalidated=False, cache_lastscan=time.time()
+        )
+        for directory in directories:
+            directoryindex_cache.pop(hashkey(directory.dir_fqpn_sha256), None)
 
     @staticmethod
     def cache_valid_for_sha(sha256: str) -> bool:
@@ -609,15 +746,14 @@ class DirectoryIndex(models.Model):
         """Mark every directory's scan cache invalidated, forcing full rescans.
 
         Also clears directoryindex_cache wholesale so stale cached instances
-        can't keep reporting is_cached=True until LRU eviction. cache_lastscan
-        is deliberately left untouched (matching the former
-        fs_Cache_Tracking.clear_all_records behavior).
+        can't keep reporting is_cached=True until LRU eviction. Writes
+        cache_lastscan, which mark_scanned_in_bulk() compares.
 
         Returns:
             Number of records invalidated.
         """
         try:
-            updated_count = DirectoryIndex.objects.all().update(cache_invalidated=True)
+            updated_count = DirectoryIndex.objects.all().update(cache_invalidated=True, cache_lastscan=time.time())
             logger.info("Invalidated %d cache records", updated_count)
             directoryindex_cache.clear()
             return updated_count
@@ -711,6 +847,8 @@ class DirectoryIndex(models.Model):
         if not cache_only:
             # Delete the directory record (cascades to related records)
             index_dir.delete()
+            # The directory's files no longer have a home_directory.
+            clear_fileindex_caches()
 
     @staticmethod
     def delete_directory(fqpn_directory: str, cache_only: bool = False) -> None:
@@ -735,6 +873,7 @@ class DirectoryIndex(models.Model):
         DirectoryIndex.invalidate_cache_by_sha(dir_sha256)
         if not cache_only:
             DirectoryIndex.objects.filter(dir_fqpn_sha256=dir_sha256).delete()
+            clear_fileindex_caches()
 
     def do_files_exist(self, additional_filters: dict[str, Any] | None = None) -> bool:
         """
@@ -1236,8 +1375,9 @@ class DirectoryIndex(models.Model):
         # FileIndex objects, joined rows, or PK lists materialized in Python.
         # Import here to avoid circular import at module level
         # pylint: disable-next=import-outside-toplevel
-        # pylint: disable-next=import-outside-toplevel
         from .favorite import Favorite
+
+        # pylint: disable-next=import-outside-toplevel
         from .fileindex import FileIndex as FileIndexModel
 
         distinct_pks = self._distinct_file_pks(sort, user=user)
@@ -1303,8 +1443,8 @@ class DirectoryIndex(models.Model):
                 when a cover is selected)
             1 — a filename matching DIRECTORY_COVER_NAMES (case-insensitive,
                 lazy-built query from settings)
-            2 — any other thumbnailable file (images, movies, PDFs; links
-                excluded)
+            2 — any other file whose type can have a thumbnail
+                (filetypes.thumbnail_extensions())
 
         The flagged=0 tier folds the previous flagged-cover short-circuit
         under the thumbnailable filter; this is safe because cover_image is
@@ -1314,15 +1454,12 @@ class DirectoryIndex(models.Model):
         Returns:
             FileIndex record if a suitable cover image is found, None otherwise
         """
-        # Thumbnailable files (images, movies, PDFs), excluding link files
-        thumbnailable_filters = (Q(filetype__is_image=True) & ~Q(filetype__is_link=True)) | Q(filetype__is_movie=True) | Q(filetype__is_pdf=True)
-
         # cast: files_in_dir with distinct=False always returns a QuerySet,
         # but its union return type can't be narrowed by mypy.
         files = cast(
             "QuerySet[FileIndex]",
             self.files_in_dir(sort=0, select_related=FILEINDEX_SR_FILETYPE),
-        ).filter(thumbnailable_filters)
+        ).filter(filetype__in=filetypes.thumbnail_extensions())
 
         return (
             files.annotate(
@@ -1398,7 +1535,7 @@ class DirectoryIndex(models.Model):
 
         return queryset.order_by(*DIR_SORT_MATRIX[sort])
 
-    @cachedmethod(lambda _self: get_view_url_cache, key=lambda self: hashkey(self))
+    @cachedmethod(lambda _self: get_view_url_cache, key=hashkey)
     def get_view_url(self) -> str:
         """
         Generate the URL for the viewing of the current database item
@@ -1514,7 +1651,7 @@ class DirectoryIndex(models.Model):
         if parent_dir:
             DirectoryIndex.delete_directory_record(parent_dir, cache_only=True)
 
-    def process_new_files(self, fs_file_names: dict, precomputed_shas: dict[str, tuple] | None = None) -> list[FileIndex]:
+    def process_new_files(self, fs_file_names: dict[str, Path], precomputed_shas: dict[str, tuple] | None = None) -> list[FileIndex]:
         """
         Process new files in this directory that don't exist in the database.
 
@@ -1525,7 +1662,7 @@ class DirectoryIndex(models.Model):
         Accepts precomputed SHA256 hashes to enable batch parallel computation.
 
         Args:
-            fs_file_names: Dictionary mapping filenames to DirEntry objects.
+            fs_file_names: Dictionary mapping filenames to Path objects.
             precomputed_shas: Optional dict mapping file paths to
                 (file_sha256, unique_sha256) tuples.
 
@@ -1554,7 +1691,7 @@ class DirectoryIndex(models.Model):
                 if filetype and filetype.is_archive:
                     continue
 
-                # Create record - home_directory already set via process_filedata(directory_id=self)
+                # Create record - home_directory already set via from_filesystem(directory_id=self)
                 record = FileIndex(**filedata)
                 # record.home_directory = self  # Already set in filedata dict
                 records_to_create.append(record)
@@ -1565,7 +1702,29 @@ class DirectoryIndex(models.Model):
 
         return records_to_create
 
-    def sync_subdirectories(self, fs_entries: dict) -> bool:
+    @staticmethod
+    def save_modification_times(directories: list[DirectoryIndex]) -> None:
+        """
+        Save changed modification times, and flag the directories for rescanning.
+
+        Also clears each directory's thumbnail, so that a new cover is chosen.
+
+        Args:
+            directories: Records whose lastmod has been set to the value on disk.
+        """
+        logger.info("Directories to update: %d", len(directories))
+        with transaction.atomic():
+            # Acquire row-level locks before bulk_update to prevent concurrent modifications.
+            # The queryset is evaluated (list()) to execute the SELECT FOR UPDATE, but the
+            # result is intentionally discarded — only the DB-level locks matter.
+            update_ids = [directory.pk for directory in directories]
+            list(DirectoryIndex.objects.select_for_update(skip_locked=True).filter(id__in=update_ids).only("id"))
+            DirectoryIndex.objects.bulk_update(directories, ["lastmod"], batch_size=settings.DIRECTORY_SYNC_BATCH_SIZE)
+            DirectoryIndex.objects.filter(id__in=update_ids).update(thumbnail=None, is_generic_icon=False)
+            # Also clears the layout and DirectoryIndex LRU caches, including parents.
+            DirectoryIndex.invalidate_caches(directories)
+
+    def sync_subdirectories(self, fs_directories: dict[str, Path]) -> bool:
         """
         Synchronize my subdirectories with filesystem entries.
 
@@ -1584,8 +1743,8 @@ class DirectoryIndex(models.Model):
         - No thread pool usage = no connection leakage
 
         Args:
-            fs_entries: Dictionary mapping title-cased entry names to
-                DirEntry objects.
+            fs_directories: Dictionary mapping title-cased directory names to
+                Path objects (`DiskListing.directories`).
 
         Returns:
             True if any subdirectory was updated, added, or deleted;
@@ -1595,36 +1754,31 @@ class DirectoryIndex(models.Model):
 
         # Get all database directories efficiently - use lightweight query for path comparison
         # Avoid loading full objects with select_related/prefetch_related when only paths needed
+        # dir_fqpn_sha256 is included so the bulk cache invalidation below can read
+        # it from the already-loaded instances without per-record lazy loads.
         all_dirs_queryset = DirectoryIndex.objects.filter(parent_directory=self.pk, delete_pending=False)
-        db_dirs = set(all_dirs_queryset.values_list("fqpndirectory", flat=True))
+        db_dir_entries = list(all_dirs_queryset.only("id", "fqpndirectory", "lastmod", "dir_fqpn_sha256"))
+        db_dirs = {entry.fqpndirectory for entry in db_dir_entries}
         # current_path is already normalized (lowercase, resolved, trailing sep).
         # entry.name is lowercased to match DB normalization — normalize_fqpn() lowercases
         # paths, so DB entries are always lowercase. Appending entry.name.lower() + os.sep
         # produces a valid normalized path without needing a normalize_fqpn() syscall per entry.
-        fs_dirs = {current_path + entry.name.lower() + os.sep for entry in fs_entries.values() if entry.is_dir()}
+        fs_dirs = {current_path + entry.name.lower() + os.sep for entry in fs_directories.values()}
 
-        # Load full objects only for directories that exist in both DB and filesystem
-        # This requires select_related for lastmod/size comparisons
-        # Use queryset with iterator for memory-efficient streaming (single-pass iteration)
-        # dir_fqpn_sha256 is included so the bulk cache invalidation below can read
-        # it from the already-loaded instances without per-record lazy loads.
-        existing_dirs_qs = self.dirs_in_dir(
-            select_related=(), prefetch_related=(), fields_only=("id", "fqpndirectory", "lastmod", "dir_fqpn_sha256")
-        ).filter(fqpndirectory__in=db_dirs & fs_dirs)
-        # Check each directory for updates (iterator avoids a redundant .count() round-trip)
+        # Check each directory for updates
         updated_records = []
-        for db_dir_entry in existing_dirs_qs.iterator(chunk_size=settings.DIRECTORY_SYNC_CHUNK_SIZE):
-            # Extract directory name from full path and title-case it to match fs_entries keys
-            # NOTE: fs_entries dict is keyed by title-cased filenames (e.g., "Photos"), not full paths
+        for db_dir_entry in db_dir_entries:
+            if db_dir_entry.fqpndirectory not in fs_dirs:
+                continue
+            # Extract directory name from full path and title-case it to match fs_directories keys
+            # NOTE: fs_directories is keyed by title-cased names (e.g., "Photos"), not full paths
             # (e.g., "/volumes/c-8tb/gallery/albums/photos/"). Using full path would always return None.
             # See return_disk_listing() in file_listings.py which uses normalize_string_title() for keys.
             dir_name = Path(db_dir_entry.fqpndirectory.rstrip(os.sep)).name
             dir_name_titled = normalize_string_title(dir_name)
 
-            if fs_entry := fs_entries.get(dir_name_titled):
+            if fs_entry := fs_directories.get(dir_name_titled):
                 try:
-                    # DirEntry.stat() is cached by Python's os.scandir()
-                    # Multiple stat() calls on the same DirEntry reuse cached result
                     fs_stat = fs_entry.stat()
                     # Update modification time if changed (DirectoryIndex doesn't track size)
                     if db_dir_entry.lastmod != fs_stat.st_mtime:
@@ -1634,34 +1788,14 @@ class DirectoryIndex(models.Model):
                     logger.error("Error checking directory %s: %s", db_dir_entry.fqpndirectory, e)
 
         if updated_records:
-            logger.info("Directories to update: %d", len(updated_records))
-            with transaction.atomic():
-                # Acquire row-level locks before bulk_update to prevent concurrent modifications.
-                # The queryset is evaluated (list()) to execute the SELECT FOR UPDATE, but the
-                # result is intentionally discarded — only the DB-level locks matter.
-                update_ids = [r.id for r in updated_records]
-                list(DirectoryIndex.objects.select_for_update(skip_locked=True).filter(id__in=update_ids).only("id"))
-                DirectoryIndex.objects.bulk_update(updated_records, ["lastmod"], batch_size=settings.DIRECTORY_SYNC_BATCH_SIZE)
-                # Bulk equivalent of the per-directory remove_from_cache_indexdirs loop:
-                # one UPDATE preserves invalidate_thumb() semantics for every changed
-                # directory, then one bulk cache invalidation (which also clears the
-                # layout and DirectoryIndex LRU caches, including parents).
-                DirectoryIndex.objects.filter(id__in=update_ids).update(thumbnail=None, is_generic_icon=False)
-                DirectoryIndex.invalidate_caches(updated_records)
-            logger.info("Processing %d directory updates", len(updated_records))
+            DirectoryIndex.save_modification_times(updated_records)
 
         # Create new directories BEFORE deleting old ones to prevent foreign key violations
         new_dirs = fs_dirs - db_dirs
         if new_dirs:
             logger.info("Directories to add: %d", len(new_dirs))
             with transaction.atomic():
-                # NOTE: add_directory() is called once per new directory (N round-trips).
-                # A bulk_create path is not feasible here because add_directory() recursively
-                # creates parent directories and links them — topological ordering would be
-                # required to bulk-insert safely. Acceptable because this path runs during
-                # background scanning, not during request handling.
-                for dir_to_create in new_dirs:
-                    DirectoryIndex.add_directory(fqpn_directory=dir_to_create)
+                DirectoryIndex.add_subdirectories(current_path, new_dirs)
             # Clear cache for parent directory (self) to show new subdirectories in web view
             self.invalidate_cache()
 
@@ -1671,6 +1805,7 @@ class DirectoryIndex(models.Model):
             logger.info("Directories to delete: %d", len(deleted_dirs))
             with transaction.atomic():
                 all_dirs_queryset.filter(fqpndirectory__in=deleted_dirs).delete()
+                clear_fileindex_caches()
                 self.invalidate_cache()
 
         return bool(updated_records or new_dirs or deleted_dirs)
@@ -1725,7 +1860,7 @@ class DirectoryIndex(models.Model):
                 filesystem.
             fs_names_lower_map: Maps lowercased filesystem name -> original
                 cased filesystem name.
-            fs_file_names_dict: Maps original cased filesystem name -> DirEntry.
+            fs_file_names_dict: Maps original cased filesystem name -> Path.
 
         Returns:
             List of FileIndex ids that should be routed into the Stage 2 fetch.
@@ -1741,7 +1876,7 @@ class DirectoryIndex(models.Model):
                 changed_ids.append(row["id"])
         return changed_ids
 
-    def sync_files(self, fs_entries: dict, bulk_size: int) -> bool:
+    def sync_files(self, fs_files: dict[str, Path], bulk_size: int) -> bool:
         """
         Synchronize my files with filesystem entries.
 
@@ -1765,8 +1900,8 @@ class DirectoryIndex(models.Model):
         site; transactions are handled in `FileIndex.bulk_sync()`.
 
         Args:
-            fs_entries: Dictionary mapping title-cased entry names to
-                DirEntry objects.
+            fs_files: Dictionary mapping title-cased filenames to Path
+                objects (`DiskListing.files`). Holds no directories.
             bulk_size: Size of batches for bulk operations (updates/creates).
 
         Returns:
@@ -1777,9 +1912,7 @@ class DirectoryIndex(models.Model):
         # pylint: disable-next=import-outside-toplevel
         from .fileindex import FileIndex
 
-        # Build filesystem file dictionary (single pass)
-        fs_file_names_dict = {name: entry for name, entry in fs_entries.items() if not entry.is_dir()}
-        fs_file_names = list(fs_file_names_dict)
+        fs_file_names = list(fs_files)
 
         # Build case-insensitive lookup dictionary for matching
         # Maps lowercase filename -> original cased filename from filesystem
@@ -1802,17 +1935,16 @@ class DirectoryIndex(models.Model):
                 "filetype__is_link",
             )
         )
-        all_db_filenames = {row["name"] for row in candidate_rows}
 
         # Find files that exist in both DB and filesystem (case-insensitive match)
         # Build lowercase map from database names for matching
-        db_names_lower_set = {name.lower() for name in all_db_filenames}
+        db_names_lower_set = {row["name"].lower() for row in candidate_rows}
         # dict.keys() is a set-like view (keys are inherently unique) — supports & directly
         matching_lower_names = fs_names_lower_map.keys() & db_names_lower_set
 
         # Stage 1 delta filter: only rows that are both matched by filesystem
         # name and flagged by _file_needs_check() go on to Stage 2.
-        changed_ids = self._find_changed_ids(candidate_rows, matching_lower_names, fs_names_lower_map, fs_file_names_dict)
+        changed_ids = self._find_changed_ids(candidate_rows, matching_lower_names, fs_names_lower_map, fs_files)
 
         # Stage 2: load full objects with select_related only for files that
         # Stage 1 flagged as possibly needing an update.
@@ -1822,76 +1954,68 @@ class DirectoryIndex(models.Model):
             list(
                 cast(
                     "QuerySet[FileIndex]",
-                    self.files_in_dir(select_related=FILEINDEX_SR_FILETYPE),
+                    self.files_in_dir(select_related=FILEINDEX_SR_FILETYPE_VIRTUAL),
                 ).filter(id__in=changed_ids)
             )
             if changed_ids
             else []
         )
 
-        # Batch compute SHA256 for files missing hashes
-        files_needing_hash = []
+        # Pair each record with its file on disk (case-insensitive name match).
+        # The stat is taken before hashing: a file written to while it is hashed
+        # then differs from the stored lastmod, and the next rescan hashes it again.
+        checks: list[tuple[FileIndex, Path, os.stat_result]] = []
+        paths_to_hash: list[str] = []
         for db_file_entry in potential_updates:
-            if not db_file_entry.file_sha256:
-                # Use case-insensitive lookup: db name -> lowercase -> fs name -> fs entry
-                fs_name = fs_names_lower_map[db_file_entry.name.lower()]
-                fs_entry = fs_file_names_dict[fs_name]
-                files_needing_hash.append((db_file_entry, str(fs_entry)))
+            fs_entry = fs_files[fs_names_lower_map[db_file_entry.name.lower()]]
+            try:
+                fs_stat = fs_entry.stat()
+            except OSError as e:
+                logger.error("Error checking file %s: %s", fs_entry, e)
+                continue
+            checks.append((db_file_entry, fs_entry, fs_stat))
+            if not db_file_entry.file_sha256 or db_file_entry.lastmod != fs_stat.st_mtime or db_file_entry.size != fs_stat.st_size:
+                paths_to_hash.append(str(fs_entry))
 
-        # Parallel SHA256 computation for missing hashes
-        sha_results = {}
-        if files_needing_hash:
-            paths_to_hash = [path for _, path in files_needing_hash]
-            sha_results = _batch_compute_file_shas(paths_to_hash)
+        # Parallel SHA256 computation for new content and missing hashes
+        sha_results = _batch_compute_file_shas(paths_to_hash)
 
         # Single pass through files needing updates
         records_to_update = []
-        for db_file_entry in potential_updates:
-            # Use case-insensitive lookup: db name -> lowercase -> fs name -> fs entry
-            fs_name = fs_names_lower_map[db_file_entry.name.lower()]
-            fs_entry = fs_file_names_dict[fs_name]
+        for db_file_entry, fs_entry, fs_stat in checks:
             updated_record = db_file_entry.check_for_updates(
                 fs_entry=fs_entry,
                 home_directory=self,
+                fs_stat=fs_stat,
                 precomputed_sha=sha_results.get(str(fs_entry)),
             )
             if updated_record:
                 records_to_update.append(updated_record)
 
-        # Get files to delete - case-insensitive: db files NOT matching any fs file
-        # Find DB files whose lowercase name is NOT in the filesystem (case-insensitive comparison)
-        #
-        # NOTE: Must compare at lowercase level to avoid false deletions on case-preserving filesystems.
-        # The DB may store "MyFile.txt" while filesystem returns "Myfile.Txt" (title-cased by return_disk_listing).
-        # Comparing original cases directly would incorrectly mark the file for deletion.
-        # Instead, we compare lowercase sets, then map back to original DB names.
-        db_names_not_in_fs_lower = db_names_lower_set - matching_lower_names
-        db_names_not_in_fs = {name for name in all_db_filenames if name.lower() in db_names_not_in_fs_lower}
-        files_to_delete_ids = list(
-            FileIndex.objects.filter(home_directory=self.pk, name__in=db_names_not_in_fs, delete_pending=False).values_list("id", flat=True)
-        )
+        # Files in the database but not on disk. Names are compared in lowercase:
+        # the listing title-cases names ("Myfile.Txt"), the database may not.
+        files_to_delete_ids = [row["id"] for row in candidate_rows if row["name"].lower() not in fs_names_lower_map]
 
         # Process new files - case-insensitive: fs files NOT matching any db file
         # Filesystem files whose lowercase name is NOT in database (case-insensitive)
         fs_file_names_for_creation = [name for name in fs_file_names if name.lower() not in db_names_lower_set]
-        creation_fs_file_names_dict = {name: fs_file_names_dict[name] for name in fs_file_names_for_creation}
+        creation_fs_files = {name: fs_files[name] for name in fs_file_names_for_creation}
 
         # Batch compute SHA256 for new files (excluding links/archives which are handled individually)
         new_file_paths = []
-        for fs_entry in creation_fs_file_names_dict.values():
-            if not fs_entry.is_dir():
-                fileext = fs_entry.suffix.lower() if fs_entry.suffix else ""
-                # Only batch non-link files (links are processed specially
-                # in process_filedata).
-                if fileext and fileext != "." and fileext not in (".link", ".alias"):
-                    new_file_paths.append(str(fs_entry))
+        for fs_entry in creation_fs_files.values():
+            fileext = fs_entry.suffix.lower() if fs_entry.suffix else ""
+            # Only batch non-link files (links are hashed individually
+            # in FileIndex.from_filesystem).
+            if fileext and fileext != "." and fileext not in (".link", ".alias"):
+                new_file_paths.append(str(fs_entry))
 
         # Parallel SHA256 computation for new files
         new_sha_results = {}
         if new_file_paths:
             new_sha_results = _batch_compute_file_shas(new_file_paths)
 
-        records_to_create = self.process_new_files(creation_fs_file_names_dict, new_sha_results)
+        records_to_create = self.process_new_files(creation_fs_files, new_sha_results)
 
         # Execute batch operations with transactions
         FileIndex.bulk_sync(records_to_update, records_to_create, files_to_delete_ids, bulk_size)
@@ -1899,10 +2023,6 @@ class DirectoryIndex(models.Model):
         return bool(records_to_update or records_to_create or files_to_delete_ids)
 
 
-# The lambda is required (not key=hashkey): it rebinds keyword-argument calls
-# to positional hashing so hashkey(pk, sort) always matches the keys popped by
-# clear_layout_cache_for_directories().
-@cached(sibling_dirs_cache, key=lambda parent_pk, sort: hashkey(parent_pk, sort))  # pylint: disable=unnecessary-lambda
 @receiver(setting_changed)
 def _forget_albums_paths_on_change(*, setting: str, **_kwargs: Any) -> None:
     """Drop DirectoryIndex's cached albums paths when ALBUMS_PATH changes (override_settings)."""
@@ -1910,6 +2030,10 @@ def _forget_albums_paths_on_change(*, setting: str, **_kwargs: Any) -> None:
         DirectoryIndex.forget_albums_paths()
 
 
+# The lambda is required (not key=hashkey): it rebinds keyword-argument calls
+# to positional hashing so hashkey(pk, sort) always matches the keys popped by
+# clear_layout_cache_for_directories().
+@cached(sibling_dirs_cache, key=lambda parent_pk, sort: hashkey(parent_pk, sort))  # pylint: disable=unnecessary-lambda
 def get_ordered_sibling_dirs(parent_pk: int, sort: int) -> list[tuple[str, str]]:
     """
     Return the ordered list of subdirectories of a parent directory.
@@ -1957,7 +2081,20 @@ def get_ordered_sibling_dirs(parent_pk: int, sort: int) -> list[tuple[str, str]]
     )
 
 
-def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryIndex | None:
+def _reload_directory(directory_record: DirectoryIndex) -> bool:
+    """Reload the record from the database and return True, or return False if it has been deleted."""
+    try:
+        directory_record.refresh_from_db()
+    except DirectoryIndex.DoesNotExist:
+        logger.info(
+            "Directory record deleted before sync (cascade from parent): %s",
+            directory_record.fqpndirectory,
+        )
+        return False
+    return True
+
+
+def update_database_from_disk(directory_record: DirectoryIndex, unchanged: list[DirectoryIndex] | None = None) -> DirectoryIndex | None:
     """
     Update database entries to match filesystem state for a given directory.
 
@@ -1966,6 +2103,10 @@ def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryInde
 
     Args:
         directory_record: DirectoryIndex record for the directory to synchronize.
+        unchanged: For a caller that has just loaded a batch of records. The
+            record is not reloaded, and a directory that already matches the
+            disk is appended here instead of being marked scanned; the caller
+            passes the list to DirectoryIndex.mark_scanned_in_bulk().
 
     Returns:
         The directory_record on success, None on early exit (already cached,
@@ -1999,13 +2140,7 @@ def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryInde
 
     # Reload from DB before doing work: the watchdog may have flipped
     # cache_invalidated between when this object was loaded and now.
-    try:
-        directory_record.refresh_from_db()
-    except DirectoryIndex.DoesNotExist:
-        logger.info(
-            "Directory record deleted before sync (cascade from parent): %s",
-            dirpath,
-        )
+    if unchanged is None and not _reload_directory(directory_record):
         return None
 
     # Re-check after reload in case the watchdog re-validated it concurrently.
@@ -2023,17 +2158,20 @@ def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryInde
     rescan_start = time.perf_counter()
 
     # Get filesystem entries using the directory path from the record
-    success, fs_entries = return_disk_listing_sync(dirpath)
+    success, listing = return_disk_listing_sync(dirpath)
     if not success:
-        logger.warning("File path doesn't exist, removing from cache and database: %s", dirpath)
-        directory_record.handle_missing()
+        # A batched record is not reloaded above, and an earlier directory in
+        # the batch may have deleted it.
+        if unchanged is None or _reload_directory(directory_record):
+            logger.warning("File path doesn't exist, removing from cache and database: %s", dirpath)
+            directory_record.handle_missing()
         return None
 
     # Direct sync calls — no boundary crossings needed.
     # Evaluate both (avoid short-circuit) so files still sync when
     # subdirectories already changed.
-    dirs_changed = directory_record.sync_subdirectories(fs_entries)
-    files_changed = directory_record.sync_files(fs_entries, bulk_size)
+    dirs_changed = directory_record.sync_subdirectories(listing.directories)
+    files_changed = directory_record.sync_files(listing.files, bulk_size)
 
     # A newly-appeared .inkj file gets its FileIndex row from sync_files()
     # above, same as any other file type, but still needs turning into a
@@ -2049,7 +2187,10 @@ def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryInde
         ingest_stories_in_directory(directory_record)
 
     # Cache the result using the directory record
-    directory_record.mark_scanned()
+    if unchanged is None or dirs_changed or files_changed:
+        directory_record.mark_scanned()
+    else:
+        unchanged.append(directory_record)
     rescan_elapsed = time.perf_counter() - rescan_start
     # Only log when a change was actually applied — an unchanged rescan is noise.
     if dirs_changed or files_changed:
@@ -2059,7 +2200,7 @@ def update_database_from_disk(directory_record: DirectoryIndex) -> DirectoryInde
     # scan cost, proportional to directory size and file count, with no
     # current upper bound. Kept as a plain log line rather than a metrics
     # counter since no metrics backend is wired up in this codebase yet.
-    logger.info("Directory rescan took %.4fs: %s (%d files)", rescan_elapsed, dirpath, len(fs_entries))
+    logger.info("Directory rescan took %.4fs: %s (%d files)", rescan_elapsed, dirpath, len(listing.files))
     logger.debug("Elapsed time (sync database from disk): %.4fs", time.perf_counter() - start_time)
 
     # Close connections that have exceeded CONN_MAX_AGE (may have gone stale during sync)

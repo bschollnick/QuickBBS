@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 
 from django.apps import AppConfig
+from django.conf import settings
 from django.contrib.admin import apps as admin_apps
+from django.core.management.commands.runserver import Command as RunserverCommand
 
 from quickbbs.server_role import server_role
 
@@ -35,6 +37,7 @@ class QuickbbsConfig(AppConfig):
         The certificate check and statistics reconciliation are skipped
         unless `server_role()` reports a dev server or production worker.
         """
+        self._set_runserver_default_address()
         self._register_scheduled_task_admin()
         self._connect_favorite_delete_logging()
 
@@ -43,6 +46,12 @@ class QuickbbsConfig(AppConfig):
 
         self._check_ssl_cert_expiry()
         self._reconcile_cache_statistics()
+
+    @staticmethod
+    def _set_runserver_default_address() -> None:
+        """Make `runserver` default to SERVER_IP and SERVER_PORT; staticfiles' subclass inherits both."""
+        RunserverCommand.default_addr = settings.SERVER_IP
+        RunserverCommand.default_port = str(settings.SERVER_PORT)
 
     @staticmethod
     def _register_scheduled_task_admin() -> None:
@@ -70,12 +79,11 @@ class QuickbbsConfig(AppConfig):
 
     @staticmethod
     def _connect_favorite_delete_logging() -> None:
-        """Connect pre_delete diagnostic logging for Favorite and its cascade sources.
+        """Connect pre_delete diagnostic logging for Favorite.
 
         Runs for every process (dev server, management commands, production
-        workers) so a Favorite loss via any path — direct delete, admin
-        action, or DB_CASCADE from a DirectoryIndex/FileIndex/user delete —
-        leaves a trail in logs/quickbbs.log. See favorite_delete_logging.py.
+        workers), so every Favorite deleted through the ORM is recorded in
+        logs/quickbbs.log. See favorite_delete_logging.py.
         """
         from quickbbs.favorite_delete_logging import (  # pylint: disable=import-outside-toplevel
             connect,

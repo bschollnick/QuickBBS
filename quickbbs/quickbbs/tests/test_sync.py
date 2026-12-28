@@ -22,16 +22,26 @@ DATABASE SAFETY NOTES
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import time
+from pathlib import Path
+from unittest import mock
 
 import pytest
+from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from PIL import Image
 
 from frontend.file_listings import return_disk_listing_sync
 from quickbbs.directoryindex import update_database_from_disk
+from quickbbs.favorite import Favorite
 from quickbbs.fileindex import FileIndex
 from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
 
@@ -128,6 +138,20 @@ class TestFileDeletion(SyncTestBase):
         for name, pk in after.items():
             assert before[name] == pk, f"survivor {name} was recreated with a new PK"
 
+    def test_missing_files_are_found_without_a_name_query(self) -> None:
+        """The rows loaded at the start of the rescan show which files are gone, whatever the case of their names."""
+        path = self.write_file("remove_me.txt")
+        self.write_file("keep.txt")
+        self.sync()
+        FileIndex.objects.filter(name__iexact="keep.txt").update(name="KEEP.txt")
+        FileIndex.objects.filter(name__iexact="remove_me.txt").update(name="REMOVE_me.txt")
+        os.remove(path)
+        self.dir_obj.invalidate_cache()
+        with CaptureQueriesContext(connection) as captured:
+            update_database_from_disk(self.dir_obj)
+        assert set(self.file_pks()) == {"KEEP.txt"}
+        assert not [query["sql"] for query in captured if '"quickbbs_fileindex"."name" IN' in query["sql"]]
+
     def test_sync_never_touches_sibling_directories(self):
         """Emptying one directory must not affect records of a sibling directory."""
         dir_a = os.path.join(self.albums_dir, "dir_a")
@@ -193,35 +217,128 @@ class TestFileAdditionAndUpdate(SyncTestBase):
             assert after[name] == pk
 
     def test_modified_file_updated_in_place(self):
-        """Changing a file's content updates the record without replacing it.
-
-        Pins current behavior: lastmod and size are refreshed in place (same
-        PK). file_sha256 is NOT recomputed on content change — a known
-        oversight in check_for_updates(), which only hashes records that have
-        no SHA yet (see the OVERSIGHT comment there). When that is fixed,
-        flip the final assertion to expect a changed SHA.
-        """
+        """Changing a file's content updates the record, including its SHAs, without replacing it."""
         path = self.write_file("mutable.txt", content=b"first version")
         self.sync()
         before = self.file_pks()
         [(name, pk)] = before.items()
         old_record = FileIndex.objects.get(pk=pk)
-        old_lastmod = old_record.lastmod
-        old_sha = old_record.file_sha256
 
-        with open(path, "wb") as fh:
-            fh.write(b"second version - different bytes entirely")
-        # Push mtime forward so the change is detected even with coarse clocks.
-        stat = os.stat(path)
-        os.utime(path, (stat.st_atime, stat.st_mtime + 10))
+        self.write_file("mutable.txt", content=b"second version - different bytes entirely")
         self.sync()
 
         after = self.file_pks()
         assert after == {name: pk}, "modified file was recreated instead of updated"
         new_record = FileIndex.objects.get(pk=pk)
-        assert new_record.lastmod != old_lastmod
+        assert new_record.lastmod != old_record.lastmod
         assert new_record.size == os.path.getsize(path)
-        assert new_record.file_sha256 == old_sha, "SHA recompute behavior changed — update this test"
+        assert new_record.file_sha256 == hashlib.sha256(b"second version - different bytes entirely").hexdigest()
+        assert new_record.unique_sha256 not in (None, old_record.unique_sha256)
+
+
+class TestEditedContent(SyncTestBase):
+    """What a rescan does with the data that belonged to a file's old content."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_file("photo.jpg", content=b"old")
+        self.write_file("copy.jpg", content=b"old")
+        self.sync()
+        self.record = self.get("photo.jpg")
+        self.users = [get_user_model().objects.create_user(username=f"user{number}", password="x") for number in range(2)]
+
+    def get(self, name: str) -> FileIndex:
+        """Return the current row for a file name."""
+        return FileIndex.objects.get(name__iexact=name, home_directory=self.dir_obj)
+
+    def edit(self, content: bytes = b"new content") -> FileIndex:
+        """Change photo.jpg, rescan, and return its row."""
+        self.write_file("photo.jpg", content=content)
+        self.sync()
+        return self.get("photo.jpg")
+
+    def test_copy_of_the_old_content_is_not_changed(self) -> None:
+        """Another file with the same old SHA keeps its SHAs and thumbnail."""
+        assert self.record.file_sha256 is not None
+        thumbnail = ThumbnailFiles.objects.create(sha256_hash=self.record.file_sha256)
+        FileIndex.link_to_thumbnail(self.record.file_sha256, thumbnail)
+        FileIndex.set_generic_icon_for_sha(self.record.file_sha256, is_generic=True)
+        copy = self.get("copy.jpg")
+        edited = self.edit()
+        assert (edited.new_ftnail_id, edited.is_generic_icon) == (None, False)
+        unchanged = self.get("copy.jpg")
+        assert unchanged.file_sha256 == copy.file_sha256 == self.record.file_sha256
+        assert (unchanged.unique_sha256, unchanged.new_ftnail_id, unchanged.is_generic_icon) == (copy.unique_sha256, thumbnail.pk, True)
+
+    def test_same_content_with_a_new_date_keeps_shas_and_thumbnail(self) -> None:
+        """Only lastmod changes when the content is the same."""
+        assert self.record.file_sha256 is not None
+        thumbnail = ThumbnailFiles.objects.create(sha256_hash=self.record.file_sha256)
+        FileIndex.link_to_thumbnail(self.record.file_sha256, thumbnail)
+        os.utime(os.path.join(self.albums_dir, "photo.jpg"), (1_000_000, 1_000_000))
+        self.sync()
+        touched = self.get("photo.jpg")
+        assert touched.lastmod == 1_000_000
+        assert (touched.file_sha256, touched.unique_sha256) == (self.record.file_sha256, self.record.unique_sha256)
+        assert touched.new_ftnail_id == thumbnail.pk
+
+    def test_favorites_of_every_user_follow_the_file(self) -> None:
+        """Favorites of the edited file move; those of its copy do not."""
+        copy = self.get("copy.jpg")
+        for user in self.users:
+            Favorite.toggle(user, file_sha256=self.record.unique_sha256)
+        Favorite.toggle(self.users[0], file_sha256=copy.unique_sha256)
+        edited = self.edit()
+        stored = sorted(Favorite.objects.values_list("user_id", "file_unique_sha256"))
+        assert stored == sorted([*((user.pk, edited.unique_sha256) for user in self.users), (self.users[0].pk, copy.unique_sha256)])
+
+    def test_existing_favorite_for_the_new_content_is_kept_once(self) -> None:
+        """A favorite left from an earlier time with the same content does not block the rescan."""
+        first_sha = self.record.unique_sha256
+        edited = self.edit()
+        Favorite.toggle(self.users[0], file_sha256=edited.unique_sha256)
+        Favorite.objects.create(user=self.users[0], file_unique_sha256=first_sha)
+        self.edit(b"old")
+        assert list(Favorite.objects.values_list("file_unique_sha256", flat=True)) == [first_sha]
+
+    def test_orphan_row_with_the_new_sha_is_removed(self) -> None:
+        """A row without a directory that holds the new unique SHA does not block the rescan."""
+        self.edit()
+        orphan = FileIndex.objects.create(
+            name="orphan.jpg",
+            unique_sha256=self.record.unique_sha256,
+            lastscan=0,
+            lastmod=0,
+            filetype=self.record.filetype,
+        )
+        assert self.edit(b"old").unique_sha256 == self.record.unique_sha256
+        assert not FileIndex.objects.filter(pk=orphan.pk).exists()
+
+    def test_unreadable_file_is_tried_again(self) -> None:
+        """A failed hash leaves the record as it was, so the next rescan sees the change."""
+        with (
+            mock.patch("quickbbs.fileindex.get_file_sha", return_value=(None, None)),
+            mock.patch("quickbbs.common.get_file_sha", return_value=(None, None)),
+        ):
+            failed = self.edit()
+        assert (failed.lastmod, failed.size, failed.file_sha256) == (self.record.lastmod, self.record.size, self.record.file_sha256)
+        self.sync()
+        assert self.get("photo.jpg").file_sha256 == hashlib.sha256(b"new content").hexdigest()
+
+    def test_movie_duration_and_gif_animation_are_read_again(self) -> None:
+        """Values read from the old content are replaced."""
+        self.write_file("clip.mp4", content=b"clip")
+        frames = [Image.new("RGB", (4, 4), color) for color in ("red", "blue")]
+        gif_path = os.path.join(self.albums_dir, "moving.gif")
+        frames[0].save(gif_path, save_all=True, append_images=frames[1:])
+        self.sync()
+        FileIndex.objects.filter(pk=self.get("clip.mp4").pk).update(duration=99)
+        assert self.get("moving.gif").is_animated
+        self.write_file("clip.mp4", content=b"another clip")
+        frames[0].save(gif_path)
+        self.sync()
+        assert self.get("clip.mp4").duration is None
+        assert not self.get("moving.gif").is_animated
 
 
 class TestHandleMissing(SyncTestBase):
@@ -347,12 +464,26 @@ class TestTwoStageSyncOptimization(SyncTestBase):
         before = self.file_pks()
 
         self.dir_obj.refresh_from_db()
-        success, fs_entries = return_disk_listing_sync(self.dir_obj.fqpndirectory)
+        success, listing = return_disk_listing_sync(self.dir_obj.fqpndirectory)
         assert success
-        changed = self.dir_obj.sync_files(fs_entries, bulk_size=100)
+        changed = self.dir_obj.sync_files(listing.files, bulk_size=100)
 
         assert changed is False, "sync_files reported a change when disk state was untouched"
         assert self.file_pks() == before
+
+    def test_sync_uses_the_scan_to_tell_directories_from_files(self):
+        """The sync methods never call is_dir(), which costs a filesystem call per entry."""
+        self.write_file("alpha.txt")
+        os.makedirs(os.path.join(self.albums_dir, "subdir"))
+
+        _, listing = return_disk_listing_sync(self.dir_obj.fqpndirectory)
+        assert list(listing.files) == ["Alpha.Txt"]
+        assert list(listing.directories) == ["Subdir"]
+
+        with mock.patch.object(Path, "is_dir", side_effect=AssertionError("is_dir() called")):
+            self.dir_obj.sync_subdirectories(listing.directories)
+            self.dir_obj.sync_files(listing.files, bulk_size=100)
+        assert len(self.file_pks()) == 1
 
     def test_movie_missing_duration_is_rechecked_despite_unchanged_stat(self):
         """A movie row with duration=None must reach Stage 2 even if mtime/size match."""
@@ -410,6 +541,21 @@ class TestTwoStageSyncOptimization(SyncTestBase):
         self.sync()
         assert self.file_pks() == before
 
+    def test_query_count_does_not_depend_on_the_number_of_links(self) -> None:
+        """The targets of all link files are loaded together with the files."""
+        os.makedirs(os.path.join(self.albums_dir, "target"))
+        counts = []
+        for total in (1, 6):
+            for number in range(total):
+                self.write_file(f"shortcut{number}*albums__target.link", content=b"link %d" % number)
+            self.sync()
+            assert FileIndex.objects.filter(home_directory=self.dir_obj, virtual_directory__isnull=False).count() == total
+            self.dir_obj.invalidate_cache()
+            with CaptureQueriesContext(connection) as captured:
+                update_database_from_disk(self.dir_obj)
+            counts.append(len(captured))
+        assert counts[0] == counts[1]
+
     def test_sha_missing_is_rechecked(self):
         """A row with file_sha256=None must reach Stage 2 even if mtime/size match."""
         path = self.write_file("hashme.txt")
@@ -453,3 +599,127 @@ class TestTwoStageSyncOptimization(SyncTestBase):
 
         record.refresh_from_db()
         assert record.lastmod != old_lastmod, "sub-second mtime change was not detected"
+
+
+@pytest.mark.django_db
+class TestReplacedAlias(SyncTestBase):
+    """An alias file replaced on disk by one that opens another directory."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.targets = []
+        for name in ("first", "second"):
+            path = os.path.join(self.albums_dir, name)
+            os.makedirs(path)
+            _, target = DirectoryIndex.add_directory(path)
+            assert target is not None
+            self.targets.append(target)
+        self.alias = self.write_file("friend.alias", content=b"bookmark")
+
+    def sync_opening(self, **resolution) -> FileIndex:
+        """Sync with resolve_macos_alias() patched, and return the alias record."""
+        with mock.patch.object(FileIndex, "resolve_macos_alias", **resolution):
+            self.sync()
+        return FileIndex.objects.get(home_directory=self.dir_obj, filetype__is_link=True)
+
+    def replace_alias(self) -> None:
+        """Give the alias a later modification time and leave its size alone."""
+        os.utime(self.alias, (0, os.stat(self.alias).st_mtime + 10))
+
+    def test_replaced_alias_is_repointed(self):
+        """The record follows the new alias, though its old target is valid."""
+        before = self.sync_opening(return_value=self.targets[0].fqpndirectory)
+        assert before.virtual_directory_id == self.targets[0].pk
+        self.replace_alias()
+        after = self.sync_opening(return_value=self.targets[1].fqpndirectory)
+        assert (after.pk, after.virtual_directory_id) == (before.pk, self.targets[1].pk)
+        assert after.lastmod == os.stat(self.alias).st_mtime
+
+    def test_unchanged_alias_is_not_resolved_again(self):
+        """A healthy, unchanged alias costs no resolution on a rescan."""
+        self.sync_opening(return_value=self.targets[0].fqpndirectory)
+        with mock.patch.object(FileIndex, "resolve_macos_alias") as resolve_alias:
+            self.sync()
+        resolve_alias.assert_not_called()
+
+    def test_unresolvable_alias_is_recorded_without_a_target(self):
+        """A new alias that cannot be resolved has a record, and a later rescan completes it."""
+        failed = self.sync_opening(side_effect=ValueError("dangling"))
+        assert failed.virtual_directory_id is None
+        retried = self.sync_opening(return_value=self.targets[1].fqpndirectory)
+        assert (retried.pk, retried.virtual_directory_id) == (failed.pk, self.targets[1].pk)
+
+    def test_unresolvable_replacement_is_retried(self):
+        """A replacement that cannot be resolved yet is picked up by a later rescan."""
+        self.sync_opening(return_value=self.targets[0].fqpndirectory)
+        self.replace_alias()
+        failed = self.sync_opening(side_effect=ValueError("dangling"))
+        assert failed.virtual_directory_id == self.targets[0].pk
+        retried = self.sync_opening(return_value=self.targets[1].fqpndirectory)
+        assert retried.virtual_directory_id == self.targets[1].pk
+
+
+class TestBatchedSync(SyncTestBase):
+    """update_database_from_disk(unchanged=...) with DirectoryIndex.mark_scanned_in_bulk()."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.child = self.add_directory("child")
+        self.write_file("photo.txt", directory=os.path.join(self.albums_dir, "child"))
+        self.sync(self.child)
+        self.sync()
+
+    def load(self) -> list[DirectoryIndex]:
+        """Flag the root and its child as old invalidations and return them freshly loaded, parent first."""
+        DirectoryIndex.objects.update(cache_invalidated=True, cache_lastscan=1.0)
+        return list(DirectoryIndex.objects.select_related("parent_directory").order_by("fqpndirectory"))
+
+    def flagged(self) -> set[int]:
+        """Return the pks of the directories flagged for rescan."""
+        return set(DirectoryIndex.objects.filter(cache_invalidated=True).values_list("pk", flat=True))
+
+    def test_unchanged_directories_take_two_queries_each_and_one_update(self) -> None:
+        """An unchanged directory is only read; one UPDATE marks the whole batch."""
+        loaded_at = time.time()
+        directories = self.load()
+        unchanged: list[DirectoryIndex] = []
+        with self.assertNumQueries(2 * len(directories)):
+            for directory in directories:
+                update_database_from_disk(directory, unchanged=unchanged)
+        assert unchanged == directories
+        assert len(self.flagged()) == 2
+        with self.assertNumQueries(1):
+            DirectoryIndex.mark_scanned_in_bulk(unchanged, loaded_at)
+        assert not self.flagged()
+
+    def test_invalidations_during_the_batch_are_kept(self) -> None:
+        """A directory flagged after the batch was loaded stays flagged, however it was flagged."""
+        for invalidate in (self.child.invalidate_cache, DirectoryIndex.invalidate_all_caches):
+            with self.subTest(invalidate=invalidate.__name__):
+                directories = self.load()
+                loaded_at = time.time()
+                unchanged: list[DirectoryIndex] = []
+                for directory in directories:
+                    update_database_from_disk(directory, unchanged=unchanged)
+                invalidate()
+                DirectoryIndex.mark_scanned_in_bulk(unchanged, loaded_at)
+                assert self.child.pk in self.flagged()
+
+    def test_changed_directory_is_marked_at_once(self) -> None:
+        """A directory with a new file is synced and marked without waiting for the batch."""
+        self.write_file("new.txt")
+        unchanged: list[DirectoryIndex] = []
+        root = self.load()[0]
+        update_database_from_disk(root, unchanged=unchanged)
+        assert not unchanged
+        assert root.pk not in self.flagged()
+        assert {name.lower() for name in self.file_pks()} == {"new.txt"}
+
+    def test_directory_deleted_earlier_in_the_batch_is_skipped(self) -> None:
+        """A child removed from disk is deleted with its parent's sync and then skipped."""
+        shutil.rmtree(os.path.join(self.albums_dir, "child"))
+        unchanged: list[DirectoryIndex] = []
+        for directory in self.load():
+            update_database_from_disk(directory, unchanged=unchanged)
+        assert not unchanged
+        assert not DirectoryIndex.objects.filter(pk=self.child.pk).exists()

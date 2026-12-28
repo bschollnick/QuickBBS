@@ -95,8 +95,8 @@
   top: 98px;
   height: 100vh;
   width: 7.5%;
-  background: hsl(0, 0%, 98%);
-  border-right: 1px solid hsl(0, 0%, 86%);
+  background: var(--bulma-scheme-main-bis);
+  border-right: 1px solid var(--bulma-border);
   z-index: 30;
   overflow-y: auto;
 }
@@ -119,7 +119,7 @@
 }
 
 .sidebar-section:not(:last-child) {
-  border-bottom: 1px solid hsl(0, 0%, 86%);
+  border-bottom: 1px solid var(--bulma-border);
   padding-bottom: 0.5rem;
   margin-bottom: 0.5rem;
 }
@@ -137,8 +137,8 @@
 }
 
 .button.is-ghost:hover {
-  background-color: hsl(0, 0%, 96%);
-  border-color: hsl(0, 0%, 86%);
+  background-color: var(--bulma-background);
+  border-color: var(--bulma-border);
 }
 
 .button.is-ghost.is-disabled {
@@ -181,7 +181,7 @@
 .version-number {
   font-size: 0.75rem;
   font-weight: 500;
-  color: hsl(0, 0%, 48%);
+  color: var(--bulma-text-weak);
   margin-top: 0.25rem;
 }
 
@@ -261,18 +261,6 @@
 
   .version-number {
     font-size: 0.65rem;
-  }
-}
-
-/* Dark mode support */
-@media (prefers-color-scheme: dark) {
-  .sidebar {
-    background: hsl(0, 0%, 14%);
-    border-right-color: hsl(0, 0%, 29%);
-  }
-
-  .sidebar-section:not(:last-child) {
-    border-bottom-color: hsl(0, 0%, 29%);
   }
 }
 </style>

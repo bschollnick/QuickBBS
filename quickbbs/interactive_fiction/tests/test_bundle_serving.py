@@ -16,6 +16,7 @@ from interactive_fiction.bundle_media import (
 )
 from interactive_fiction.models import Story
 from interactive_fiction.tests.bundle_fixtures import (
+    GAME_STYLES,
     NEW_GAME_IMAGE,
     VIDEO_TAG,
     write_bundle,
@@ -27,7 +28,10 @@ A_VIDEO_TAG = VIDEO_TAG
 
 
 class BundleServingTestCase(TestCase):
+    """A logged-in reader and a public story played from a synthetic bundle."""
+
     def setUp(self):
+        """Write the bundle, the reader and the story."""
         self.addCleanup(close_all_bundles)
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -47,7 +51,10 @@ class BundleServingTestCase(TestCase):
 
 
 class ImageFromBundleTests(BundleServingTestCase):
+    """Images served by their tags from inside the bundle."""
+
     def test_a_tagged_image_is_served_from_the_bundle(self):
+        """A tag the bundle ships answers 200 with JPEG bytes."""
         response = self.client.get(f"/if/{self.story.slug}/image/{AN_IMAGE_TAG}/", secure=True)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "image/jpeg")
@@ -55,7 +62,8 @@ class ImageFromBundleTests(BundleServingTestCase):
         self.assertTrue(body.startswith(b"\xff\xd8"), "not JPEG bytes")
 
     def test_the_served_bytes_are_the_bundles_own(self):
-        member = resolve_tag_in_bundle(self.bundle, "image", AN_IMAGE_TAG)
+        """The body and its length are the bundle member's."""
+        member = resolve_tag_in_bundle(self.bundle, AN_IMAGE_TAG, is_engine_trusted=True)
         handle, size = open_member(self.bundle, member)
         expected = handle.read()
         handle.close()
@@ -65,6 +73,7 @@ class ImageFromBundleTests(BundleServingTestCase):
         self.assertEqual(int(response["Content-Length"]), size)
 
     def test_an_unknown_tag_is_404(self):
+        """A tag nothing answers is 404."""
         response = self.client.get(f"/if/{self.story.slug}/image/no/such/art.jpg/", secure=True)
         self.assertEqual(response.status_code, 404)
 
@@ -75,12 +84,16 @@ class ImageFromBundleTests(BundleServingTestCase):
         self.assertEqual(self.client.get(f"/if/{self.story.slug}/image/{AN_IMAGE_TAG}/", secure=True).status_code, 200)
 
     def test_the_response_carries_nosniff(self):
+        """An image response is sent with `X-Content-Type-Options: nosniff`."""
         response = self.client.get(f"/if/{self.story.slug}/image/{AN_IMAGE_TAG}/", secure=True)
         self.assertEqual(response["X-Content-Type-Options"], "nosniff")
 
 
 class StoryVideoFromBundleTests(BundleServingTestCase):
+    """Videos served from inside the bundle, whole or by byte range."""
+
     def test_a_video_is_served_whole_without_a_range_header(self):
+        """With no Range header the video is a 200 that advertises byte ranges."""
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "video/mp4")
@@ -95,7 +108,8 @@ class StoryVideoFromBundleTests(BundleServingTestCase):
         self.assertEqual(len(b"".join(response.streaming_content)), 100)
 
     def test_a_range_slice_holds_the_right_bytes(self):
-        member = resolve_tag_in_bundle(self.bundle, "video", A_VIDEO_TAG)
+        """A 206 body is the member's bytes at that range."""
+        member = resolve_tag_in_bundle(self.bundle, A_VIDEO_TAG, is_engine_trusted=True)
         handle, _ = open_member(self.bundle, member)
         expected = handle.read(200)[100:200]
         handle.close()
@@ -104,15 +118,19 @@ class StoryVideoFromBundleTests(BundleServingTestCase):
         self.assertEqual(b"".join(response.streaming_content), expected)
 
     def test_an_open_ended_range_runs_to_the_end(self):
+        """`bytes=0-` answers 206."""
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=0-")
         self.assertEqual(response.status_code, 206)
 
     def test_a_range_past_the_end_is_416(self):
+        """A range starting past the end answers 416."""
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=999999999-")
         self.assertEqual(response.status_code, 416)
 
 
 class AccessControlTests(BundleServingTestCase):
+    """Media is gated by the story's own access check."""
+
     def test_a_private_storys_art_is_not_served_to_a_stranger(self):
         """A guessable media URL must not leak private art -- the same
         user_can_access() gate the story itself has."""
@@ -138,11 +156,44 @@ class NewGameImageServingTests(BundleServingTestCase):
         self.assertTrue(b"".join(response.streaming_content).startswith(b"\x89PNG"))
 
     def test_an_unknown_option_image_is_404(self):
+        """A `newgame:` name the bundle does not ship is 404."""
         response = self.client.get(f"/if/{self.story.slug}/image/newgame:nope.png/", secure=True)
         self.assertEqual(response.status_code, 404)
 
 
 class CoverServingTests(BundleServingTestCase):
+    """The library cover of a bundled story."""
+
     def test_a_game_shipping_no_cover_is_404_not_a_crash(self):
+        """A game with no cover answers 404."""
         response = self.client.get(f"/if/{self.story.slug}/cover/", secure=True)
         self.assertEqual(response.status_code, 404)
+
+
+class StylesheetServingTests(BundleServingTestCase):
+    """The game's own stylesheet is served from its bundle and linked from the play page only when it ships one."""
+
+    def _use_bundle_with_styles(self) -> None:
+        """Point the story at a bundle that ships `styles.css`."""
+        self.story.source_fqfn = str(write_bundle(self.tmp / "styled", name="styledgame", with_styles=True))
+        self.story.save()
+
+    def test_the_stylesheet_is_served_as_css(self):
+        """The bytes are the game's file, sent as `text/css`."""
+        self._use_bundle_with_styles()
+        response = self.client.get(f"/if/{self.story.slug}/styles.css", secure=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "text/css")
+        self.assertEqual(b"".join(response.streaming_content).decode("utf-8"), GAME_STYLES)
+
+    def test_a_game_shipping_no_stylesheet_is_404(self):
+        """A bundle with no stylesheet answers 404."""
+        response = self.client.get(f"/if/{self.story.slug}/styles.css", secure=True)
+        self.assertEqual(response.status_code, 404)
+
+    def test_the_play_page_links_the_stylesheet_only_when_shipped(self):
+        """The link is on the play page of a game that ships one, and absent otherwise."""
+        link = f'<link rel="stylesheet" href="/if/{self.story.slug}/styles.css">'
+        self.assertNotIn(link, self.client.get(f"/if/{self.story.slug}/", secure=True).content.decode("utf-8"))
+        self._use_bundle_with_styles()
+        self.assertIn(link, self.client.get(f"/if/{self.story.slug}/", secure=True).content.decode("utf-8"))

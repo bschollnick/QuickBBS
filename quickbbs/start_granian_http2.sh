@@ -6,7 +6,7 @@
 # and multi-process worker management, similar to Hypercorn but faster.
 #
 # Usage:
-#   ./start_granian_http2.sh
+#   ./start_granian_http2.sh [port | address:port]
 #
 # Requirements:
 #   - granian (installed)
@@ -16,9 +16,10 @@
 # Change to the quickbbs directory (where manage.py is)
 cd "$(dirname "$0")"
 
+# Server address: SERVER_IP and SERVER_PORT, or the address given to this script
+source ./server_address.sh
+
 # Server configuration
-HOST="0.0.0.0"
-PORT="8888"
 WORKERS="3"  # Adjust based on CPU cores (2-4 * num_cores)
 
 # SSL certificate paths (adjust to your certificate locations)

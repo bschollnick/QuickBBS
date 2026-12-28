@@ -3,7 +3,7 @@
 # Start QuickBBS with Django Dev Server (HTTP/1.1 only)
 #
 # Usage:
-#   ./start_django_http1.sh
+#   ./start_django_http1.sh [port | address:port]
 #
 # Requirements:
 #   - SSL certificate files in ../certs/ directory
@@ -12,8 +12,9 @@
 # Change to the quickbbs directory (where manage.py is)
 cd "$(dirname "$0")"
 
-# Server configuration
-BIND_ADDRESS="0.0.0.0:8888"
+# Server address: SERVER_IP and SERVER_PORT, or the address given to this script
+source ./server_address.sh
+
 # open "server && python manage.py taskrunner 2>&1 &"
 # SSL certificate paths (adjust to your certificate locations)
 SSL_CERT="../certs/quickbbs_cert.pem"

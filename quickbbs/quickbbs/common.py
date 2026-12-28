@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, TypeVar
 
 from cachetools import cached
-from cachetools.keys import hashkey
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import models
@@ -67,7 +66,6 @@ def can_upload_story(user: _AnyUser) -> bool:
 T = TypeVar("T", bound=models.Model)
 
 # Async-safe caches for common utility functions
-normalized_strings_cache = create_cache(settings.NORMALIZED_STRINGS_CACHE_SIZE, "normalized_strings", monitored=settings.CACHE_MONITORING)
 directory_sha_cache = create_cache(settings.DIRECTORY_SHA_CACHE_SIZE, "directory_sha", monitored=settings.CACHE_MONITORING)
 normalized_paths_cache = create_cache(settings.NORMALIZED_PATHS_CACHE_SIZE, "normalized_paths", monitored=settings.CACHE_MONITORING)
 
@@ -101,11 +99,8 @@ DIR_SORT_MATRIX = {
 }
 
 
-# Both normalize_string_* functions share normalized_strings_cache, so their keys
-# must be namespaced by function: cachetools keys on arguments only, and a bare
-# hashkey(s) would let whichever function ran first poison the result for the
-# other (title lookups returning lowercase values, and vice versa).
-@cached(normalized_strings_cache, key=lambda s: hashkey("lower", s))  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
+# The normalize_string_* functions are not cached: a cache lookup takes longer
+# than the string operations.
 def normalize_string_lower(s: str) -> str:
     """
     Normalize string to lowercase and strip whitespace.
@@ -119,7 +114,6 @@ def normalize_string_lower(s: str) -> str:
     return s.lower().strip()
 
 
-@cached(normalized_strings_cache, key=lambda s: hashkey("title", s))  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
 def normalize_string_title(s: str) -> str:
     """
     Normalize string to title case and strip whitespace.

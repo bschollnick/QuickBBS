@@ -6,9 +6,13 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from cachetools.keys import hashkey
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from frontend.managers import layout_manager
 from quickbbs.cache_registry import layout_manager_cache
+from quickbbs.directoryindex import _clear_directoryindex_cache, _refresh_records, directoryindex_cache
 from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
 
@@ -269,3 +273,48 @@ class TestLayoutCacheClearedOnInvalidate(AlbumsRootTestCase):
 
         self.di.invalidate_cache()
         assert len(layout_manager_cache) == 0
+
+
+@pytest.mark.django_db
+class TestInvalidatedRecordsAreRefreshed(AlbumsRootTestCase):
+    """Records held by callers match the database after invalidate_caches()."""
+
+    def _cached_records(self, count: int) -> list[DirectoryIndex]:
+        """Create count scanned directories and return their directoryindex_cache instances."""
+        records = []
+        for number in range(count):
+            directory = self.add_directory(f"folder{number}")
+            directory.mark_scanned()
+            assert directory.dir_fqpn_sha256 is not None
+            _, record = DirectoryIndex.search_for_directory_by_sha(directory.dir_fqpn_sha256)
+            assert record is not None
+            records.append(record)
+        return records
+
+    def test_held_records_see_the_new_state(self) -> None:
+        """Plain fields are reloaded and loaded relations are dropped."""
+        records = self._cached_records(2)
+        DirectoryIndex.objects.filter(pk=records[0].pk).update(lastmod=123.0)
+        DirectoryIndex.invalidate_caches(records)
+        assert [record.is_cached for record in records] == [False, False]
+        assert records[0].lastmod == 123.0
+        assert records[0].parent_directory is not None
+        assert records[0].parent_directory.is_cached is False
+
+    def test_query_count_does_not_depend_on_the_number_of_records(self) -> None:
+        """All cached records are reloaded by one query."""
+        counts = []
+        for total in (1, 5):
+            records = self._cached_records(total)
+            with CaptureQueriesContext(connection) as captured:
+                DirectoryIndex.invalidate_caches(records)
+            counts.append(len(captured))
+        assert counts[0] == counts[1]
+
+    def test_deleted_row_does_not_stop_the_others(self) -> None:
+        """A record whose row is gone is skipped."""
+        records = self._cached_records(2)
+        DirectoryIndex.objects.filter(pk=records[0].pk).delete()
+        _refresh_records({record.pk: record for record in records})
+        _clear_directoryindex_cache(records)
+        assert all(directoryindex_cache.get(hashkey(record.dir_fqpn_sha256)) is None for record in records)

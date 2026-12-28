@@ -1,7 +1,7 @@
 # quickbbs — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -36,8 +36,8 @@ erDiagram
     Owners ||--|| AuthUser : "ownerdetails (OneToOne, DB_CASCADE)"
 
     AuthUser ||--o{ Favorite : "user (DB_CASCADE)"
-    FileIndex |o--o{ Favorite : "file (DB_CASCADE, nullable)"
-    DirectoryIndex |o--o{ Favorite : "directory (DB_CASCADE, nullable)"
+    FileIndex |o..o{ Favorite : "unique_sha256 (no foreign key)"
+    DirectoryIndex |o..o{ Favorite : "dir_fqpn_sha256 (no foreign key)"
 
     DirectoryIndex {
         string fqpndirectory PK "unique, always lowercase"
@@ -96,8 +96,8 @@ erDiagram
     Favorite {
         int id PK
         int user_id FK "-> auth.User, DB_CASCADE"
-        int file_id FK "-> FileIndex, DB_CASCADE, nullable"
-        int directory_id FK "-> DirectoryIndex, DB_CASCADE, nullable"
+        string file_unique_sha256 "= FileIndex.unique_sha256, nullable"
+        string dir_fqpn_sha256 "= DirectoryIndex.dir_fqpn_sha256, nullable"
         datetime created
     }
 
@@ -143,9 +143,10 @@ as if it lives there too without a second `FileIndex` row.
 docstring, with no other code path populating or reading it today. It is included
 here for completeness, not because the rest of the app depends on it.
 
-**`Favorite` is live.** It carries three foreign keys — `user`, and exactly one of
-`file`/`directory`, enforced by the `favorite_exactly_one_target` CheckConstraint —
-and is read and written from `frontend/views.py` (`Favorite.toggle()`,
+**`Favorite` is live.** It carries one foreign key, `user`, and exactly one of
+`file_unique_sha256`/`dir_fqpn_sha256`, enforced by the `favorite_exactly_one_target`
+CheckConstraint. The target has no foreign key, so a favorite survives its target's row
+being deleted and re-indexed. `Favorite` is read and written from `frontend/views.py` (`Favorite.toggle()`,
 `Favorite.for_user()`).
 
 **[`filetypes`](filetypes_erd.md) is the one table every other model points at, never

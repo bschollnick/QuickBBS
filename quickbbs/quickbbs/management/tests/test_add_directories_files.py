@@ -80,6 +80,23 @@ class TestAddDirectoriesCommand(AddCommandsTestBase):
 
         assert DirectoryIndex.objects.filter(fqpndirectory__icontains="onlyone").count() == 1
 
+    def test_max_count_limits_a_single_parent(self):
+        """max_count is honored inside one directory's group of new subdirectories."""
+        DirectoryIndex.add_directory(self.albums_dir)
+        for number in range(5):
+            os.makedirs(os.path.join(self.albums_dir, f"d{number}"))
+        add_directories(max_count=3)
+        assert DirectoryIndex.objects.filter(parent_directory__isnull=False).count() == 3
+
+    def test_rejected_name_does_not_block_its_siblings(self):
+        """A sort key longer than its column fails for that directory only."""
+        os.makedirs(os.path.join(self.albums_dir, "1 " * 60 + "x"))
+        os.makedirs(os.path.join(self.albums_dir, "good"))
+        add_directories()
+        assert list(DirectoryIndex.objects.filter(parent_directory__isnull=False).values_list("fqpndirectory", flat=True)) == [
+            DirectoryIndex.objects.get(fqpndirectory__endswith="/good/").fqpndirectory
+        ]
+
     def test_missing_albums_root_is_noop(self):
         """A nonexistent albums root logs an error and returns without raising."""
         shutil.rmtree(self.albums_dir)

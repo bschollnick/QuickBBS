@@ -27,7 +27,9 @@
                     "actions", [{heading, layout, empty_text, groups}]
                     (see play_panel_actions.jinja), or, for "followers",
                     [{heading, layout, empty_text, rows}] (see
-                    play_panel_followers.jinja)
+                    play_panel_followers.jinja), or, for
+                    "map", [{heading, layout, viewbox, outside_paths,
+                    streets, buildings, here}] (see play_panel_map.jinja)
     panel_slots     sections drawn below the active tab's, in order
     ...where each row is {label, detail, emphasis, badge, actions}
     ...and each action is {id, icon, title, item, kind}
@@ -72,7 +74,7 @@
   <div class="if-panel-section" id="if-panel-detail">{{ panel_detail|default('')|safe }}</div>
 
   {# Sections the game places below the tab, whichever tab is showing. #}
-  {% for section in panel_slots|default([]) %}
+  {% for section in panel_slots|default([]) if section.region != 'story' %}
   {% include 'interactive_fiction/play_panel_section.jinja' %}
   {% endfor %}
 </div>

@@ -2,7 +2,7 @@ QuickBBS Gallery
 ================
 
 **Date Created:** 2025-10-19  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-20
 
 A high-performance Django-based gallery and file browser application with hybrid file system + database design.   
@@ -84,7 +84,8 @@ Relevant settings in `quickbbs_settings.py`:
    re-run any time, existing rows are updated in place rather than duplicated.
 
 **To change a filetype's gallery background color** (see the color legend in
-[`Screenshots.md`](Screenshots.md)): edit the `"color"` value for that
+[`Screenshots.md`](Screenshots.md)): edit the `"color"` value
+(light mode) or the `"dark_bg_color"` value (dark mode) for that
 extension's block in
 `filetypes/management/commands/refresh_filetypes.py` (each block sets a hex
 color per category — movies, images, PDFs, etc.), then re-run
@@ -105,41 +106,69 @@ To help resolve this issue, if you perform a large addition, removal, or re-arra
 ##### Scan & Verify commands
 ```bash
 # Scan command - File system integrity and maintenance
-python manage.py scan --verify_directories    # Verify existing directories in database
-python manage.py scan --verify_files          # Verify existing files in database
+python manage.py scan --verify_directories    # Check every directory against the disk
+python manage.py scan --verify_files          # Check every directory's files against the disk
 python manage.py scan --verify_thumbnails     # Detect & invalidate corrupted thumbnails
 ```
-* **verify_directories** - Verifies that the directories in the database still exist in the file system, if they do not, remove them from the table.
-* **verify_files** - Verifies that the files in the database still exist in the file system.  Each file is validated to exist in all of the directories that it was last seen in (based off of SHA-256)
+* **verify_directories** - Compares **every** directory with the disk.  Directories that are gone are removed, new ones are added, and changed ones are flagged so that their files are rescanned.  This finds changes that the web server did not see, such as those made while it was stopped.  It includes everything **add_directories** does.
+* **verify_files** - Rescans **every** directory in the database, and adds, updates or removes files to match the disk.  This finds changes that the web server did not see, such as those made while it was stopped.  It takes longer than **add_files**; see [Which scan do I need?](#which-scan-do-i-need)
 * **verify_thumbnails** - Scans all thumbnails for corrupted (all-white) images, invalidates them, and marks their directories for regeneration.
 
 #### Scan & Add
 
 **Reminder:**  QuickBBS will detect any files, folders, or thumbnails that need to be created.  These commands are optional to pre-load the content, since there is a performance penalty to creating large numbers of files / directories / thumbnails at runtime.  
 
-* **add_directories** - Scan the Albums directory and identify any directories that do not exist in the database.  If they do not exist, they will be added.
-* **add_files** - Scan the albums directory for any files that are not in the database, if they do not exist, they will be added.
+* **add_directories** - Scan the Albums directory and identify any directories that do not exist in the database.  If they do not exist, they will be added.  Directories already in the database are not checked.
+* **add_files** - Rescans only the directories that are **flagged** for rescanning, and adds, updates or removes their files.  The web server flags a directory when it sees a change in it, and **add_directories** flags the directories it adds.  A directory that changed without being flagged is skipped.  Games are imported as well, unless `--start` names a folder outside `interactive_fiction`.
 * **add_thumbnails** - Scan the files database, and add thumbnails to any records that do not currently have thumbnails.
 
 ```bash
 # Scan command - Add missing content to the database
 python manage.py scan --add_directories       # Add missing directories to database
-python manage.py scan --add_files             # Add missing files to database
+python manage.py scan --add_files             # Update the files of flagged directories
 python manage.py scan --add_thumbnails        # Generate missing thumbnails
 
 # Scan command with limits
-python manage.py scan --add_files --max_count 100       # Add up to 100 missing files
+python manage.py scan --add_files --max_count 100       # Rescan up to 100 flagged directories
 python manage.py scan --add_thumbnails --max_count 50   # Generate up to 50 thumbnails
 
 # Scan options can be combined
 python manage.py scan --add_directories --add_files  # Add directories and files in one pass
 ```
 
-All of the **add_XXXXX**  commands have an option of "**--max_count**".  This allows you to limit the maximum number of files, directories, or thumbnails to be created in one pass.  For example, you could set a `cron` task to run batches of 1000 every hour or so by using **--max_count**.
+All of the **add_XXXXX**  commands have an option of "**--max_count**".  This allows you to limit the maximum number of directories or thumbnails to be processed in one pass.  For example, you could set a `cron` task to run batches of 1000 every hour or so by using **--max_count**.
 
 The directory and file operations (`--verify_directories`, `--verify_files`, `--add_directories`, `--add_files`) also accept "**--start**", which limits the operation to a starting directory path within the albums tree.  The thumbnail operations do not support `--start` (thumbnails are content-addressed rather than path-based).
 
-**Standalone equivalents:** `add_directories`, `add_files`, and `add_thumbnails` are also available as independent management commands (e.g. `python manage.py add_directories`), performing the same operation as the corresponding `scan --add_XXXXX` flag.
+Every scan checks all `.link` and `.alias` files (under `--start`, when given) before its first operation and again after its last one.  A link whose target can now be found is repaired, and the links that are still broken are listed at the end.
+
+##### Which scan do I need?
+
+| Situation | Command |
+|---|---|
+| The web server was running when the files changed | None. The server flags the directory and rescans it when it is next viewed. `scan --add_files` does that work in advance. |
+| Files or directories changed while the web server was stopped | `scan --verify_directories --verify_files` |
+| Only new directories were added while it was stopped | `scan --add_directories --add_files` |
+
+The **add** operations are quick and assume that the web server saw every change.  The **verify** operations check everything.
+
+| | `--add_directories` | `--verify_directories` |
+|---|---|---|
+| Adds new directories | Yes | Yes |
+| Removes directories that are gone | No | Yes |
+| Flags changed directories for rescanning | No | Yes |
+
+| | `--add_files` | `--verify_files` |
+|---|---|---|
+| Directories rescanned | Only those flagged for rescanning | Every directory in the database |
+| Finds files added, removed or edited while the web server was stopped | No | Yes |
+| Speed | Faster: does nothing when no directory is flagged | Slower: reads every directory |
+
+`--add_files` and `--verify_files` compare a directory with the disk in the same way. They differ only in which directories they rescan.
+
+A directory's modification date does not change when a file inside it is edited in place, so `--verify_directories` does not flag it.  `--verify_files` finds the edited file.
+
+If the albums directory is not on disk, for example because its drive is not mounted, the verify operations stop without changing anything.
 
 #### Static File Auditing
 
@@ -170,7 +199,7 @@ python manage.py clear_caches --cache webpaths # Clear only matching caches
 python manage.py clear_cache
 ```
 * **clear_caches** - Clears the in-process LRU caches (web paths, breadcrumbs, gallery layouts, etc.).  Useful after changing settings that affect cached results.
-* **clear_cache** - Marks every directory in the file system cache as invalidated, forcing a rescan of each directory the next time it is viewed.
+* **clear_cache** - Marks every directory in the file system cache as invalidated, forcing a rescan of each directory the next time it is viewed, or by the next `scan --add_files`.
 
 ---
 ## Running & Configuring Web Servers
@@ -349,6 +378,7 @@ The pagination, caching, and `sync_to_async` strategies used by this app are des
 
 **Template System (v3.95+)**:
 - **Jinja2 Macro System**: Reusable template components reduce code duplication by 70-80%
+- **Light and Dark Mode**: The theme button in the navigation bar steps through auto, light and dark.  Auto, the default, follows the device's own light/dark setting and changes with it.  Gallery cells use each file type's `color` in light mode and `dark_bg_color` in dark mode.  The choice is kept in the browser
 - **Component Architecture**: Modular UI fragments (navbar, breadcrumbs, pagination, cards)
 - **External CSS**: All styles extracted from templates for better browser caching
 - **DRY Principles**: Single source of truth for HTMX patterns, metadata display, and navigation

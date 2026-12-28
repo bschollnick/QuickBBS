@@ -32,6 +32,31 @@ def _open_page(open_document: Callable[[], pymupdf.Document], *, page_num: int, 
         raise PDFProcessingError(f"Error processing PDF: {e}", file_path=source) from e
 
 
+@cached(_zoom_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
+def _calculate_optimal_zoom(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
+    """
+    Calculate the optimal zoom to render a PDF page slightly larger than target size.
+
+    Cached to avoid redundant calculations for similar page dimensions.
+
+    Args:
+        page_width: PDF page width in points.
+        page_height: PDF page height in points.
+        target_width: Target width in pixels.
+        target_height: Target height in pixels.
+
+    Returns:
+        Zoom factor that fits the page within the target bounds, with a
+        10% buffer for quality.
+    """
+    # Calculate zoom for each dimension (fit within target bounds)
+    zoom_x = target_width / page_width
+    zoom_y = target_height / page_height
+
+    # Use smaller zoom to fit, add 10% buffer for quality
+    return min(zoom_x, zoom_y) * 1.1
+
+
 class PDFBackend(AbstractBackend):
     """PyMuPDF backend for PDF thumbnail generation.
 
@@ -56,31 +81,6 @@ class PDFBackend(AbstractBackend):
     def __init__(self):
         """Initialize the backend with a cached ImageBackend for PIL processing."""
         self._image_backend = ImageBackend()
-
-    @staticmethod
-    @cached(_zoom_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
-    def _calculate_optimal_zoom(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
-        """
-        Calculate the optimal zoom to render a PDF page slightly larger than target size.
-
-        Cached to avoid redundant calculations for similar page dimensions.
-
-        Args:
-            page_width: PDF page width in points.
-            page_height: PDF page height in points.
-            target_width: Target width in pixels.
-            target_height: Target height in pixels.
-
-        Returns:
-            Zoom factor that fits the page within the target bounds, with a
-            10% buffer for quality.
-        """
-        # Calculate zoom for each dimension (fit within target bounds)
-        zoom_x = target_width / page_width
-        zoom_y = target_height / page_height
-
-        # Use smaller zoom to fit, add 10% buffer for quality
-        return min(zoom_x, zoom_y) * 1.1
 
     def _render_pdf_page(
         self,
@@ -109,7 +109,7 @@ class PDFBackend(AbstractBackend):
         # Calculate optimal zoom for largest requested size using cached method
         largest_size = max(sizes.values(), key=lambda s: s[0] * s[1])
         rect = page.rect
-        zoom = self._calculate_optimal_zoom(rect.width, rect.height, largest_size[0], largest_size[1])
+        zoom = _calculate_optimal_zoom(rect.width, rect.height, largest_size[0], largest_size[1])
 
         # Create matrix for rendering
         mat = pymupdf.Matrix(zoom, zoom)

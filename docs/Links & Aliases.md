@@ -1,7 +1,7 @@
 ## Links & Aliases
 
 **Date Created:** 2026-07-09  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 QuickBBS can display "shortcut" entries in a gallery that point at another directory in the gallery tree.  Two file types are supported:
@@ -61,7 +61,9 @@ Use `ALIAS_MAPPING` whenever suffix matching alone is ambiguous or the directory
 
 ## Repairing Link Targets
 
-If aliases were indexed before an `ALIAS_MAPPING` entry existed, or the gallery tree has been reorganized, stored link targets can go stale.  The `repair_link_targets` management command re-resolves every link file in the database:
+If aliases were indexed before an `ALIAS_MAPPING` entry existed, or the gallery tree has been reorganized, stored link targets can go stale.  Every `scan` re-resolves the link files in the database before its first operation and after its last one, and repairs those whose target can be found.
+
+The `repair_link_targets` management command does the same check on its own, after re-reading the folders that hold the links:
 
 ```bash
 cd quickbbs
@@ -77,7 +79,9 @@ The command:
 
 * Clears the alias-resolution cache, so mapping changes take effect immediately.
 * Re-points any link whose stored target no longer matches the current resolution.
-* Reports links whose targets **cannot** be resolved (broken links), so you can fix or remove them.
+* Uses the path stored in an alias when macOS can no longer find the original folder.
+* Leaves a link alone when it no longer resolves but its gallery directory still exists, and lists it.
+* Reports links whose targets **cannot** be resolved (broken links), so you can fix or remove them.  A broken link is shown in the gallery without a destination until it is repaired.
 * Reports any directory records that fall outside the albums tree.
 
 Run it with `--dry-run` first after changing `ALIAS_MAPPING` or moving directories around, then run it for real once the report looks correct.

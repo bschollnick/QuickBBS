@@ -25,6 +25,10 @@ from interactive_fiction.story_markup import ALLOWED_TAGS, story_html
         # Tag names are normalised to lowercase so the output is uniform
         # regardless of how the story author cased them.
         ("<I>Mixed</I>", "<i>Mixed</i>"),
+        # The line break, in each spelling story text uses.
+        ("me!<br>And now", "me!<br>And now"),
+        ("From: Wilhelm<br/>My pleasure", "From: Wilhelm<br>My pleasure"),
+        ("one<BR />two", "one<br>two"),
     ],
 )
 def test_allowed_emphasis_tags_render(text: str, expected: str) -> None:
@@ -43,6 +47,9 @@ def test_allowed_emphasis_tags_render(text: str, expected: str) -> None:
         # through -- attributes are where event handlers live.
         '<b onclick="evil()">attrs</b>',
         "<div>block</div>",
+        # A self-closing slash is accepted only on a void tag.
+        "<i/>",
+        "<br onclick=evil()>",
     ],
 )
 def test_disallowed_markup_stays_escaped(text: str) -> None:
@@ -78,3 +85,42 @@ def test_empty_input_is_tolerated(text: str | None) -> None:
 def test_ampersand_is_escaped_once() -> None:
     """Escaping runs once; entities are not double-escaped into visible noise."""
     assert str(story_html("Tom & Jerry")) == "Tom &amp; Jerry"
+
+
+def test_closing_line_break_stays_escaped() -> None:
+    """A `</br>` is not a tag story text may use."""
+    assert str(story_html("a</br>b")) == "a&lt;/br&gt;b"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("you <style=gain>gain 1</style>.", 'you <span class="style-gain">gain 1</span>.'),
+        ("<style=a><style=b>x</style></style>", '<span class="style-a"><span class="style-b">x</span></span>'),
+        # A run left open closes at the end of the paragraph.
+        ("<style=loss>lost", '<span class="style-loss">lost</span>'),
+        # A close with no open run stays visible text.
+        ("x</style>", "x&lt;/style&gt;"),
+        # A name outside letters, digits, "-" and "_" is no style tag.
+        ('<style=a"b>x', "&lt;style=a&quot;b&gt;x"),
+        ("<style>x", "&lt;style&gt;x"),
+    ],
+)
+def test_style_tags_become_spans(text: str, expected: str) -> None:
+    """`<style=name>` is a span with class `style-name`; anything else that looks like one stays escaped."""
+    assert str(story_html(text)) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("have it <link=room_1>unlocked</link> instead", 'have it <span class="if-inline-choice" data-link="room_1">unlocked</span> instead'),
+        ("<link=a><b>Tasha</b></link>", '<span class="if-inline-choice" data-link="a"><b>Tasha</b></span>'),
+        # An id outside letters, digits, "-" and "_", or a link never closed, stays visible text.
+        ('<link=a"b>x</link>', "&lt;link=a&quot;b&gt;x&lt;/link&gt;"),
+        ("<link=a>x", "&lt;link=a&gt;x"),
+    ],
+)
+def test_link_tags_become_inline_choice_spans(text: str, expected: str) -> None:
+    """`<link=id>words</link>` is an `if-inline-choice` span carrying the id; anything else that looks like one stays escaped."""
+    assert str(story_html(text)) == expected

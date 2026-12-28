@@ -1,20 +1,20 @@
 """
 Favorite Model - Per-user favorites for gallery files and directories
 
-Requires Django 6.1+: the FK fields below use `models.DB_CASCADE`, a
-DB-enforced `ON DELETE` constraint added in Django 6.1. They don't exist on
-Django 6.0 or earlier. Downgrading would mean switching these back to the
+Requires Django 6.1+: the `user` foreign key uses `models.DB_CASCADE`, a
+DB-enforced `ON DELETE` constraint added in Django 6.1. It does not exist on
+Django 6.0 or earlier. Downgrading would mean switching it back to the
 classic `models.CASCADE` (app-level, not DB-enforced) and regenerating
 migrations.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
 from django.db import models
-from django.db.models import BooleanField, Exists, OuterRef, Q, Value
+from django.db.models import BooleanField, Exists, OuterRef, Q, Subquery, Value
 
 from quickbbs.common import normalize_sha_input
 
@@ -30,16 +30,16 @@ class Favorite(models.Model):
     """
     A user's favorited file or directory.
 
-    Exactly one of `file`/`directory` is set (enforced by the
-    `favorite_exactly_one_target` CheckConstraint) — a favorite points at
-    either a gallery file or a gallery directory, never both, never
-    neither. Favoriting a directory does not cascade to the files inside
-    it; it favorites only that directory row.
+    Exactly one of `file_unique_sha256`/`dir_fqpn_sha256` is set (enforced by
+    the `favorite_exactly_one_target` CheckConstraint). Favoriting a directory
+    does not favorite the files inside it.
 
-    `unique_sha256`/`dir_fqpn_sha256` (not raw PKs) are the identifiers
-    used to resolve favorites from URLs, matching how FileIndex and
-    DirectoryIndex are already looked up elsewhere in this codebase — both
-    are intended to survive a database regeneration.
+    The target is stored as its SHA256, with no foreign key, so a favorite
+    survives its FileIndex/DirectoryIndex row being deleted and re-indexed.
+    While no row has that SHA256 the favorite is not listed. Both SHA256
+    values include the path, so a moved or renamed target is no longer
+    favorited. An edited file stays favorited: move_files() stores its new
+    SHA256.
     """
 
     user = models.ForeignKey(
@@ -47,20 +47,8 @@ class Favorite(models.Model):
         on_delete=models.DB_CASCADE,
         related_name="favorites",
     )
-    file = models.ForeignKey(
-        "FileIndex",
-        on_delete=models.DB_CASCADE,
-        null=True,
-        blank=True,
-        related_name="favorited_by",
-    )
-    directory = models.ForeignKey(
-        "DirectoryIndex",
-        on_delete=models.DB_CASCADE,
-        null=True,
-        blank=True,
-        related_name="favorited_by",
-    )
+    file_unique_sha256 = models.CharField(max_length=64, null=True, blank=True, default=None)  # FileIndex.unique_sha256
+    dir_fqpn_sha256 = models.CharField(max_length=64, null=True, blank=True, default=None)  # DirectoryIndex.dir_fqpn_sha256
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -70,18 +58,18 @@ class Favorite(models.Model):
         verbose_name_plural = "Favorites"
         constraints = [
             models.CheckConstraint(
-                condition=Q(file__isnull=False) ^ Q(directory__isnull=False),
+                condition=Q(file_unique_sha256__isnull=False) ^ Q(dir_fqpn_sha256__isnull=False),
                 name="favorite_exactly_one_target",
             ),
             models.UniqueConstraint(
-                fields=["user", "file"],
+                fields=["user", "file_unique_sha256"],
                 name="unique_user_file_favorite",
-                condition=Q(file__isnull=False),
+                condition=Q(file_unique_sha256__isnull=False),
             ),
             models.UniqueConstraint(
-                fields=["user", "directory"],
+                fields=["user", "dir_fqpn_sha256"],
                 name="unique_user_directory_favorite",
-                condition=Q(directory__isnull=False),
+                condition=Q(dir_fqpn_sha256__isnull=False),
             ),
         ]
         indexes = [models.Index(fields=["user", "-created"])]
@@ -90,14 +78,11 @@ class Favorite(models.Model):
         """Return a short human-readable label for admin/debugging use.
 
         Returns:
-            "<username> -> <file name>" or "<username> -> <directory path>"
+            "<username> -> file <sha256>" or "<username> -> directory <sha256>"
         """
-        # cast: file_id/directory_id gate guarantees the corresponding FK is
-        # non-None (favorite_exactly_one_target enforces exactly one is set),
-        # but mypy can't infer that from the attname check.
-        if self.file_id:
-            return f"{self.user} -> {cast('FileIndex', self.file).name}"
-        return f"{self.user} -> {cast('DirectoryIndex', self.directory).fqpndirectory}"
+        if self.file_unique_sha256:
+            return f"{self.user} -> file {self.file_unique_sha256}"
+        return f"{self.user} -> directory {self.dir_fqpn_sha256}"
 
     @classmethod
     def toggle(
@@ -121,7 +106,8 @@ class Favorite(models.Model):
             True if the item is now favorited, False if it was unfavorited.
 
         Raises:
-            ValueError: If neither or both of file_sha256/dir_sha256 are given.
+            ValueError: If neither or both of file_sha256/dir_sha256 are given,
+                or no indexed file/directory has the given SHA256.
         """
         if (file_sha256 is None) == (dir_sha256 is None):
             raise ValueError("Exactly one of file_sha256 or dir_sha256 is required.")
@@ -138,8 +124,25 @@ class Favorite(models.Model):
         cls._invalidate_layout_cache_for_target(lookup)
         return new_state
 
+    @classmethod
+    def move_files(cls, new_shas: dict[str, str]) -> None:
+        """
+        Store the new SHA256 of files whose content changed, for every user.
+
+        A user who already has a favorite with the new SHA256 keeps that one.
+        The caller provides the transaction.
+
+        Args:
+            new_shas: Maps the old unique_sha256 of each file to its new one.
+        """
+        favorited = cls.objects.filter(file_unique_sha256__in=new_shas).values_list("file_unique_sha256", flat=True)
+        for old_sha in set(favorited):
+            old_favorites = cls.objects.filter(file_unique_sha256=old_sha)
+            old_favorites.filter(user__in=cls.objects.filter(file_unique_sha256=new_shas[old_sha]).values("user")).delete()
+            old_favorites.update(file_unique_sha256=new_shas[old_sha])
+
     @staticmethod
-    def _invalidate_layout_cache_for_target(lookup: dict[str, int]) -> None:
+    def _invalidate_layout_cache_for_target(lookup: dict[str, str]) -> None:
         """
         Invalidate gallery listing caches for the directory a toggle affects.
 
@@ -150,25 +153,28 @@ class Favorite(models.Model):
         a directory does not cascade to the files inside it.
 
         Args:
-            lookup: The single-key dict from _resolve_target(): {"file_id":
-                ...} or {"directory_id": ...}.
+            lookup: The single-key dict from _resolve_target().
         """
         # Deferred: avoids a module-load-time cycle — .directoryindex/.fileindex
         # import back into this chain via quickbbs.models.
         # pylint: disable-next=import-outside-toplevel
         from quickbbs.cache_registry import clear_layout_cache_for_directories
 
-        if "file_id" in lookup:
+        if "file_unique_sha256" in lookup:
             # pylint: disable-next=import-outside-toplevel
             from .fileindex import FileIndex
 
-            home_directory_id = FileIndex.objects.filter(pk=lookup["file_id"]).values_list("home_directory_id", flat=True).first()
+            home_directory_id = (
+                FileIndex.objects.filter(unique_sha256=lookup["file_unique_sha256"]).values_list("home_directory_id", flat=True).first()
+            )
             clear_layout_cache_for_directories({home_directory_id})
         else:
             # pylint: disable-next=import-outside-toplevel
             from .directoryindex import DirectoryIndex
 
-            parent_directory_id = DirectoryIndex.objects.filter(pk=lookup["directory_id"]).values_list("parent_directory_id", flat=True).first()
+            parent_directory_id = (
+                DirectoryIndex.objects.filter(dir_fqpn_sha256=lookup["dir_fqpn_sha256"]).values_list("parent_directory_id", flat=True).first()
+            )
             clear_layout_cache_for_directories({parent_directory_id})
 
     @classmethod
@@ -201,7 +207,12 @@ class Favorite(models.Model):
         if user is None or not user.is_authenticated:
             return False
 
-        lookup = cls._resolve_target(file_sha256=file_sha256, dir_sha256=dir_sha256)
+        if file_sha256 is not None:
+            lookup = {"file_unique_sha256": normalize_sha_input(file_sha256)}
+        else:
+            # The check above guarantees dir_sha256 is set when file_sha256 is None.
+            assert dir_sha256 is not None
+            lookup = {"dir_fqpn_sha256": normalize_sha_input(dir_sha256)}
         return cls.objects.filter(user=user, **lookup).exists()
 
     @classmethod
@@ -229,14 +240,23 @@ class Favorite(models.Model):
         if user is None or not user.is_authenticated:
             return DirectoryIndex.objects.none(), FileIndex.objects.none()
 
-        directories = DirectoryIndex.objects.filter(
-            favorited_by__user=user,
-            delete_pending=False,
-        ).order_by("-favorited_by__created")
-        files = FileIndex.objects.filter(
-            favorited_by__user=user,
-            delete_pending=False,
-        ).order_by("-favorited_by__created")
+        favorites = Favorite.objects.filter(user=user)
+        directories = (
+            DirectoryIndex.objects.filter(
+                dir_fqpn_sha256__in=favorites.filter(dir_fqpn_sha256__isnull=False).values("dir_fqpn_sha256"),
+                delete_pending=False,
+            )
+            .alias(favorited_at=Subquery(favorites.filter(dir_fqpn_sha256=OuterRef("dir_fqpn_sha256")).values("created")))
+            .order_by("-favorited_at")
+        )
+        files = (
+            FileIndex.objects.filter(
+                unique_sha256__in=favorites.filter(file_unique_sha256__isnull=False).values("file_unique_sha256"),
+                delete_pending=False,
+            )
+            .alias(favorited_at=Subquery(favorites.filter(file_unique_sha256=OuterRef("unique_sha256")).values("created")))
+            .order_by("-favorited_at")
+        )
         return directories, files
 
     @staticmethod
@@ -256,10 +276,9 @@ class Favorite(models.Model):
         matrix resolves to a real column rather than an unrecognized field.
 
         For an authenticated user, `is_favorited` is a correlated
-        `Exists(Favorite.objects.filter(user=user, <target_field>=OuterRef("pk")))`
-        subquery — one index probe per row against Favorite's
-        UniqueConstraint-backed (user, file)/(user, directory) indexes, not
-        a join or a separate round trip.
+        `Exists` subquery matching the target's SHA256 — one index probe per
+        row against Favorite's UniqueConstraint-backed (user, SHA256) indexes,
+        not a join or a separate round trip.
 
         For an anonymous/None user, `is_favorited` is a constant
         `Value(False, ...)` column instead — no Favorite table access at
@@ -270,20 +289,21 @@ class Favorite(models.Model):
             queryset: A DirectoryIndex or FileIndex queryset to annotate.
             user: The requesting user, or None/AnonymousUser.
             target_field: "directory" for a DirectoryIndex queryset, "file"
-                for a FileIndex queryset — the Favorite FK to correlate
-                against via OuterRef("pk").
+                for a FileIndex queryset.
 
         Returns:
             The same queryset with an `is_favorited` annotation added.
         """
         if user is not None and user.is_authenticated:
-            return queryset.annotate(
-                is_favorited=Exists(Favorite.objects.filter(user=user, **{target_field: OuterRef("pk")})),
-            )
+            if target_field == "file":
+                favorites = Favorite.objects.filter(user=user, file_unique_sha256=OuterRef("unique_sha256"))
+            else:
+                favorites = Favorite.objects.filter(user=user, dir_fqpn_sha256=OuterRef("dir_fqpn_sha256"))
+            return queryset.annotate(is_favorited=Exists(favorites))
         return queryset.annotate(is_favorited=Value(False, output_field=BooleanField()))
 
     @staticmethod
-    def _resolve_target(*, file_sha256: str | None, dir_sha256: str | None) -> dict[str, int]:
+    def _resolve_target(*, file_sha256: str | None, dir_sha256: str | None) -> dict[str, str]:
         """
         Resolve a SHA256 string into a Favorite lookup kwarg.
 
@@ -293,8 +313,8 @@ class Favorite(models.Model):
 
         Returns:
             A single-key dict suitable for Favorite.objects.filter(**lookup)
-            / Favorite.objects.create(**lookup): {"file_id": ...} or
-            {"directory_id": ...}.
+            / Favorite.objects.create(**lookup): {"file_unique_sha256": ...} or
+            {"dir_fqpn_sha256": ...}.
 
         Raises:
             ValueError: If the referenced FileIndex/DirectoryIndex doesn't exist.
@@ -307,15 +327,16 @@ class Favorite(models.Model):
         from .fileindex import FILEINDEX_SR_FILETYPE, FileIndex
 
         if file_sha256 is not None:
-            entry = FileIndex.get_by_sha256(normalize_sha_input(file_sha256), unique=True, select_related=FILEINDEX_SR_FILETYPE)
-            if entry is None:
+            file_sha256 = normalize_sha_input(file_sha256)
+            if FileIndex.get_by_sha256(file_sha256, unique=True, select_related=FILEINDEX_SR_FILETYPE) is None:
                 raise ValueError(f"No FileIndex found for unique_sha256={file_sha256!r}")
-            return {"file_id": entry.pk}
+            return {"file_unique_sha256": file_sha256}
 
         # dir_sha256 is guaranteed non-None here: callers enforce exactly one
         # of file_sha256/dir_sha256 is set before calling this method.
         assert dir_sha256 is not None
-        found, directory = DirectoryIndex.search_for_directory_by_sha(normalize_sha_input(dir_sha256))
-        if not found or directory is None:
+        dir_sha256 = normalize_sha_input(dir_sha256)
+        found, _ = DirectoryIndex.search_for_directory_by_sha(dir_sha256)
+        if not found:
             raise ValueError(f"No DirectoryIndex found for dir_fqpn_sha256={dir_sha256!r}")
-        return {"directory_id": directory.pk}
+        return {"dir_fqpn_sha256": dir_sha256}

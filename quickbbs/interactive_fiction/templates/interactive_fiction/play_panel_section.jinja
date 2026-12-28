@@ -1,6 +1,6 @@
 {#
   One panel section, drawn by its layout: "compass" (play_panel_compass.jinja),
-  "actions" (play_panel_actions.jinja), "followers" (play_panel_followers.jinja),
+  "actions" (play_panel_actions.jinja), "followers" (play_panel_followers.jinja), "map" (play_panel_map.jinja),
   or none, a list of rows. Included by play_panel.jinja for each of the
   active tab's sections and each slot, with the section in `section`.
 #}
@@ -10,9 +10,18 @@
 {% include 'interactive_fiction/play_panel_actions.jinja' %}
 {% elif section.layout == 'followers' %}
 {% include 'interactive_fiction/play_panel_followers.jinja' %}
+{% elif section.layout == 'map' %}
+{% include 'interactive_fiction/play_panel_map.jinja' %}
+{% else %}
+{#- A collapsible section is a <details>; play_base.jinja opens it again from the reader's stored choice. -#}
+{% set collapsible = section.collapsible and section.heading %}
+{% if collapsible %}
+<details class="if-panel-section" data-fold-key="{{ story.slug }}:{{ section.heading }}">
+  <summary class="if-panel-heading">{{ section.heading }}</summary>
 {% else %}
 <div class="if-panel-section">
   {% if section.heading %}<h3 class="if-panel-heading">{{ section.heading }}</h3>{% endif %}
+{% endif %}
   {% if section.rows %}
   <ul class="if-panel-list">
     {% for row in section.rows %}
@@ -33,7 +42,7 @@
               hx-swap="none"
               hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
           <input type="hidden" name="turn_count" value="{{ turn_count }}">
-          <button type="submit" class="if-panel-action-button" title="{{ action.title|default(action.id) }}">{{ icon(action.icon|default('circle')) }}</button>
+          <button type="submit" class="if-panel-action-button" title="{{ action.title|default(action.id) }}"{% if done %} disabled{% endif %}>{{ icon(action.icon|default('circle')) }}</button>
         </form>
         {% else %}
         <a href="#"
@@ -51,5 +60,5 @@
   {% elif section.empty_text %}
   <p class="if-panel-empty">{{ section.empty_text }}</p>
   {% endif %}
-</div>
+{% if collapsible %}</details>{% else %}</div>{% endif %}
 {% endif %}

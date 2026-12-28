@@ -1,7 +1,7 @@
 # filetypes — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`filetypes_design.md`](filetypes_design.md)
@@ -30,6 +30,7 @@ erDiagram
         bool generic "served with a stock icon"
         string icon_filename
         string color
+        string dark_bg_color
         int filetype "legacy numeric type ID"
         string mimetype
         bool is_image

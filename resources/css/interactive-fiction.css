@@ -3,8 +3,33 @@
    Scoped to interactive_fiction templates only (loaded via extra_head, not
    base.jinja), since no other part of the site uses these classes. */
 
-.if-story-images {
+/* A table in a turn (if_session.turn_sections): every row is its own grid
+   with the section's columns, so the columns line up from row to row. */
+.if-turn-row {
+    display: grid;
+    grid-template-columns: var(--if-columns);
+    align-items: start;
+}
+
+.if-turn-cell {
+    grid-column: span var(--if-span, 1);
+    min-width: 0;
+    padding: 0.25rem 0.5rem;
+}
+
+.if-turn-table {
     margin-bottom: 1rem;
+}
+
+/* Bulma's mobile breakpoint: a table is drawn one cell per row, in order. */
+@media screen and (max-width: 768px) {
+    .if-turn-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .if-turn-cell {
+        grid-column: auto;
+    }
 }
 
 /* Sidebar buttons (nav, save/load, settings, edit, undo/restart) show an
@@ -26,6 +51,19 @@
 .if-story-image {
     max-width: 100%;
     border-radius: 4px;
+}
+
+/* A line's portrait (`# portrait:` tag), drawn first inside its paragraph.
+   The game's stylesheet loads after this one and can restyle it. */
+.turn-portrait {
+    float: left;
+    height: 5em;
+    margin: 0 0.6em 0.3em 0;
+    border-radius: 4px;
+}
+
+p:has(> .turn-portrait) {
+    display: flow-root;
 }
 
 /* Character creation (new-game form): each radio_image field's options
@@ -80,7 +118,7 @@
 }
 
 .if-transcript-choice {
-    color: hsl(0, 0%, 48%);
+    color: var(--bulma-text-weak);
 }
 
 .if-current-turn-divider {
@@ -88,7 +126,7 @@
     align-items: center;
     gap: 0.75rem;
     margin: 1.5rem 0;
-    color: hsl(0, 0%, 48%);
+    color: var(--bulma-text-weak);
     font-size: 0.8rem;
     font-weight: 700;
     letter-spacing: 0.08em;
@@ -102,8 +140,26 @@
     border-top: 2px solid hsl(217, 71%, 53%);
 }
 
+/* Bulma's .button is a no-wrap inline-flex box, which makes each text run,
+   <b> and <br> of a choice label its own flex item and drops the spaces
+   between them. A choice label is prose, so it wraps as text. */
+.if-choice-button {
+    display: inline-block;
+    height: auto;
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+}
+
 .if-choice-key {
     margin-left: 0.5em;
+}
+
+/* Words of the story text that take a choice (`<link=id>` in story_markup.py). */
+.if-inline-choice.is-active {
+    color: var(--bulma-link);
+    text-decoration: underline;
+    cursor: pointer;
 }
 
 .if-save-slot-actions {
@@ -173,7 +229,7 @@
     align-items: center;
     justify-content: center;
     height: 180px;
-    background-color: hsl(0, 0%, 96%);
+    background-color: var(--bulma-scheme-main-ter);
 }
 
 .if-library-card-image img {
@@ -251,13 +307,14 @@
   position: fixed;
   right: 0;
   top: 98px;
-  height: 100vh;
+  /* Top and bottom fit the panel between the 98px header and the window's bottom edge, so its last row scrolls into view. */
+  bottom: 0;
   /* 22.5%: the panel carries three faces now (inventory, spells, phone) and
      the item rows need room for their action icons. Must stay in step with
      .if-three-column's margin-right below, or the story text runs under it. */
   width: 22.5%;
-  background: hsl(0, 0%, 98%);
-  border-left: 1px solid hsl(0, 0%, 86%);
+  background: var(--bulma-scheme-main-bis);
+  border-left: 1px solid var(--bulma-border);
   z-index: 30;
   overflow-y: auto;
   padding: 0.5rem;
@@ -275,7 +332,7 @@
 }
 
 .if-panel-section:not(:last-child) {
-  border-bottom: 1px solid hsl(0, 0%, 86%);
+  border-bottom: 1px solid var(--bulma-border);
   padding-bottom: 0.5rem;
   margin-bottom: 0.5rem;
 }
@@ -286,6 +343,11 @@
   text-transform: uppercase;
   letter-spacing: 0.03em;
   margin-bottom: 0.25rem;
+}
+
+/* A collapsible section's heading (play_panel_section.jinja) shows or hides its rows. */
+summary.if-panel-heading {
+  cursor: pointer;
 }
 
 /* A row a game marked as its most important (a central object pinned
@@ -307,13 +369,13 @@
   flex-wrap: wrap;
   gap: 0.75rem;
   padding: 0.4rem 0;
-  border-bottom: 1px solid hsl(0, 0%, 86%);
+  border-bottom: 1px solid var(--bulma-border);
   margin-bottom: 0.75rem;
 }
 
 .if-centre-footer {
   border-bottom: none;
-  border-top: 1px solid hsl(0, 0%, 86%);
+  border-top: 1px solid var(--bulma-border);
   margin-top: 0.75rem;
   margin-bottom: 0;
 }
@@ -401,13 +463,14 @@
   min-height: 3.2em;
   padding: 0.25em;
   font-size: 0.8rem;
-  border: 1px solid hsl(0, 0%, 80%);
+  border: 1px solid var(--bulma-border);
   border-radius: 4px;
-  background: white;
+  background: var(--bulma-scheme-main);
+  color: var(--bulma-text-strong);
   cursor: pointer;
 }
 
-.if-compass-exit:hover:not(:disabled) { background: hsl(0, 0%, 94%); }
+.if-compass-exit:hover:not(:disabled) { background: var(--bulma-background); }
 
 .if-compass-list .if-compass-exit { min-height: 0; align-items: flex-start; }
 
@@ -427,6 +490,27 @@
 
 .if-compass-centre { min-height: 3.2em; }
 
+/* The map section (play_panel_map.jinja): one scaling SVG. */
+.if-map-svg { width: 100%; height: auto; display: block; background: hsl(48, 30%, 92%); }
+.if-map-street { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.if-map-dashed { stroke-dasharray: 5, 4; }
+.if-map-street-label { font-family: Tahoma, Arial, sans-serif; font-size: 8px; font-weight: bold; stroke: none; }
+.if-map-connector { stroke-width: 2; }
+.if-map-anchor { fill: #fff; stroke-width: 1; }
+.if-map-outline { fill: none; stroke: #444; stroke-width: 2; }
+.if-map-building-label { font-family: Tahoma, Arial, sans-serif; font-size: 5px; font-weight: bold; fill: yellow; stroke: black; stroke-width: 0.5; stroke-opacity: 0.5; }
+.if-map-here { fill: hsl(0, 85%, 50%); stroke: #fff; stroke-width: 3; }
+/* A map in the story window: the choices in a column on the left, the map beside them; narrow windows stack them. */
+.if-story-with-map { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(0, 3fr); gap: 1rem; align-items: start; }
+.if-story-with-map .if-story-map { min-width: 0; }
+.if-story-choices-column { min-width: 0; }
+.if-map-click { cursor: pointer; }
+.if-map-hexagram { pointer-events: none; }
+@media (max-width: 768px) { .if-story-with-map { grid-template-columns: minmax(0, 1fr); } }
+/* Street and building names are drawn larger in the wide map than in the 340 px panel. */
+.if-story-map .if-map-street-label { font-size: 10px; }
+.if-story-map .if-map-building-label { font-size: 6px; }
+
 /* The panel is a narrow column on a phone, where a fixed side column would
    leave the story unreadable; it drops below the story instead. */
 @media screen and (max-width: 768px) {
@@ -435,7 +519,7 @@
     width: 100%;
     height: auto;
     border-left: none;
-    border-top: 1px solid hsl(0, 0%, 86%);
+    border-top: 1px solid var(--bulma-border);
   }
 
   .filetype-main-container.if-three-column {

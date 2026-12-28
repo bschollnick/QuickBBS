@@ -9,7 +9,7 @@
 # Uvicorn provides excellent HTTP/1.1 performance but cannot negotiate HTTP/2.
 #
 # Usage:
-#   ./start_uvicorn_http2.sh
+#   ./start_uvicorn_http2.sh [port | address:port]
 #
 # Requirements:
 #   - uvicorn (installed)
@@ -21,9 +21,10 @@
 # Change to the quickbbs directory (where manage.py is)
 cd "$(dirname "$0")"
 
+# Server address: SERVER_IP and SERVER_PORT, or the address given to this script
+source ./server_address.sh
+
 # Server configuration
-HOST="0.0.0.0"
-PORT="8888"
 WORKERS="4"  # Adjust based on CPU cores (2-4 * num_cores)
 
 # SSL certificate paths (adjust to your certificate locations)

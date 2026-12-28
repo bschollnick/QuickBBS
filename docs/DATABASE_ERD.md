@@ -1,11 +1,11 @@
 # QuickBBS Database Entity Relationship Diagram
 
 **Date Created:** 2025-11-14  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-20
 
 This ERD shows the QuickBBS application models and their relationships, read
-from the Django model definitions at head migrations `quickbbs.0043`,
+from the Django model definitions at head migrations `quickbbs.0044`,
 `cache_watcher.0014` and `user_preferences.0004`.
 
 **Every foreign key in this schema uses the DB-enforced `on_delete` variants**
@@ -28,8 +28,8 @@ erDiagram
 
     %% Favorites
     User ||--o{ Favorite : "user"
-    FileIndex |o--o{ Favorite : "file"
-    DirectoryIndex |o--o{ Favorite : "directory"
+    FileIndex |o..o{ Favorite : "unique_sha256 (no foreign key)"
+    DirectoryIndex |o..o{ Favorite : "dir_fqpn_sha256 (no foreign key)"
 
     %% User & Ownership
     User ||--o| Owners : "ownerdetails (1:1)"
@@ -82,6 +82,7 @@ erDiagram
         bool generic
         string icon_filename
         string color
+        string dark_bg_color
         int filetype
         string mimetype
         bool is_image
@@ -138,8 +139,8 @@ erDiagram
     Favorite {
         bigint id PK
         bigint user FK "to auth.User, DB_CASCADE"
-        bigint file FK "to FileIndex, nullable, DB_CASCADE"
-        bigint directory FK "to DirectoryIndex, nullable, DB_CASCADE"
+        string file_unique_sha256 "= FileIndex.unique_sha256, nullable"
+        string dir_fqpn_sha256 "= DirectoryIndex.dir_fqpn_sha256, nullable"
         datetime created "auto_now_add"
     }
 
@@ -165,7 +166,7 @@ Master directory index for the gallery filesystem. Each record represents a fold
   - Has many files — reverse accessor `FileIndex_entries` (from `FileIndex.home_directory`)
   - Is the link target for `.link`/`.alias` files — reverse accessor `Virtual_FileIndex` (from `FileIndex.virtual_directory`)
   - Has an optional cover image (`thumbnail` → `FileIndex`)
-  - Has many favorites — reverse accessor from `Favorite.directory`
+  - Has many favorites — matched by `Favorite.dir_fqpn_sha256`, with no foreign key
 - **Cache tracking**: `cache_invalidated` and `cache_lastscan` live on this model.
   They were merged here from the former `cache_watcher.fs_Cache_Tracking`, which
   was deleted in migration `cache_watcher.0014`. Neither field is indexed —
@@ -224,10 +225,14 @@ Per-user gallery preferences.
 #### Favorite (`quickbbs_favorite`)
 One row per favorited item, per user. Added in migration `quickbbs.0043`.
 - **Primary Key**: Auto-incrementing `id` (BigAutoField)
-- **Foreign keys**: `user` → Django `User`, `file` → `FileIndex` (nullable),
-  `directory` → `DirectoryIndex` (nullable) — all `DB_CASCADE`
+- **Foreign key**: `user` → Django `User` (`DB_CASCADE`)
+- **Target**: `file_unique_sha256` (= `FileIndex.unique_sha256`) or `dir_fqpn_sha256`
+  (= `DirectoryIndex.dir_fqpn_sha256`), with no foreign key. A favorite survives its
+  target's row being deleted and is listed again once the target is re-indexed. Both
+  hashes include the path, so a moved or renamed target is no longer favorited. A
+  rescan moves the favorites of an edited file to its new hash
 - **Constraints**: `favorite_exactly_one_target` (a CheckConstraint enforcing that
-  exactly one of `file`/`directory` is set), plus `unique_user_file_favorite` and
+  exactly one of the two SHA256 columns is set), plus `unique_user_file_favorite` and
   `unique_user_directory_favorite`
 - **Index**: `["user", "-created"]` — the listing order for a user's favorites page
 
@@ -306,7 +311,7 @@ Watchdog observes filesystem change
 ### Favorite
 - `(user, -created)` composite (`quickbbs_fa_user_id_456b99_idx`) — favorites listing order
 - CheckConstraint `favorite_exactly_one_target`; unique constraints on
-  `(user, file)` and `(user, directory)`
+  `(user, file_unique_sha256)` and `(user, dir_fqpn_sha256)`
 
 ### DirectoryIndex cache fields
 `cache_invalidated` and `cache_lastscan` carry no index, deliberately — see the
@@ -341,6 +346,7 @@ DirectoryIndex description above.
 - Migrations `cache_watcher.0013`/`0014` copied `fs_Cache_Tracking`'s two columns
   onto `DirectoryIndex` and then deleted that model
 - Migration `quickbbs.0043` added the `Favorite` model
+- Migration `quickbbs.0044` replaced its `file`/`directory` foreign keys with SHA256 columns
 - Migration `user_preferences.0004` added `if_font_size` and `if_text_width`
 - Cache tracking integrates with the Watchdog filesystem monitor
 - Models are designed for ASGI/async compatibility (see CLAUDE.md / `.claude/critical-runtime.md`)

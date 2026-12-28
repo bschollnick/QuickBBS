@@ -8,13 +8,15 @@ reimplementing them. A tag becomes a URL here and bytes in
 Opening a bundle parses its central directory: measured at 31.6 ms for
 a 13,000-entry game bundle against 0.00023 ms for a lookup once open.
 So an open source is cached for the worker's life and only closed when
-evicted.
+evicted, or when the bundle's file changes: a bundle rebuilt in place is
+reopened at its next lookup.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,10 +24,10 @@ from typing import IO, Any
 
 from django.conf import settings
 from django.http import HttpResponse, StreamingHttpResponse
-
 from ink_engine.discovery import mount_game
 from ink_engine.game_source import GameSource, GameSourceError, open_game_source
-from ink_engine.media_resolver import cover_image_path
+from ink_engine.media_resolver import FilesystemMediaResolver, cover_image_path, prose_styles_path
+
 from quickbbs.MonitoredCache import ThreadSafeLRUCache
 from thumbnails.engine.engine import create_thumbnails_from_bytes
 from thumbnails.models import ThumbnailFiles
@@ -55,8 +57,24 @@ class _OpenBundleCache(ThreadSafeLRUCache):
 _open_bundles = _OpenBundleCache(maxsize=MAX_OPEN_BUNDLES)
 
 
+#: Bundle path -> the (size, modification time in ns) of the file its open source read.
+_bundle_stamps: dict[str, tuple[int, int]] = {}
+
+
+def _file_stamp(bundle_path: Path) -> tuple[int, int] | None:
+    """Return the bundle file's (size, modification time in ns), or None when it cannot be read."""
+    try:
+        status = os.stat(bundle_path)
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns
+
+
 def bundle_source(bundle_path: Path) -> GameSource | None:
     """Return an open source for one bundle, opening it if needed.
+
+    An open source whose file has changed size or modification time since
+    it was opened is closed, and the bundle is opened again.
 
     Args:
         bundle_path: The bundle's real filesystem path.
@@ -67,15 +85,22 @@ def bundle_source(bundle_path: Path) -> GameSource | None:
         an exception for every caller to handle.
     """
     key = str(bundle_path)
+    stamp = _file_stamp(bundle_path)
     source = _open_bundles.get(key)
     if source is not None:
-        return source
+        if stamp == _bundle_stamps.get(key):
+            return source
+        logger.info("interactive_fiction.bundle_media: '%s' changed on disk; reopening it", bundle_path.name)
+        _open_bundles.pop(key, None)
+        source.close()
     try:
         source = open_game_source(bundle_path)
     except GameSourceError as error:
         logger.warning("interactive_fiction.bundle_media: cannot open bundle '%s': %s", bundle_path.name, error)
         return None
     _open_bundles[key] = source
+    if stamp is not None:
+        _bundle_stamps[key] = stamp
     return source
 
 
@@ -83,21 +108,29 @@ def close_all_bundles() -> None:
     """Close every open bundle. For tests and shutdown."""
     while _open_bundles:
         _open_bundles.popitem()
-    _resolvers.clear()
+    _bundle_stamps.clear()
+    _game_image_resolvers.clear()
 
 
 #: One game's resolver module, kept with its mount. Mounting per tag
 #: costs ~50 ms against ~0.1 ms once held, and a turn resolves several.
-_resolvers: dict[str, Any] = {}
+_game_image_resolvers: dict[str, Any] = {}
 
 
 def _game_resolver(bundle_path: Path):
     """Return the game's own resolver module, mounting the bundle once.
 
-    The mount is deliberately never released: the module stays imported
+    Imports and so runs the game's Python: call it only for a story whose
+    `Story.is_engine_trusted` is set.
+
+    The mount is never released: the module stays imported
     for the worker's life, so dropping the `sys.path` entry would strand
     it. A second game with the same package name is the known cost, and
-    `game_identity()` is what keeps published bundles distinct.
+    `game_identity()` is what keeps published bundles distinct. The module
+    reads the bundle through the source it is given (`bundle_source()`), so
+    a bundle rebuilt in place is read anew.
+
+    NOTE: A rebuilt bundle whose `image_resolver.py` changed runs the old module until the worker restarts.
 
     Args:
         bundle_path: The bundle holding the game.
@@ -107,16 +140,16 @@ def _game_resolver(bundle_path: Path):
         ships none.
     """
     key = str(bundle_path)
-    if key in _resolvers:
-        return _resolvers[key]
+    if key in _game_image_resolvers:
+        return _game_image_resolvers[key]
     try:
         mounted = mount_game(bundle_path)
-        resolver = __import__(f"{mounted.package}.image_resolver", fromlist=["image_resolver"])
+        game_image_resolver = __import__(f"{mounted.package}.image_resolver", fromlist=["image_resolver"])
     except (ImportError, AttributeError, ValueError) as error:
         logger.info("interactive_fiction.bundle_media: '%s' ships no image_resolver (%s); tags read literally", bundle_path.name, error)
-        resolver = None
-    _resolvers[key] = resolver
-    return resolver
+        game_image_resolver = None
+    _game_image_resolvers[key] = game_image_resolver
+    return game_image_resolver
 
 
 #: QuickBBS's own namespace for a character-creation option's image
@@ -145,17 +178,20 @@ def _resolve_new_game_image(source: GameSource, filename: str) -> str | None:
     return next((name for name in source.iter_names() if name.rsplit("/", 1)[-1] == filename), None)
 
 
-def resolve_tag_in_bundle(story_path: Path, kind: str, tag: str) -> str | None:
+def resolve_tag_in_bundle(story_path: Path, tag: str, *, is_engine_trusted: bool) -> str | None:
     """Resolve one media tag to a path inside the bundle.
 
-    The game's own `image_resolver.resolve_tag()` decides, so the rules
-    live with the game and one fix reaches both applications. A game shipping no
-    resolver answers its tags literally.
+    `ink_engine.media_resolver.FilesystemMediaResolver` decides: the
+    game's own `image_resolver.resolve_tag()` first, then the tag as a
+    path, then the tag with each fallback extension. An untrusted game's
+    `image_resolver` is never imported, so its tags are looked up as
+    paths only.
 
     Args:
         story_path: The bundle holding the game.
-        kind: "image" or "video".
         tag: The tag as the story wrote it.
+        is_engine_trusted: The story's `Story.is_engine_trusted`, which
+            permits running the game's own Python.
 
     Returns:
         The path within the bundle, or None when nothing answers it.
@@ -165,10 +201,10 @@ def resolve_tag_in_bundle(story_path: Path, kind: str, tag: str) -> str | None:
         return None
     if tag.startswith(NEW_GAME_TAG_PREFIX):
         return _resolve_new_game_image(source, tag[len(NEW_GAME_TAG_PREFIX) :])
-    resolver = _game_resolver(story_path)
-    if resolver is None:
-        return tag if source.exists(tag) else None
-    return resolver.resolve_tag(kind=kind, tag=tag, source=source, reference=lambda path: path)
+    game_image_resolver = _game_resolver(story_path) if is_engine_trusted else None
+    media_resolver = FilesystemMediaResolver(source, game_image_resolver, logger=logger, member_url=lambda path: path)
+    found = media_resolver.resolve_each([("image", tag)])[0]
+    return None if found is None else found.reference
 
 
 #: Extension -> content type for what a game ships. `mimetypes` alone
@@ -182,6 +218,7 @@ _CONTENT_TYPES = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
     ".m4v": "video/mp4",
+    ".css": "text/css",
 }
 
 #: How much of a video to send per read. A game ships videos up to ~75 MB
@@ -253,6 +290,12 @@ def cover_member(bundle_path: Path) -> str | None:
     """
     source = bundle_source(bundle_path)
     return cover_image_path(source) if source is not None else None
+
+
+def prose_styles_member(bundle_path: Path) -> str | None:
+    """Return the path of the game's own stylesheet in the bundle (its manifest's `PROSE_STYLES`, else `styles.css`), or None."""
+    source = bundle_source(bundle_path)
+    return prose_styles_path(source) if source is not None else None
 
 
 def serve_member(request, bundle_path: Path, member: str, *, ranged: bool = False):

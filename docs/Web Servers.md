@@ -1,7 +1,7 @@
 ## Running Web Servers
 
 **Date Created:** 2025-10-12  
-**Last Updated:** 2026-09-25  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-20
 
 QuickBBS supports multiple web server options for both development and production deployment. Starting with version 3.5.0, the application is fully ASGI-compatible.
@@ -39,6 +39,30 @@ export QUICKBBS_SERVER=1
 
 Without it the server still serves pages, but gallery changes made on disk are not
 noticed until the next `scan`. `manage.py runserver`/`runserver_plus` do not need it.
+
+Only one of these servers can watch the gallery at a time. A second one serves pages and
+tries to take over every 5 minutes. After 30 minutes without a watcher it logs
+`WatcherTimeout` and stops itself. `WATCHER_RETRY_INTERVAL` and `WATCHER_STARTUP_TIMEOUT`
+in `quickbbs/quickbbs_settings.py` set these times.
+
+### Default address and port
+
+`SERVER_IP` and `SERVER_PORT` in `quickbbs/quickbbs_settings.py` set the default address
+for `manage.py runserver`, `manage.py runserver_plus` and every `start_*.sh` server script.
+An address on the command line replaces them, as a port or as `address:port`:
+
+```bash
+python manage.py runserver                  # SERVER_IP:SERVER_PORT
+python manage.py runserver 127.0.0.1:9000
+./start_granian_http2.sh                    # SERVER_IP:SERVER_PORT
+./start_granian_http2.sh 9000               # SERVER_IP, port 9000
+```
+
+`runserver_plus` given only a port binds to `127.0.0.1`, which django-extensions fixes in
+its own code; give it `address:port` to accept other machines.
+
+`granian`, `gunicorn`, `hypercorn` and `uvicorn` run by hand do not read these settings;
+give them an address, as the commands below do.
 
 ### Django Development Server (Development Only)
 

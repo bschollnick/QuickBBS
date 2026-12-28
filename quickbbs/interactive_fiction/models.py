@@ -113,11 +113,8 @@ class Story(models.Model):
     # written into InkRuntimeState.globals before the story's first
     # continue_story() call, never stored on this row itself.
     game_new_game_fields = models.JSONField(default=list, blank=True)
-    # Set by ingestion when a game folder's manifest is missing or its
-    # MAIN_STORY_FILE doesn't match a real .inkj present. Blank means
-    # "ingested cleanly" (the normal case for every non-game-folder story
-    # too).
-    game_ingestion_error = models.CharField(max_length=1024, blank=True, default="")
+    # Why ingestion refused the game, in full; blank when it ingested cleanly.
+    game_ingestion_error = models.TextField(blank=True, default="")
     # The bundle's own three integrity hashes, recorded at ingestion and
     # re-checked on every later scan. A difference is tampering UNLESS
     # game_version also changed, which marks a new release (see

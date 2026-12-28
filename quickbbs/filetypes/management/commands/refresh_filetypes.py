@@ -1,3 +1,5 @@
+"""Management command that seeds the filetypes table."""
+
 import pathlib
 import sys
 from mimetypes import guess_type
@@ -18,8 +20,8 @@ class Command(BaseCommand):
         """Upsert one filetypes row per extension defined in settings.
 
         Builds entries from the settings lists (MOVIE_FILE_TYPES,
-        GRAPHIC_FILE_TYPES, AUDIO/ARCHIVE/HTML/TEXT/MARKDOWN/LINK lists,
-        plus special .link/.pdf/.epub/.dir/.none entries) and applies each
+        GRAPHIC_FILE_TYPES, AUDIO/ARCHIVE/HTML/TEXT/MARKDOWN/LINK/PDF/BOOK
+        lists, plus special .link/.inkj/.ink/.dir/.none entries) and applies each
         via update_or_create keyed on fileext. Fields not present in an
         entry's defaults are left untouched on existing rows.
         """
@@ -36,6 +38,7 @@ class Command(BaseCommand):
                         "generic": False,
                         "icon_filename": "MovieIcon100.jpg",
                         "color": "CCCCCC",
+                        "dark_bg_color": "2E2E2E",
                         "filetype": settings.FTYPES["movie"],
                         "is_movie": True,
                         "mimetype": mimetype,
@@ -53,6 +56,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "MovieIcon100.jpg",
                         "color": "CCCCCC",
+                        "dark_bg_color": "2E2E2E",
                         "filetype": settings.FTYPES["audio"],
                         "is_audio": True,
                         "mimetype": guess_type(f"test.{ext}")[0],
@@ -70,6 +74,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "1431973824_compressed.png",
                         "color": "b2dece",
+                        "dark_bg_color": "004A38",
                         "filetype": settings.FTYPES["archive"],
                         "is_archive": True,
                         "mimetype": guess_type(f"test.{ext}")[0],
@@ -87,6 +92,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "1431973779_html.png",
                         "color": "fef7df",
+                        "dark_bg_color": "443600",
                         "filetype": settings.FTYPES["html"],
                         "is_html": True,
                         "is_text": False,
@@ -104,6 +110,7 @@ class Command(BaseCommand):
                     "defaults": {
                         "generic": False,
                         "color": "FAEBF4",
+                        "dark_bg_color": "4A253E",
                         "filetype": settings.FTYPES["image"],
                         "is_image": True,
                         "mimetype": guess_type(f"test.{ext}")[0],
@@ -120,6 +127,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "1431973815_text.PNG",
                         "color": "FAEBF4",
+                        "dark_bg_color": "4A253E",
                         "filetype": settings.FTYPES["image"],
                         "is_text": True,
                         "mimetype": guess_type(f"test.{ext}")[0],
@@ -137,6 +145,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "1431973815_text.PNG",
                         "color": "FAEBF4",
+                        "dark_bg_color": "4A253E",
                         "filetype": settings.FTYPES["image"],
                         "is_markdown": True,
                         "is_text": False,
@@ -155,11 +164,45 @@ class Command(BaseCommand):
                         "generic": False,
                         "icon_filename": "redirecting-link.png",
                         "color": "FDEDB1",
+                        "dark_bg_color": "544500",
                         "filetype": settings.FTYPES["link"],
                         "is_link": True,
                         "is_image": True,
                         "mimetype": guess_type(f"test.{ext}")[0],
                         "thumbnail": pathlib.Path(settings.ICONS_PATH, "redirecting-link.PNG").read_bytes(),
+                    },
+                }
+            )
+
+        # PDF file types
+        for ext in settings.PDF_FILE_TYPES:
+            filetype_entries.append(
+                {
+                    "fileext": ext,
+                    "defaults": {
+                        "generic": False,
+                        "color": "FDEDB1",
+                        "dark_bg_color": "544500",
+                        "filetype": settings.FTYPES["image"],
+                        "is_pdf": True,
+                        "mimetype": guess_type(f"test{ext}")[0],
+                    },
+                }
+            )
+
+        # Book file types
+        for ext in settings.BOOK_FILE_TYPES:
+            filetype_entries.append(
+                {
+                    "fileext": ext,
+                    "defaults": {
+                        "generic": True,
+                        "icon_filename": "epub-logo.gif",
+                        "color": "FDEDB1",
+                        "dark_bg_color": "544500",
+                        "filetype": settings.FTYPES["epub"],
+                        "mimetype": guess_type(f"test{ext}")[0],
+                        "thumbnail": pathlib.Path(settings.ICONS_PATH, "epub-logo.gif").read_bytes(),
                     },
                 }
             )
@@ -173,31 +216,11 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "redirecting-link.png",
                         "color": "FDEDB1",
+                        "dark_bg_color": "544500",
                         "filetype": settings.FTYPES["link"],
                         "is_link": True,
                         "mimetype": guess_type("test.url")[0],
                         "thumbnail": pathlib.Path(settings.ICONS_PATH, "redirecting-link.PNG").read_bytes(),
-                    },
-                },
-                {
-                    "fileext": ".pdf",
-                    "defaults": {
-                        "generic": False,
-                        "color": "FDEDB1",
-                        "filetype": settings.FTYPES["image"],
-                        "is_pdf": True,
-                        "mimetype": guess_type("test.pdf")[0],
-                    },
-                },
-                {
-                    "fileext": ".epub",
-                    "defaults": {
-                        "generic": True,
-                        "icon_filename": "epub-logo.gif",
-                        "color": "FDEDB1",
-                        "filetype": settings.FTYPES["epub"],
-                        "mimetype": guess_type("test.epub")[0],
-                        "thumbnail": pathlib.Path(settings.ICONS_PATH, "epub-logo.gif").read_bytes(),
                     },
                 },
                 {
@@ -213,6 +236,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "pen-inkwell-icon.png",
                         "color": "FDEDB1",
+                        "dark_bg_color": "544500",
                         "filetype": settings.FTYPES["interactive_fiction"],
                         "mimetype": "application/json",
                         "thumbnail": pathlib.Path(settings.ICONS_PATH, "pen-inkwell-icon.png").read_bytes(),
@@ -230,6 +254,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "pen-inkwell-icon.png",
                         "color": "FDEDB1",
+                        "dark_bg_color": "544500",
                         "filetype": settings.FTYPES["text"],
                         "is_text": True,
                         "mimetype": "text/plain",
@@ -241,6 +266,7 @@ class Command(BaseCommand):
                     "defaults": {
                         "generic": False,
                         "color": "DAEFF5",
+                        "dark_bg_color": "003D4B",
                         "icon_filename": "1431973840_folder.png",
                         "filetype": settings.FTYPES["dir"],
                         "is_dir": True,
@@ -253,6 +279,7 @@ class Command(BaseCommand):
                         "generic": True,
                         "icon_filename": "1431973807_fileicon_bg.png",
                         "color": "FFFFFF",
+                        "dark_bg_color": "2E2E2E",
                         "filetype": settings.FTYPES["unknown"],
                         "thumbnail": pathlib.Path(settings.ICONS_PATH, "1431973807_fileicon_bg.png").read_bytes(),
                     },

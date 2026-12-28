@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-09-09  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-27  
 **Last Reviewed:** 2026-09-20
 
 **See also:** [`interactive_fiction_implementation_guide.md`](interactive_fiction_implementation_guide.md)
@@ -146,9 +146,9 @@ everything since the last explicit save.
 
 ### 1.6 Access control is designed fresh, not retrofitted onto placeholders
 
-QuickBBS has two existing model stubs that gesture at a permissions system —
-`Owners` and `Favorites` — but neither has any sharing logic implemented; they are
-unused placeholders, not a working foundation. There was nothing usable to extend.
+QuickBBS has one existing model stub that gestures at a permissions system, `Owners`,
+but it has no sharing logic implemented; it is an unused placeholder, not a working
+foundation. There was nothing usable to extend.
 
 - **The rule.** `interactive_fiction` defines its own owner/public/specific-user
   access model, scoped to this app, rather than building out or routing through the
@@ -160,38 +160,29 @@ unused placeholders, not a working foundation. There was nothing usable to exten
 
 ### 1.7 Leverage the gallery's existing infrastructure rather than inventing a parallel one
 
-A story is itself a gallery-visible thing — a game's compiled `.inkj` file, and any
-image or video it references, already has an entry in the gallery like any other
-scanned file. It follows that a story's assets should draw on infrastructure the
-gallery already has (the `FileIndex`/`DirectoryIndex` tables, the thumbnail
-decode/verify/resize pipeline, blob serving through the existing streaming path)
-rather than the app inventing a second, parallel mechanism for what is structurally
-the same problem QuickBBS already solved once.
+The application uses the gallery's own infrastructure wherever the two have the same
+problem: the thumbnail pipeline and its `ThumbnailFiles` table, the `Albums/` tree, and
+the cache classes. A game's media is the exception. A game ships as one `.zip` bundle,
+and its images and video are read from inside that file.
 
-- **The rule.** A story never stores its own copy of image or video bytes. A story
-  image is a mapping row (`StoryImage`) pointing at a real, already-scanned
-  `FileIndex` row — the same file the gallery's own browsing views would show for that
-  path — not a second copy of the content.
-- **Consequence: this design point was reached by building the alternative first and
-  proving it unnecessary, not by reasoning it out in advance.** An earlier iteration
-  gave `interactive_fiction` its own content-addressed blob table (mirroring
-  `ThumbnailFiles`'s field layout) so story images could be evaluated end-to-end without
-  waiting on the rest of the gallery's ingestion path to be ready. Once that path was
-  proven — a story's images are ordinary files under `Albums/`, scanned and tracked by
-  the gallery exactly like everything else — the blob table was redundant with what
-  `FileIndex` already provided, and was removed rather than kept alongside it.
-- **Consequence: story content is anchored to tracked gallery files, not floating
-  copies.** A story's main compiled file, and every image/video it references, has to
-  already be a scanned `FileIndex` row before a `Story` can reference it — ingestion
-  fails loudly, naming the missing file, rather than accepting an untracked path.
+- **The rule.** A story's images and video are never copied out of its bundle. The server
+  resolves an Ink tag to a file inside the bundle and streams it from there. The database
+  holds no table of story images.
+- **Consequence: a game installs as one file.** Its media needs no gallery scan and no
+  linking step, and a tag cannot point at a file outside the game.
+- **Consequence: a bundle is verified as a whole.** Ingestion checks the bundle against
+  the hashes recorded inside it, and refuses one whose contents changed while its
+  `GAME_VERSION` did not.
+- **Consequence: the cover is the one image stored in the database.** A library page shows
+  many covers at once, so ingestion thumbnails each cover into a `ThumbnailFiles` row and
+  the page is drawn without opening any bundle.
 
 ### 1.8 A story's engine-level logic runs as trusted Python only on explicit, per-story authorization
 
 Ink's `EXTERNAL` declarations let a story call out to functions the application provides.
-QuickBBS can bind real Python behind an `EXTERNAL` call — but a game folder lives in
-the same `Albums/` tree as any other user-suppliable gallery content, and a game
-folder's own manifest is data an uploader controls, not a decision an administrator
-has made.
+QuickBBS can bind real Python behind an `EXTERNAL` call — but a game bundle lives in
+the same `Albums/` tree as any other user-suppliable gallery content, and a bundle's
+manifest is data its author controls, not a decision an administrator has made.
 
 - **The rule.** Real Python code — whether the generic reusable plugins under
   `engine_plugins/`, or a game's own extension module living in its own folder — is
@@ -325,18 +316,16 @@ fiction games inside the gallery. It owns:
   `user_can_access()`) — QuickBBS has no working precedent for this to extend (Section 1.6).
 - **Player progress**, split between an always-current auto-saved state
   (`CurrentGame`) and explicit, player-controlled save slots (`SaveState`) (Section 1.5).
-- **Story images and video**, referenced by custom Ink tags and resolved to the
-  gallery's own tracked `FileIndex` rows (Section 1.7).
+- **Story images and video**, referenced by custom Ink tags and resolved to
+  files inside the game's bundle (Section 1.7).
 - **A discoverable plugin/trust system** (`engine_api.py`, `engine_services.py`
   here; the generic plugins themselves in `ink_engine`) — reusable
   engine-level building blocks a trusted story can extend with its own
   game-specific logic (Section 1.8, Section 1.9).
 
 A game becomes playable one of two ways: an author uploads its compiled JSON through
-a form, or its game folder — a directory under `Albums/interactive_fiction/`
-containing a manifest and a compiled `.inkj` file — is scanned by the gallery's
-existing scan infrastructure the same way any other gallery content is, or picked up
-live the first time its directory is browsed.
+a form, or its `.zip` bundle is placed under `Albums/interactive_fiction/` and
+`manage.py scan_if_stories` ingests it.
 
 ---
 
@@ -349,11 +338,11 @@ Author's machine (offline)
         ▼
   story.ink.json  ──────────────┐
                                  │
-                                 │  (A) upload form         (B) game folder under
+                                 │  (A) upload form         (B) game bundle under
                                  │      can_upload_story()      Albums/interactive_fiction/
-                                 │      gated                   __init__.py + .inkj
+                                 │      gated                   one .zip per game
                                  ▼                                       │
-                    story_views.upload()                  scan_if_stories / live scan
+                    story_views.upload()                  manage.py scan_if_stories
                     validate_story_upload()                 ingestion.ingest_stories()
                                  │                           ingestion.verify_stories()
                                  └──────────────┬────────────────────────┘
@@ -410,8 +399,7 @@ system (`engine_api.py` and `engine_services.py` here, over `ink_engine`'s own
 plugins) lets a game extend
 the interpreter with real Python for scheduling, location tracking, character
 occupancy, and skill checks, each a generic base a trusted game's own extension module
-can wrap. Story images and video are anchored to the gallery's own `FileIndex` rows,
-never a separate copy.
+can wrap. Story images and video are read from the game's bundle, with no separate copy.
 
 Not yet built: **save-compatibility repair.** A saved game can outlive the story it
 was saved against (an author re-uploads a revised version, or a scanner-ingested file
@@ -454,17 +442,14 @@ companion implementation guide for exact status and the build order for what's l
   request. Upload is gated to a single shared predicate
   (`quickbbs.common.can_upload_story`), deliberately kept as one seam so it can be
   loosened later without touching view logic.
-- **A game folder's manifest is parsed, never executed, until trust is granted.**
-  `ingestion.py` reads a game folder's `__init__.py` manifest via `ast.literal_eval`
-  on its top-level assignments, specifically because that file lives in the same
-  untrusted `Albums/` tree as any other user-suppliable content and must be readable
-  before any `Story` row exists to grant it trust. Only once `Story.is_engine_trusted`
-  is set does the game folder's own Python modules ever actually get imported and run
-  (Section 1.7).
-- **Story images and video, once linked, are a stored-content surface, not a trusted
-  one.** They are served back to other users under the site's own origin through the
-  gallery's existing serving path, subject to the same content-type and serving
-  precautions QuickBBS already applies to any user-supplied binary content.
+- **A game's manifest is data.** `manifest.yaml` is YAML, so ingestion reads it without
+  running any of the game's code. A game's Python, both its plugin modules and its
+  `image_resolver.py`, is imported only once `Story.is_engine_trusted` is set
+  (Section 1.8). An untrusted game's image tags are looked up as file paths.
+- **Story images and video are untrusted content.** They are sent to other users from the
+  site's own origin. Each response carries `X-Content-Type-Options: nosniff` and a content
+  type from a fixed list, or `application/octet-stream` for a file type not on it. SVG,
+  which can carry scripts, is not on the list.
 
 ---
 
@@ -485,10 +470,10 @@ interactive_fiction/                  # THIS repo's Django app. The Ink
     engine_services.py      # bindings_for() — the single call site that branches
                              # on Story.is_engine_trusted to assemble a story's
                              # real EXTERNAL bindings
-    ingestion.py            # Game-folder discovery, manifest parsing, and
-                             # Story creation/drift-verification, anchored to
-                             # the gallery's own DirectoryIndex/FileIndex
-    images.py                # Resolves an image/video tag to a real FileIndex row
+    ingestion.py            # Bundle discovery, integrity checks, manifest
+                             # reading, and Story creation and refresh
+    images.py                # Turns image/video tags into URLs; finds a
+                             # story's own file in the gallery
     bundle_media.py           # media served out of a bundled game
     game_saves_database.py     # the database-backed game-saves store
     story_markup.py             # story text to HTML
@@ -496,9 +481,12 @@ interactive_fiction/                  # THIS repo's Django app. The Ink
     views.py                  # library(), play(), play_submit(), play_undo(),
                                # play_restart(), character_creation(...),
                                # preferences(), and the shared engine-state
-                               # plumbing story_views.py/save_views.py import
+                               # plumbing save_views.py/panel_views.py import
     story_views.py              # story_image()/story_video()/story_cover(),
-                                 # upload(), edit(), and upload/edit validation
+                                 # upload(), edit()
+    story_access.py              # get_accessible_story(): lookup and access check
+    story_creation.py             # compiled-JSON validation and Story creation,
+                                   # shared by upload() and ingestion
     save_views.py                # saves(), saves_save()/saves_load(),
                                   # saves_export()/saves_import()
     panel_views.py                # the game-panel command API
@@ -516,7 +504,7 @@ interactive_fiction/                  # THIS repo's Django app. The Ink
                                       # own test suite lives in ink_engine.
         test_engine_api.py             # plugin discovery
         test_engine_trust_gate.py       # the trust gate
-        test_ingestion.py                # game-folder ingestion and drift
+        test_ingestion.py                # manifest reading and drift
         test_bundle_*.py                  # bundled-game ingestion, integrity,
                                            # media, serving
         test_character_creation.py         # initial-globals seeding
@@ -534,7 +522,10 @@ The game half lives outside the app entirely, in the gallery tree:
 
 ```
 Albums/interactive_fiction/<game>/
-    __init__.py           # the manifest: GAME_TITLE, REQUIRED_PLUGINS,
+    <game>.zip            # the bundle QuickBBS ingests, built from the rest
+    __init__.py           # makes the folder a Python package; needed when the
+                           # game ships Python
+    manifest.yaml         # the manifest: GAME_TITLE, REQUIRED_PLUGINS,
                            # MAIN_STORY_FILE, NEW_GAME_FIELDS, ...
     <story>.inkj           # the compiled story the engine actually runs
     *.ink                   # the story source
@@ -543,7 +534,8 @@ Albums/interactive_fiction/<game>/
                               # scheduling.py: the real names, numbers and
                               # rules, plus the EXTERNAL bindings and the
                               # Plugin that registers them
-    image_mapping.py           # game data, read AST-only by image_linking
+    image_resolver.py          # optional: resolve_tag(), for tags that are
+                                # not file paths
     tests/                      # THIS GAME's tests -- content assertions,
         conftest.py              # binding behaviour, schedule fidelity.
         <game>_test_utils.py      # Never in interactive_fiction/tests/.

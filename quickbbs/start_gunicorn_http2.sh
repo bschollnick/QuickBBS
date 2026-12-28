@@ -16,7 +16,7 @@
 # - Production-grade stability
 #
 # Usage:
-#   ./start_gunicorn_http2.sh
+#   ./start_gunicorn_http2.sh [port | address:port]
 #
 # Requirements:
 #   - gunicorn (needs to be installed via poetry)
@@ -29,8 +29,10 @@
 # Change to the quickbbs directory (where manage.py is)
 cd "$(dirname "$0")"
 
+# Server address: SERVER_IP and SERVER_PORT, or the address given to this script
+source ./server_address.sh
+
 # Server configuration
-BIND_ADDRESS="0.0.0.0:8888"
 WORKERS="4"  # Adjust based on CPU cores (2-4 * num_cores)
 WORKER_CLASS="uvicorn.workers.UvicornWorker"
 TIMEOUT="120"  # Worker timeout in seconds (important for long downloads)

@@ -1,4 +1,32 @@
 <!-- Play content partial: transcript + story text + choices for the current turn. -->
+{#- A turn's sections (if_session.turn_sections): a stacked section draws its cells in order; a table draws each
+    row as a grid with the section's columns, so a short row leaves its remaining cells empty. -#}
+{% macro turn_cell(cell) -%}
+{#- A paragraph's class and portrait come from its line's `# class:` and `# portrait:` tags; the game's stylesheet styles `.line-<class>`.
+    A paragraph with an `option` (`# option:`, only in the current turn) is a radio button of the choices form, named after its variable. -#}
+{% if cell.kind == "text" %}{% for paragraph in cell.paragraphs %}<p{% if paragraph.class %} class="line-{{ paragraph.class }}"{% endif %}>{% if paragraph.portrait_url %}<img class="turn-portrait" src="{{ paragraph.portrait_url }}" alt="">{% endif %}{% if paragraph.option %}<label class="if-turn-option"><input type="radio" form="if-choices-form" name="{{ paragraph.option.variable }}" value="{{ paragraph.option.value }}"{% if paragraph.option.checked %} checked{% endif %}> {{ paragraph.text|story_html }}</label>{% else %}{{ paragraph.text|story_html }}{% endif %}</p>{% endfor %}
+{%- elif cell.url and cell.kind == "video" %}{# The original plays a video muted, on its own and looping (gameimages.js:283). #}<video class="if-story-image" src="{{ cell.url }}" autoplay muted loop playsinline></video>
+{%- elif cell.url %}<img class="if-story-image" src="{{ cell.url }}" alt="">
+{%- endif %}
+{%- endmacro %}
+{% macro turn_sections(sections) -%}
+{% for section in sections %}
+{% if section.table %}
+<div class="if-turn-table" style="--if-columns: {% if section.widths %}{{ section.widths|join(' ') }}{% else %}repeat({{ section.columns }}, minmax(0, 1fr)){% endif %}">
+    {% for row in section.rows %}
+    <div class="if-turn-row">
+        {% for cell in row %}<div class="if-turn-cell"{% if cell.span > 1 %} style="--if-span: {{ cell.span }}"{% endif %}>{{ turn_cell(cell) }}</div>{% endfor %}
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+{% for row in section.rows %}{% for cell in row %}{{ turn_cell(cell) }}{% endfor %}{% endfor %}
+{% endif %}
+{% endfor %}
+{%- endmacro %}
+{% set story_sections = panel_slots|default([])|selectattr('region', 'equalto', 'story')|list %}
+{#- A choice tagged `# link:` is taken from its words in the turn's text (story_markup.story_html), so it leaves the list. -#}
+{% set listed_choices = choices|default([])|rejectattr('link')|list %}
 <div id="if-play-content"{% if oob %} hx-swap-oob="true"{% endif %}>
     {% if transcript and transcript|length > 1 %}
     <nav class="panel if-story-transcript-panel">
@@ -7,9 +35,7 @@
             {% for entry in transcript[:-1] %}
             {% if not loop.first %}<hr class="if-transcript-turn-divider">{% endif %}
             {% if entry.chosen_label %}<p class="if-transcript-choice"><em>&gt; {{ entry.chosen_label|story_html }}</em></p>{% endif %}
-            {% for paragraph in entry.text.split('\n') %}
-            {% if paragraph %}<p>{{ paragraph|story_html }}</p>{% endif %}
-            {% endfor %}
+            {{ turn_sections(entry.sections) }}
             {% endfor %}
         </div>
     </nav>
@@ -19,17 +45,8 @@
     {% endif %}
 
     <div id="if-current-turn" class="if-current-turn-fade">
-    {% if image_urls %}
-    <div class="if-story-images">
-        {% for url in image_urls %}
-        <img class="if-story-image" src="{{ url }}" alt="">
-        {% endfor %}
-    </div>
-    {% endif %}
     <div class="if-story-text content">
-        {% for paragraph in text.split('\n') %}
-        {% if paragraph %}<p>{{ paragraph|story_html }}</p>{% endif %}
-        {% endfor %}
+        {{ turn_sections(sections) }}
     </div>
     </div>
 
@@ -40,13 +57,16 @@
             <a class="button" href="/if/">Back to library</a>
         </div>
     </div>
-    {% elif choices %}
-    <article class="message is-link if-choices-message if-current-turn-fade">
+    {% elif choices or story_sections %}
+    <div class="{% if story_sections %}if-story-with-map{% endif %}">
+    <div class="if-story-choices-column">
+    <article class="message is-link if-choices-message if-current-turn-fade"{% if not listed_choices %} hidden{% endif %}>
         <div class="message-header">
             <p>Your Choices</p>
         </div>
         <div class="message-body">
-            <form hx-post="/if/{{ story.slug }}/play/"
+            <form id="if-choices-form"
+                  hx-post="/if/{{ story.slug }}/play/"
                   hx-target="#if-play-content"
                   hx-swap="outerHTML"
                   hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
@@ -59,14 +79,25 @@
                        A choice carries its own pictures when the story
                        tagged it (standard Ink choice tags), which is how a
                        game asks the player to pick by appearance. #}
-                    {% for choice in choices %}
+                    {% for choice in listed_choices %}
                     <button type="submit" name="choice" value="{{ choice.index }}" class="button is-link if-choice-button{% if choice.image_urls %} has-image{% endif %}" data-choice-key="{{ loop.index }}">{% for url in choice.image_urls %}<img class="if-choice-image" src="{{ url }}" alt="">{% endfor %}{{ choice.text|story_html }} <span class="if-choice-key tag is-light">{{ loop.index }}</span></button>
+                    {% endfor %}
+                    {% for choice in choices if choice.link %}
+                    <button type="submit" name="choice" value="{{ choice.index }}" data-link="{{ choice.link }}" hidden></button>
                     {% endfor %}
                 </div>
             </form>
         </div>
     </article>
-    {% else %}
+    {% for section in story_sections if section.layout != 'map' %}
+    {% include 'interactive_fiction/play_panel_section.jinja' %}
+    {% endfor %}
+    </div>
+    {% for section in story_sections if section.layout == 'map' %}
+    <div class="if-story-map">{% include 'interactive_fiction/play_panel_map.jinja' %}</div>
+    {% endfor %}
+    </div>
+    {% elif stalled %}
     <div class="if-story-stalled notification">
         <p>This story has no more choices to offer right now.</p>
     </div>
@@ -97,6 +128,23 @@
             if (button) button.click();
         }
         document.addEventListener("keydown", onKeydown);
+
+        // Words of the turn's text marked as a link take the choice that
+        // carries the same `# link:` id; with no such choice offered they
+        // stay plain text.
+        content.querySelectorAll("#if-current-turn .if-inline-choice").forEach(function (words) {
+            var button = content.querySelector('.if-choices button[data-link="' + words.dataset.link + '"]');
+            if (!button) return;
+            words.classList.add("is-active");
+            words.setAttribute("role", "button");
+            words.tabIndex = 0;
+            words.addEventListener("click", function () { button.click(); });
+            words.addEventListener("keydown", function (event) {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                button.click();
+            });
+        });
 
         // Jump straight to the current turn on load/swap — the transcript
         // above it can run to hundreds of past turns (MAX_TRANSCRIPT_TURNS),

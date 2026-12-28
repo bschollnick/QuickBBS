@@ -18,24 +18,45 @@ model-level test modules.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import os
+import re
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import cast
 
 import pytest
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.db import connection
 from django.http import HttpResponse
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from PIL import Image
 
+from filetypes.models import filetypes
+from frontend.managers import build_context_info
+from frontend.report_views import duplicate_files_report
 from frontend.utilities import breadcrumbs_cache, webpaths_cache
-from quickbbs.cache_registry import layout_manager_cache
-from quickbbs.directoryindex import update_database_from_disk
-from quickbbs.fileindex import FileIndex
-from quickbbs.models import DirectoryIndex
+from frontend.views import (
+    _get_paginated_search_results,
+    download_file,
+    htmx_view_item,
+    search_viewresults,
+    view_gallery,
+)
+from quickbbs.cache_registry import layout_manager_cache, resolve_monitored_caches
+from quickbbs.directoryindex import (
+    drop_outdated_caches_for_sha,
+    update_database_from_disk,
+)
+from quickbbs.fileindex import FileIndex, clear_fileindex_caches
+from quickbbs.models import DirectoryIndex, Favorite
 from quickbbs.tests.albums_root import AlbumsRootMixin
+from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.web
 
@@ -109,10 +130,11 @@ class SecureClientMixin:
 
 
 def _clear_view_caches() -> None:
-    """Clear the layout, webpath and breadcrumb caches, which are keyed on paths under ALBUMS_PATH."""
+    """Clear the caches that would carry one test's paths or file records into the next."""
     layout_manager_cache.clear()
     webpaths_cache.clear()
     breadcrumbs_cache.clear()
+    clear_fileindex_caches()
 
 
 class ViewSmokeTestBase(AlbumsRootMixin, SecureClientMixin, TestCase):
@@ -221,6 +243,102 @@ class TestGalleryDirectoryRaceCondition(AlbumsRootMixin, SecureClientMixin, Test
         assert response.status_code == 404
 
 
+@contextmanager
+def other_server_process() -> Iterator[None]:
+    """Run the block as another server process would: afterwards this process's caches hold what they held before."""
+    caches = [cache for _, cache in resolve_monitored_caches() if not isinstance(cache, Exception)]
+    before = [[(key, copy.deepcopy(value)) for key, value in cache.items()] for cache in caches]
+    yield
+    for cache, items in zip(caches, before, strict=True):
+        cache.clear()
+        for key, value in items:
+            cache[key] = value
+
+
+class TestChangesFromAnotherServerProcess(ViewSmokeTestBase):
+    """A page shows changes that another server process recorded in the database."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.subalbum = os.path.join(self.albums_dir, "subalbum")
+        os.makedirs(self.subalbum)
+        self.add_image(self.albums_dir, "second.jpg", 10)
+        DirectoryIndex.invalidate_caches([self.dir_obj])
+        # The second view builds this process's caches from the finished scan.
+        for path in ("/albums/", "/albums/subalbum/", "/albums/", "/albums/subalbum/"):
+            assert self.get(path).status_code == 200
+
+    @staticmethod
+    def add_image(directory: str, name: str, shade: int) -> None:
+        """Write a small image that differs from the others by its shade."""
+        Image.new("RGB", (32, 32), (shade, shade, shade)).save(os.path.join(directory, name))
+
+    @staticmethod
+    def rescan(path: str) -> None:
+        """Invalidate and rescan one directory."""
+        _, directory = DirectoryIndex.search_for_directory(path)
+        assert directory is not None
+        DirectoryIndex.invalidate_caches([directory])
+        directory.refresh_from_db()
+        update_database_from_disk(directory)
+
+    def test_gallery_rescans_a_directory_invalidated_elsewhere(self) -> None:
+        """The watcher runs in one process; the others must notice the flag it sets."""
+        self.add_image(self.albums_dir, "third.jpg", 20)
+        with other_server_process():
+            DirectoryIndex.invalidate_caches([self.dir_obj])
+        assert b"third" in self.get("/albums/").content.lower()
+
+    def test_gallery_shows_a_rescan_finished_elsewhere(self) -> None:
+        """The flag is already cleared when this process looks; the scan time shows the change."""
+        self.add_image(self.albums_dir, "third.jpg", 20)
+        with other_server_process():
+            self.rescan(self.albums_dir)
+        assert b"third" in self.get("/albums/").content.lower()
+
+    def test_item_page_counts_files_added_elsewhere(self) -> None:
+        """Item pages move through the directory's cached file list."""
+        unique_sha256 = self.file_obj.unique_sha256
+        assert unique_sha256 is not None
+        context = build_context_info(unique_sha256)
+        assert isinstance(context, dict)
+        assert context["pagecount"] == 2
+        self.add_image(self.albums_dir, "third.jpg", 20)
+        with other_server_process():
+            self.rescan(self.albums_dir)
+        context = build_context_info(unique_sha256)
+        assert isinstance(context, dict)
+        assert context["pagecount"] == 3
+
+    def test_directory_card_counts_files_added_elsewhere(self) -> None:
+        """A directory card reads the subdirectory's cached file count."""
+        _, subalbum = DirectoryIndex.search_for_directory(self.subalbum)
+        assert subalbum is not None
+        assert subalbum.get_file_counts() == 0
+        self.add_image(self.subalbum, "inside.jpg", 30)
+        with other_server_process():
+            self.rescan(self.subalbum)
+        self.get("/albums/")
+        assert subalbum.get_file_counts() == 1
+
+    def test_next_link_shows_a_sibling_added_elsewhere(self) -> None:
+        """The previous and next links come from the parent's cached list."""
+        assert b"zzz" not in self.get("/albums/subalbum/").content.lower()
+        os.makedirs(os.path.join(self.albums_dir, "zzz_album"))
+        with other_server_process():
+            self.rescan(self.albums_dir)
+        assert b"zzz" in self.get("/albums/subalbum/").content.lower()
+
+    def test_unchanged_directory_keeps_its_caches(self) -> None:
+        """The check costs one query and leaves current data in place."""
+        layouts = set(layout_manager_cache.keys())
+        assert layouts
+        with CaptureQueriesContext(connection) as captured:
+            drop_outdated_caches_for_sha(self.dir_obj.dir_fqpn_sha256 or "")
+        assert len(captured) == 1
+        assert set(layout_manager_cache.keys()) == layouts
+
+
 class TestDownloadFile(ViewSmokeTestBase):
     """download_file via /download_file/?usha=..."""
 
@@ -284,6 +402,108 @@ class TestSearchView(ViewSmokeTestBase):
         """A search with no hits still renders (empty results, not an error)."""
         response = self.get("/search/?searchtext=zzz_no_such_file")
         assert response.status_code == 200
+
+    def test_results_are_shown_in_sort_order(self):
+        """Directories, then files, are each listed by name or by date, as ?sort= asks."""
+        for position, name in enumerate(("delta", "alpha", "echo", "bravo", "charlie")):
+            directory_path = os.path.join(self.albums_dir, f"order_{name}")
+            file_path = os.path.join(self.albums_dir, f"order_{name}.txt")
+            os.makedirs(directory_path)
+            with open(file_path, "w", encoding="utf-8") as text_file:
+                text_file.write(name)
+            for path in (directory_path, file_path):
+                os.utime(path, (1_000_000 + position, 1_000_000 + position))
+        self.dir_obj.invalidate_cache()
+        self.dir_obj.refresh_from_db()
+        update_database_from_disk(self.dir_obj)
+
+        by_name = ["alpha", "bravo", "charlie", "delta", "echo"]
+        by_date = ["delta", "alpha", "echo", "bravo", "charlie"]
+        for sort, expected in ((0, by_name), (1, by_date)):
+            with self.subTest(sort=sort):
+                page = self.get(f"/search/?searchtext=order&sort={sort}").content.decode().lower()
+                shown = re.findall(r'alt="order_(\w+)(\.txt)?"', page)
+                assert shown == [(name, "") for name in expected] + [(name, ".txt") for name in expected]
+
+
+class TestSearchResultLimit(ViewSmokeTestBase):
+    """MAX_SEARCH_RESULTS limits the results of one search."""
+
+    def setUp(self) -> None:
+        """Add three directories and five files whose names contain "limitcase"."""
+        super().setUp()
+        for number in range(3):
+            path = os.path.join(self.albums_dir, f"limitcase_dir{number}")
+            os.makedirs(path)
+            DirectoryIndex.add_directory(path)
+        for number in range(5):
+            image = Image.new("RGB", (8, 8), (number, 0, 0))
+            image.save(os.path.join(self.albums_dir, f"limitcase{number}.jpg"), format="JPEG")
+            image.close()
+        self.dir_obj.invalidate_cache()
+        update_database_from_disk(self.dir_obj)
+
+    def _all_pages(self, items_per_page: int) -> tuple[int, int, int]:
+        """Return (directories, files, reported total) summed over every page."""
+        dirs: list[str] = []
+        files: list[str] = []
+        _, _, total = _get_paginated_search_results("limitcase", 0, 1, items_per_page)
+        for page in range(1, -(-total // items_per_page) + 1):
+            page_dirs, page_files, _ = _get_paginated_search_results("limitcase", 0, page, items_per_page)
+            dirs += page_dirs
+            files += page_files
+        return len(set(dirs)), len(set(files)), total
+
+    def test_limit_above_matches_returns_everything(self) -> None:
+        """A limit larger than the match count changes nothing."""
+        with override_settings(MAX_SEARCH_RESULTS=100):
+            assert self._all_pages(items_per_page=3) == (3, 5, 8)
+
+    def test_limit_cuts_files_after_directories(self) -> None:
+        """Directories fill the limit first; the last page stops at the limit."""
+        with override_settings(MAX_SEARCH_RESULTS=5):
+            for items_per_page in (2, 3, 4, 30):
+                assert self._all_pages(items_per_page) == (3, 2, 5)
+
+    def test_limit_can_cut_directories(self) -> None:
+        """A limit below the directory count returns no files."""
+        with override_settings(MAX_SEARCH_RESULTS=2):
+            assert self._all_pages(items_per_page=30) == (2, 0, 2)
+
+    def test_search_page_shows_only_limited_files(self) -> None:
+        """The rendered search page obeys the limit."""
+        with override_settings(MAX_SEARCH_RESULTS=4):
+            content = self.get("/search/?searchtext=limitcase").content.decode()
+        assert sum(f"limitcase{number}.jpg" in content.lower() for number in range(5)) == 1
+
+
+class TestRegistrationOpen(SecureClientMixin, TestCase):
+    """REGISTRATION_OPEN controls allauth's sign-up page through ACCOUNT_SIGNUP_ENABLED."""
+
+    signup_link = 'href="/accounts/signup/">Sign Up</a>'
+
+    def _submit_signup(self) -> bool:
+        """Post the sign-up form and return whether the account exists afterwards."""
+        form_data = {"username": "newcomer", "email": "newcomer@example.com", "password1": "Zx9-quartz-lamp", "password2": "Zx9-quartz-lamp"}
+        self.client.post("/accounts/signup/", form_data, secure=True)
+        return get_user_model().objects.filter(username="newcomer").exists()
+
+    def test_setting_is_connected(self) -> None:
+        """allauth's setting takes its value from REGISTRATION_OPEN."""
+        assert settings.ACCOUNT_SIGNUP_ENABLED is settings.REGISTRATION_OPEN
+
+    @override_settings(ACCOUNT_SIGNUP_ENABLED=True)
+    def test_open_creates_account_and_shows_link(self) -> None:
+        """Sign-up works and the login page links to it."""
+        assert self.signup_link in self.get("/accounts/login/", allow_login_redirect=True).content.decode()
+        assert self._submit_signup()
+
+    @override_settings(ACCOUNT_SIGNUP_ENABLED=False)
+    def test_closed_refuses_account_and_hides_link(self) -> None:
+        """Sign-up says closed, a direct POST creates no account, and the footer link is gone."""
+        assert self.signup_link not in self.get("/accounts/login/", allow_login_redirect=True).content.decode()
+        assert "Sign Up Closed" in self.get("/accounts/signup/", allow_login_redirect=True).content.decode()
+        assert not self._submit_signup()
 
 
 class TestThumbnailViews(ViewSmokeTestBase):
@@ -362,6 +582,38 @@ class TestAnonymousAccessIsGated(ViewSmokeTestBase):
         assert not redirected, "Logged-in requests were redirected to the login page:\n  " + "\n  ".join(redirected)
 
 
+class TestGalleryCellColors(ViewSmokeTestBase):
+    """A gallery cell carries its filetype's light and dark background colors."""
+
+    def test_cell_has_both_background_colors(self):
+        """Both colors come from the filetype row and reach the cell's style."""
+        filetype = self.file_obj.filetype
+        filetype.color, filetype.dark_bg_color = "ABCDEF", "123456"
+        filetype.save()
+        _clear_view_caches()
+        html = self.get(self.file_obj.home_directory.get_view_url()).content.decode()
+        assert "--item-bg-color: #ABCDEF; --item-dark-bg-color: #123456;" in html
+
+    def test_refresh_filetypes_sets_the_dark_color(self):
+        """refresh_filetypes replaces the column default with each filetype's own dark color."""
+        filetypes.objects.update(dark_bg_color="000000")
+        call_command("refresh_filetypes")
+        dark_colors = dict(filetypes.objects.values_list("fileext", "dark_bg_color"))
+        assert "000000" not in dark_colors.values()
+        assert len({dark_colors[extension] for extension in (".dir", ".alias", ".jpg", ".zip", ".html", ".mp4")}) == 6
+
+
+class TestThemeToggle(SecureClientMixin, TestCase):
+    """The theme script and button on the sign-in page, which needs no account."""
+
+    def test_page_loads_the_theme_before_its_styles_and_has_the_button(self):
+        """The script precedes the stylesheets, so the page is never drawn in the wrong theme."""
+        html = self.get("/accounts/login/", allow_login_redirect=True).content.decode()
+        assert 0 < html.index("quickbbs-theme.js") < html.index('rel="stylesheet"')
+        assert "data-theme-toggle" in html
+        assert all(f"theme-icon-{mode}" in html for mode in ("auto", "light", "dark"))
+
+
 class TestPreferencesToggle(SecureClientMixin, TestCase):
     """toggle_show_duplicates requires an authenticated user."""
 
@@ -387,30 +639,109 @@ class TestPhase5ViewsAreSync(TestCase):
 
     def test_search_viewresults_is_sync(self):
         """search_viewresults must remain a plain function, not a coroutine."""
-        from frontend.views import search_viewresults
 
         assert not inspect.iscoroutinefunction(search_viewresults)
 
     def test_view_gallery_is_sync(self):
         """view_gallery must remain a plain function, not a coroutine."""
-        from frontend.views import view_gallery
 
         assert not inspect.iscoroutinefunction(view_gallery)
 
     def test_htmx_view_item_is_sync(self):
         """htmx_view_item must remain a plain function, not a coroutine."""
-        from frontend.views import htmx_view_item
 
         assert not inspect.iscoroutinefunction(htmx_view_item)
 
     def test_duplicate_files_report_is_sync(self):
         """duplicate_files_report must remain a plain function, not a coroutine."""
-        from frontend.report_views import duplicate_files_report
 
         assert not inspect.iscoroutinefunction(duplicate_files_report)
 
     def test_download_file_remains_async(self):
         """download_file must stay async for streaming."""
-        from frontend.views import download_file
 
         assert inspect.iscoroutinefunction(download_file)
+
+
+class TestFolderCardCounts(ViewSmokeTestBase):
+    """Search and favorites show each folder's file and subfolder counts."""
+
+    def test_counts_are_shown_without_joining_files_to_subfolders(self):
+        """Each count is its own query, so a large folder's rows are not multiplied."""
+        folder = os.path.join(self.albums_dir, "countme")
+        for name in ("one", "two"):
+            os.makedirs(os.path.join(folder, name))
+        for number in range(3):
+            with open(os.path.join(folder, f"note{number}.txt"), "w", encoding="utf-8") as text_file:
+                text_file.write(str(number))
+        directory = self.add_directory("countme")
+        update_database_from_disk(directory)
+        assert directory.dir_fqpn_sha256 is not None
+        Favorite.toggle(self.user, dir_sha256=directory.dir_fqpn_sha256)
+
+        for path in ("/search/?searchtext=countme", "/favorites/"):
+            with self.subTest(path=path), CaptureQueriesContext(connection) as queries:
+                page = self.get(path).content.decode()
+                card = page[page.index('alt="countme"') :]
+                assert re.findall(r"fa-(folder|file)\"></i></span>\s*<span>(\d+)</span>", card)[:2] == [("folder", "2"), ("file", "3")]
+                assert not [query for query in queries if "COUNT(DISTINCT" in query["sql"]]
+
+
+class TestMissingThumbnailCheck(ViewSmokeTestBase):
+    """Only files whose type can have a thumbnail are queued for one."""
+
+    def test_text_and_link_files_are_not_missing_a_thumbnail(self):
+        """photo.jpg is listed; the other files are not."""
+        for name in ("notes.txt", "page.html", "book.epub"):
+            with open(os.path.join(self.albums_dir, name), "w", encoding="utf-8") as text_file:
+                text_file.write(name)
+        self.dir_obj.invalidate_cache()
+        self.dir_obj.refresh_from_db()
+        update_database_from_disk(self.dir_obj)
+        assert self.dir_obj.get_file_counts() == 4
+        FileIndex.objects.filter(name__iexact="page.html").update(filetype=".alias")
+
+        missing = ThumbnailFiles.get_files_needing_thumbnail_shas(self.dir_obj, 0)
+        assert list(missing) == [self.file_obj.file_sha256]
+
+
+class TestLastViewedFolder(ViewSmokeTestBase):
+    """The Gallery menu link returns to the last folder viewed."""
+
+    def test_the_session_is_saved_only_when_the_folder_changes(self):
+        """Another page of the same folder writes nothing."""
+        os.makedirs(os.path.join(self.albums_dir, "second"))
+        self.get("/albums/")
+        for path, saved in (("/albums/?page=2", False), ("/albums/second/", True)):
+            with self.subTest(path=path), CaptureQueriesContext(connection) as queries:
+                self.get(path)
+                assert any(query["sql"].startswith('UPDATE "django_session"') for query in queries) is saved
+        assert self.get("/gallery/")["Location"] == "/albums/second/"
+
+
+class TestDownloadCaching(ViewSmokeTestBase):
+    """A browser that has the current file is not sent it again."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.url = f"/download_file/photo.jpg?usha={self.file_obj.unique_sha256}"
+        self.last_modified = self.get(self.url)["Last-Modified"]
+
+    def change_file_date(self) -> None:
+        """Give the file on disk a different modification date."""
+        os.utime(self.image_path, (2_000_000_000, 2_000_000_000))
+
+    def test_an_unchanged_file_is_not_sent_again(self):
+        """The server answers 304 until the file changes."""
+        assert self.get(self.url, HTTP_IF_MODIFIED_SINCE=self.last_modified).status_code == 304
+        self.change_file_date()
+        assert self.get(self.url, HTTP_IF_MODIFIED_SINCE=self.last_modified).status_code == 200
+
+    def test_a_download_is_resumed_only_if_the_file_is_the_same(self):
+        """A partial copy of an older version is replaced by the whole file."""
+        resume = {"HTTP_RANGE": "bytes=100-", "HTTP_IF_RANGE": self.last_modified}
+        assert self.get(self.url, **resume).status_code == 206
+        self.change_file_date()
+        response = self.get(self.url, **resume)
+        assert response.status_code == 200
+        assert response["Content-Length"] == str(os.path.getsize(self.image_path))

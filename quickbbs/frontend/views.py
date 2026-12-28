@@ -5,7 +5,6 @@ Most views are plain sync `def` (Django transparently adapts them under
 ASGI). `download_file` remains `async def` for its streaming benefit.
 """
 
-import asyncio
 import datetime
 import logging
 import math
@@ -20,7 +19,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.handlers.wsgi import WSGIRequest
-from django.db.models import BooleanField, Count, Q, Value
+from django.db.models import BooleanField, Value
 from django.db.utils import DatabaseError, OperationalError
 from django.http import (
     Http404,
@@ -53,6 +52,8 @@ from quickbbs.common import (
 )
 from quickbbs.directoryindex import (
     DIRECTORYINDEX_SR_FILETYPE_THUMB,
+    drop_outdated_caches,
+    drop_outdated_caches_for_sha,
     update_database_from_disk,
 )
 from quickbbs.fileindex import (
@@ -67,6 +68,7 @@ from quickbbs.models import (
 from quickbbs.MonitoredCache import ThreadSafeTTLCache
 from quickbbs.request_types import HtmxHttpRequest
 from quickbbs.tasks import generate_missing_thumbnails, snapshot_cache_statistics
+from user_preferences.models import UserPreferences
 
 # =============================================================================
 # SEARCH PREFETCH_RELATED CONSTANTS
@@ -187,8 +189,6 @@ def _get_show_duplicates_preference(request: WSGIRequest) -> bool:
     cached = _user_pref_cache.get(user_pk)
     if cached is not None:
         return cached
-
-    from user_preferences.models import UserPreferences
 
     try:
         preferences = UserPreferences.objects.filter(user=request.user).first()
@@ -318,8 +318,6 @@ def get_search_results(
     sort_order_value: int,
     prefetch_dirs: Sequence[str],
     prefetch_files: Sequence[str],
-    *,
-    include_annotations: bool = True,
 ) -> tuple:
     """
     Get both directory and file search results with optimized queries.
@@ -331,10 +329,6 @@ def get_search_results(
         sort_order_value: Sort order index
         prefetch_dirs: List of related fields to prefetch for directories (required)
         prefetch_files: List of related fields to prefetch for files (required)
-        include_annotations: Whether to annotate directory results with
-            file_count/directory_count (LEFT JOINs + GROUP BY). Pass False when
-            only identifiers are needed (e.g. the pagination phase), which makes
-            slicing the queryset a plain filtered scan.
 
     Returns:
         Tuple of (dirs_queryset, files_queryset)
@@ -355,26 +349,6 @@ def get_search_results(
     # Value(False, ...) no-op constant, never a user-correlated Exists.
     favorite_annotation = {"is_favorited": Value(False, output_field=BooleanField())}
 
-    dir_annotations = {
-        **favorite_annotation,
-        **(
-            {
-                "file_count": Count(
-                    "FileIndex_entries",
-                    filter=Q(FileIndex_entries__delete_pending=False),
-                    distinct=True,
-                ),
-                "directory_count": Count(
-                    "parent_dir",
-                    filter=Q(parent_dir__delete_pending=False),
-                    distinct=True,
-                ),
-            }
-            if include_annotations
-            else {}
-        ),
-    }
-
     # Directory search with optimized prefetching
     dirs = _regex_search(
         DirectoryIndex,
@@ -382,7 +356,7 @@ def get_search_results(
         search_regex_pattern,
         order_by,
         prefetch_fields=prefetch_dirs,
-        annotate_kwargs=dir_annotations,
+        annotate_kwargs=favorite_annotation,
         **base_filters,
     )
 
@@ -424,18 +398,21 @@ def _get_paginated_search_results(
         items_per_page: Number of items per page
 
     Returns:
-        Tuple of (directory_sha_list, file_sha_list, total_count). The SHAs
+        Tuple of (directory_sha_list, file_sha_list, total_count).
+        ``total_count`` is at most ``settings.MAX_SEARCH_RESULTS``; directories
+        fill that limit before files do. The SHAs
         correspond to ``page`` clamped into the valid 1..total_pages range, so
         an out-of-range page request returns the last page's items rather than
         an empty slice.
     """
-    # Pass empty prefetch tuples and skip annotations — we only need SHA values
+    # Pass empty prefetch tuples — we only need SHA values
     # here for pagination, so the sliced query stays a plain filtered scan.
-    # Full object hydration (with prefetch/annotate) happens in the caller via __in lookups.
-    dirs_qs, files_qs = get_search_results(regex_pattern, sort_order, (), (), include_annotations=False)
+    # Full object hydration (with prefetch) happens in the caller via __in lookups.
+    dirs_qs, files_qs = get_search_results(regex_pattern, sort_order, (), ())
 
-    dirs_count = dirs_qs.count()
-    files_count = files_qs.count()
+    # order_by() drops the sort, which a limited count would otherwise perform.
+    dirs_count = dirs_qs.order_by()[: settings.MAX_SEARCH_RESULTS].count()
+    files_count = files_qs.order_by()[: settings.MAX_SEARCH_RESULTS - dirs_count].count()
     total = dirs_count + files_count
 
     # Clamp the requested page to the valid range BEFORE slicing. Otherwise an
@@ -455,7 +432,8 @@ def _get_paginated_search_results(
     file_shas = []
     if bounds["files_slice"]:
         start, end = bounds["files_slice"]
-        file_shas = list(files_qs[start:end].values_list("unique_sha256", flat=True))
+        # The last page's slice can extend past the limit.
+        file_shas = list(files_qs[:files_count][start:end].values_list("unique_sha256", flat=True))
 
     return dir_shas, file_shas, total
 
@@ -523,22 +501,7 @@ def search_viewresults(request: HtmxHttpRequest):
 
     # Hydrate full objects for this page only — same pattern as view_gallery()
     dirs_to_display = (
-        list(
-            DirectoryIndex.objects.filter(dir_fqpn_sha256__in=dir_shas, delete_pending=False)
-            .prefetch_related(*SEARCH_PR_FILETYPE)
-            .annotate(
-                file_count=Count(
-                    "FileIndex_entries",
-                    filter=Q(FileIndex_entries__delete_pending=False),
-                    distinct=True,
-                ),
-                directory_count=Count(
-                    "parent_dir",
-                    filter=Q(parent_dir__delete_pending=False),
-                    distinct=True,
-                ),
-            )
-        )
+        list(DirectoryIndex.objects.filter(dir_fqpn_sha256__in=dir_shas, delete_pending=False).prefetch_related(*SEARCH_PR_FILETYPE))
         if dir_shas
         else []
     )
@@ -548,6 +511,15 @@ def search_viewresults(request: HtmxHttpRequest):
         if file_shas
         else []
     )
+
+    # The cards read cached counts, which another process's scan may have outdated.
+    drop_outdated_caches(dirs_to_display)
+
+    # An __in lookup returns rows in no particular order; the SHA lists are in sort order.
+    dir_positions = {sha: position for position, sha in enumerate(dir_shas)}
+    file_positions = {sha: position for position, sha in enumerate(file_shas)}
+    dirs_to_display.sort(key=lambda directory: dir_positions[directory.dir_fqpn_sha256])
+    files_to_display.sort(key=lambda file: file_positions[file.unique_sha256])
 
     # Update context with pagination data (consistent with gallery view)
     context.update(
@@ -639,16 +611,6 @@ def favorites_view(request: HtmxHttpRequest) -> HttpResponse:  # pylint: disable
         dirs_qs.select_related(*DIRECTORYINDEX_SR_FILETYPE_THUMB)
         .annotate(
             is_favorited=Value(True, output_field=BooleanField()),
-            file_count=Count(
-                "FileIndex_entries",
-                filter=Q(FileIndex_entries__delete_pending=False),
-                distinct=True,
-            ),
-            directory_count=Count(
-                "parent_dir",
-                filter=Q(parent_dir__delete_pending=False),
-                distinct=True,
-            ),
         )
         .order_by(*DIR_SORT_MATRIX[context["sort"]])
     )
@@ -671,6 +633,8 @@ def favorites_view(request: HtmxHttpRequest) -> HttpResponse:  # pylint: disable
     if bounds["dirs_slice"]:
         start, end = bounds["dirs_slice"]
         dirs_to_display = list(dirs_qs[start:end])
+        # The cards read cached counts, which another process's scan may have outdated.
+        drop_outdated_caches(dirs_to_display)
 
     files_to_display = []
     if bounds["files_slice"]:
@@ -766,6 +730,9 @@ def _find_directory(paths: dict) -> DirectoryIndex:
             raise DirectoryInvalidError(f"Invalid path specified: {paths['album_viewing']}")
 
         dir_sha = get_dir_sha(dirpath)
+
+        # Another server process may have rescanned or invalidated this directory.
+        drop_outdated_caches_for_sha(dir_sha)
 
         # Files are loaded separately via files_in_dir() when needed,
         # never prefetched here.
@@ -892,7 +859,9 @@ def view_gallery(request: HtmxHttpRequest):
         "thumbpath": ensures_endswith(request.path.replace(r"/albums/", r"/thumbnails/"), "/"),
     }
 
-    request.session["gallery_last_viewed"] = request.path
+    # Assigning a session value saves the session, even when the value is the same.
+    if request.session.get("gallery_last_viewed") != request.path:
+        request.session["gallery_last_viewed"] = request.path
 
     # Get directory and handle errors via exceptions
     try:
@@ -965,6 +934,8 @@ def view_gallery(request: HtmxHttpRequest):
             # Thumbnails load on demand via thumbnail_dir(); selecting
             # them here would pull 750KB binary blobs per row.
         )
+        # The cards read cached counts, which another process's scan may have outdated.
+        drop_outdated_caches(dirs_to_display)
     else:
         dirs_to_display = []
 
@@ -1087,23 +1058,16 @@ async def download_file(request: WSGIRequest):  # , filename=None):
 
     Raises:
         Http404: If file not found or no identifier provided
-        asyncio.CancelledError: Re-raised if client disconnects (normal operation)
+        asyncio.CancelledError: If the client disconnects (normal operation)
     """
     sha_value = request.GET.get("usha", None) or request.GET.get("USHA", None)
     if sha_value in ["", None]:
         raise Http404("No Identifier provided for download.")
     sha_value = normalize_sha_input(sha_value)
 
-    try:
-        # Wrap database query - use optimized download method
-        file_to_send = await sync_to_async(FileIndex.get_by_sha256_for_download)(sha_value, unique=True, select_related=FILEINDEX_SR_FILETYPE_HOME)
-        if file_to_send:
-            # Use async sendfile method to avoid sync iterator warning
-            response = await file_to_send.async_inline_sendfile(request, ranged=file_to_send.filetype.is_movie)
-            return response
-        raise Http404("No File to Send")
-    except asyncio.CancelledError:
-        # Client disconnected (timeout, network issue, etc.) - this is expected
-        # Re-raise to let Django's async machinery handle cleanup
-        # Don't log as error since it's normal for clients to disconnect
-        raise
+    # Wrap database query - use optimized download method
+    file_to_send = await sync_to_async(FileIndex.get_by_sha256_for_download)(sha_value, unique=True, select_related=FILEINDEX_SR_FILETYPE_HOME)
+    if file_to_send:
+        # Use async sendfile method to avoid sync iterator warning
+        return await file_to_send.async_inline_sendfile(request, ranged=file_to_send.filetype.is_movie)
+    raise Http404("No File to Send")

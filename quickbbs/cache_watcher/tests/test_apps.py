@@ -1,31 +1,28 @@
-"""Watchdog lock-file handling in cache_watcher.apps."""
+"""CacheWatcherConfig.ready(): which processes start the watchdog, and how."""
 
 from __future__ import annotations
 
 from unittest.mock import patch
 
 import pytest
-
-from cache_watcher.apps import _remove_stale_lock
+from django.apps import apps
 
 pytestmark = pytest.mark.api
 
 
-class TestRemoveStaleLock:
-    """`_remove_stale_lock` deletes a lock file only when its recorded PID is gone."""
-
-    def test_a_dead_pid_removes_the_file(self, tmp_path):
-        """ProcessLookupError means the PID is gone: the file is removed."""
-        lock = tmp_path / "watchdog.lock"
-        lock.write_text("12345\n", encoding="utf-8")
-        with patch("cache_watcher.apps.os.kill", side_effect=ProcessLookupError):
-            _remove_stale_lock(str(lock))
-        assert not lock.exists()
-
-    def test_another_users_pid_is_treated_as_live(self, tmp_path):
-        """PermissionError means the PID exists under another user: the file stays."""
-        lock = tmp_path / "watchdog.lock"
-        lock.write_text("12345\n", encoding="utf-8")
-        with patch("cache_watcher.apps.os.kill", side_effect=PermissionError):
-            _remove_stale_lock(str(lock))
-        assert lock.exists()
+@pytest.mark.parametrize(
+    ("role", "started_directly", "elected"),
+    [("not_a_server", 0, 0), ("dev_server", 1, 0), ("production_server", 0, 1)],
+)
+def test_ready_starts_the_watchdog_by_role(role: str, started_directly: int, elected: int) -> None:
+    """Only a production worker goes through WatcherStartup."""
+    config = apps.get_app_config("CacheWatcher")
+    with (
+        patch("cache_watcher.apps.server_role", return_value=role),
+        patch("cache_watcher.apps.WatcherStartup") as startup_class,
+        patch("cache_watcher.models.watchdog_manager") as manager,
+        patch.object(config, "_watcher_startup", None),
+    ):
+        config.ready()
+    assert manager.start.call_count == started_directly
+    assert startup_class.return_value.run.call_count == elected

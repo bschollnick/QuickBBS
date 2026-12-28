@@ -30,7 +30,10 @@ Real files used (read-only):
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -38,15 +41,20 @@ from django.conf import settings
 from django.test import TestCase
 
 from filetypes.models import filetypes
-from quickbbs.common import normalize_fqpn
+from quickbbs.common import normalize_fqpn, normalize_sha_input
+from quickbbs.directoryindex import update_database_from_disk
 from quickbbs.fileindex import (
     FILEINDEX_SR_FILETYPE,
+    FILEINDEX_SR_FILETYPE_HOME,
     FileIndex,
+    clear_fileindex_caches,
     fileindex_cache,
+    fileindex_download_cache,
     sanitize_filename_for_http,
 )
 from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
 
@@ -310,8 +318,6 @@ class TestFromFilesystem(AlbumsRootTestCase):
 
     def test_lastscan_populated(self):
         """lastscan is set to a recent timestamp."""
-        import time
-
         before = time.time() - 1
         path = self._vs_path("LICENCE.TXT")
         result = FileIndex.from_filesystem(path, directory_id=self.dir_obj)
@@ -582,8 +588,6 @@ class TestLinkToThumbnail(AlbumsRootTestCase):
         self.ft = _get_ft(".jpg")
         self.sha = "t" * 64
         # Create a minimal ThumbnailFiles record
-        from thumbnails.models import ThumbnailFiles
-
         self.thumbnail = ThumbnailFiles.objects.create(
             sha256_hash=self.sha,
         )
@@ -662,8 +666,6 @@ class TestGetBySha256(AlbumsRootTestCase):
         before calling get_by_sha256, which itself does plain equality lookup
         since SHA values are stored lowercase-only.
         """
-        from quickbbs.common import normalize_sha_input
-
         mixed_case_sha = self.unique_sha.upper()
         normalized = normalize_sha_input(f"  {mixed_case_sha}  ")
         assert normalized == self.unique_sha
@@ -676,6 +678,126 @@ class TestGetBySha256(AlbumsRootTestCase):
         FileIndex.objects.filter(pk=self.rec.pk).update(delete_pending=True)
         result = FileIndex.get_by_sha256(self.unique_sha, unique=True, select_related=FILEINDEX_SR_FILETYPE)
         assert result is None
+
+
+@pytest.mark.django_db
+class TestLookupCachesAreCleared(AlbumsRootTestCase):
+    """A changed or deleted file is not returned from the lookup caches."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.keep_connection_open("quickbbs.directoryindex")
+        clear_fileindex_caches()
+        self.addCleanup(clear_fileindex_caches)
+        self.directory = self.add_directory("folder")
+        self.path = os.path.join(self.albums_dir, "folder", "note.txt")
+        Path(self.path).write_bytes(b"first")
+        Path(self.albums_dir, "folder", "other.txt").write_bytes(b"other")
+        self._scan()
+        self.record = FileIndex.objects.get(name__iexact="note.txt")
+        self.other = FileIndex.objects.get(name__iexact="other.txt")
+
+    def _scan(self) -> None:
+        self.directory.invalidate_cache()
+        update_database_from_disk(self.directory)
+
+    def _lookups(self, record: FileIndex) -> list[FileIndex | None]:
+        """Return the record by file SHA, by unique SHA and by the download lookup."""
+        assert record.file_sha256 is not None
+        assert record.unique_sha256 is not None
+        return [
+            FileIndex.get_by_sha256(record.file_sha256, unique=False, select_related=FILEINDEX_SR_FILETYPE),
+            FileIndex.get_by_sha256(record.unique_sha256, unique=True, select_related=FILEINDEX_SR_FILETYPE),
+            FileIndex.get_by_sha256_for_download(record.unique_sha256, unique=True, select_related=FILEINDEX_SR_FILETYPE_HOME),
+        ]
+
+    def test_generic_icon_change_is_seen(self) -> None:
+        """Both lookups return the new is_generic_icon value."""
+        self._lookups(self.record)
+        assert self.record.file_sha256 is not None
+        FileIndex.set_generic_icon_for_sha(self.record.file_sha256, is_generic=True)
+        by_file, by_unique, _ = self._lookups(self.record)
+        assert by_file is not None and by_file.is_generic_icon
+        assert by_unique is not None and by_unique.is_generic_icon
+
+    def test_thumbnail_link_is_seen(self) -> None:
+        """Both lookups return the new thumbnail link."""
+        self._lookups(self.record)
+        assert self.record.file_sha256 is not None
+        thumbnail = ThumbnailFiles.objects.create(sha256_hash=self.record.file_sha256)
+        FileIndex.link_to_thumbnail(self.record.file_sha256, thumbnail)
+        by_file, by_unique, _ = self._lookups(self.record)
+        assert by_file is not None and by_file.new_ftnail_id == thumbnail.pk
+        assert by_unique is not None and by_unique.new_ftnail_id == thumbnail.pk
+
+    def test_updated_file_is_seen(self) -> None:
+        """A rescan that changes a record removes its cached copies."""
+        self._lookups(self.record)
+        Path(self.path).write_bytes(b"second version")
+        self._scan()
+        assert self._lookups(self.record) == [None, None, None], "the SHAs of the old content must not find the file"
+        for found in self._lookups(FileIndex.objects.get(pk=self.record.pk)):
+            assert found is not None and found.pk == self.record.pk
+
+    def test_deleted_file_is_gone_and_others_stay_cached(self) -> None:
+        """A rescan that deletes a file removes only that file's cached copies."""
+        self._lookups(self.record)
+        self._lookups(self.other)
+        os.remove(self.path)
+        self._scan()
+        assert self._lookups(self.record) == [None, None, None]
+        with self.assertNumQueries(0):
+            assert self._lookups(self.other) == [self.other] * 3
+
+    def test_deleted_directory_clears_both_caches(self) -> None:
+        """The files of a deleted directory are orphans, so no cached copy is kept."""
+        self._lookups(self.record)
+        DirectoryIndex.delete_directory_record(self.directory)
+        assert len(fileindex_cache) == 0
+        assert len(fileindex_download_cache) == 0
+
+
+@pytest.mark.django_db
+class TestProcessTextContent(AlbumsRootTestCase):
+    """Tests for FileIndex.process_text_content and its encoding detection."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.directory = self.add_directory()
+
+    def _text_file(self, name: str, content: bytes) -> FileIndex:
+        """Write a file and return an unsaved record for it."""
+        Path(self.albums_dir, name).write_bytes(content)
+        return FileIndex(name=name, home_directory=self.directory, filetype=_get_ft(".txt"))
+
+    def test_non_ascii_text_after_the_detected_part(self) -> None:
+        """A file whose first ENCODING_DETECT_READ_SIZE bytes are ASCII is read as UTF-8."""
+        record = self._text_file("late.txt", b"plain words " * settings.ENCODING_DETECT_READ_SIZE + "caf\u00e9".encode())
+        assert "caf\u00e9" in record.process_text_content()
+
+    def test_encoding_is_detected_again_after_an_edit(self) -> None:
+        """The cached encoding belongs to one version of the file."""
+        record = self._text_file("edited.txt", b"plain")
+        assert record.process_text_content() == "plain"
+        text = "\u041f\u0440\u0438\u0432\u0435\u0442, \u043a\u0430\u043a \u0434\u0435\u043b\u0430? " * 20
+        self._text_file("edited.txt", text.encode("utf-16"))
+        assert record.process_text_content() == text
+
+    def test_concurrent_rendering_does_not_mix_documents(self) -> None:
+        """Threads rendering different Markdown files each get their own document."""
+        # Reference links: markdown2 collects their targets on the instance.
+        # Frequent thread switches make a shared instance fail on every run.
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-5)
+        records = []
+        for number in range(4):
+            paragraphs = "\n\n".join(f"Page {number} [link][target{number}] `code{number}`" for _ in range(40))
+            records.append(self._text_file(f"page{number}.md", f"{paragraphs}\n\n[target{number}]: http://example.com/{number}\n".encode()))
+        expected = [str(record.process_text_content(is_markdown=True)) for record in records]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rendered = list(pool.map(lambda number: str(records[number % 4].process_text_content(is_markdown=True)), range(200)))
+        wrong = sum(text != expected[number % 4] for number, text in enumerate(rendered))
+        assert wrong == 0, f"{wrong} of {len(rendered)} pages were rendered wrongly"
 
 
 # ===========================================================================

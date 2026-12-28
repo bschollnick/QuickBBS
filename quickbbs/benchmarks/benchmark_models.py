@@ -300,7 +300,7 @@ def run_indexdirs_read_benchmarks() -> list[BenchmarkResult]:
     )
 
     # 15. Return by SHA256 list (batch operation)
-    sha_list = list(DirectoryIndex.objects.filter(delete_pending=False).values_list("dir_fqpn_sha256", flat=True)[:10])
+    sha_list = [sha for sha in DirectoryIndex.objects.filter(delete_pending=False).values_list("dir_fqpn_sha256", flat=True)[:10] if sha]
     if sha_list:
         results.append(
             benchmark_query(
@@ -414,7 +414,7 @@ def run_indexdata_read_benchmarks() -> list[BenchmarkResult]:
     )
 
     # 8. Return by SHA256 list (batch operation)
-    sha_list = list(FileIndex.objects.filter(delete_pending=False).values_list("file_sha256", flat=True)[:10])
+    sha_list = [sha for sha in FileIndex.objects.filter(delete_pending=False).values_list("file_sha256", flat=True)[:10] if sha]
     if sha_list:
         results.append(
             benchmark_query(
@@ -580,7 +580,7 @@ def main() -> None:
     # Ensure tests directory exists
     tests_dir.mkdir(exist_ok=True)
 
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         # Write benchmark results
         f.write("\n".join(output_lines))
         f.write("\n\n")
@@ -591,7 +591,7 @@ def main() -> None:
         # Append models.py contents
         models_path = PROJECT_ROOT / "quickbbs" / "models.py"
         if models_path.exists():
-            with open(models_path) as models_file:
+            with open(models_path, encoding="utf-8") as models_file:
                 f.write(models_file.read())
         else:
             f.write(f"WARNING: Could not find models.py at {models_path}\n")

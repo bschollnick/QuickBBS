@@ -1,10 +1,10 @@
 # quickbbs — Application Design Document
 
-**Version:** 4.10
+**Version:** 4.12
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-09-19  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`quickbbs_erd.md`](quickbbs_erd.md) for the entity-relationship diagram;
@@ -49,9 +49,13 @@ each record knows whether its own contents are still trustworthy.
   common case, at a cost paid on every directory whether or not anything ever happened
   there. The watchdog only runs inside the web server process, so a directory change
   made while the server is down would otherwise sit uncaught until someone happened to
-  browse there. The `scan` management command exists precisely to cover that: its
-  `--add_directories`/`--add_files`/`--verify_files` operations perform the same
-  discovery/verification the watchdog and browsing trigger, `--start` scopes a run to a
+  browse there. The `scan` management command exists precisely to cover that:
+  `--verify_directories` compares every directory with the disk, removing, adding and
+  flagging as needed, and `--verify_files` rescans every directory, flagged or not. The
+  faster `--add_directories` only adds directories the database lacks, and `--add_files`
+  rescans only the directories already flagged, so neither finds a change to an existing
+  directory that nothing flagged.
+  `--start` scopes a run to a
   specific subtree rather than walking the whole database, and it is meant to be
   invoked externally — from cron, or from the tail end of a bulk file operation —
   whenever something changed the filesystem outside of a running, watching server. The
@@ -77,6 +81,13 @@ each record knows whether its own contents are still trustworthy.
   ordering, subdirectory counts — is cleared through one shared invalidation path
   keyed on the directories that changed, so nothing downstream can go stale
   independently of the record it was derived from.
+- **Each server process has its own caches.** The watcher runs in one process and can
+  clear only that process's memory. Every scan and invalidation writes
+  `cache_lastscan`, so before serving a gallery page, an item page or a directory
+  thumbnail, a process compares that value with the one its cached data was built from
+  (`drop_outdated_caches_for_sha()`, one query) and drops the data if they differ.
+  `FileIndex` lookup caches are not covered: another process can keep a changed or
+  removed file's record until it leaves the cache.
 
 **Files are not deleted with their directory.** When a directory record is removed, its
 files are not deleted alongside it — they lose their location and become legitimate
@@ -130,15 +141,16 @@ for very large files.
 Carried down from [frontend Section 1.6](frontend_design.md#16-read-only-keeps-the-threat-model-small).
 At this layer it shows up as a single chokepoint: every path that can create a
 directory record — filesystem sync, watchdog-driven discovery, `.link`/`.alias`
-resolution, management commands — funnels through one shared creation routine, and
-that is the one place paths outside the albums root are rejected. There is no second
-way to create a directory record that bypasses the check.
+resolution, management commands — goes through `add_directory()`, which rejects paths
+outside the albums root. `add_subdirectories()` writes several records at once, but only
+for direct children of a parent that `add_directory()` has accepted. Every other path it
+is given goes to `add_directory()`.
 
 ### 1.5 Scope is set by real use, not feature parity
 
 Carried down from [frontend Section 1.7](frontend_design.md#17-scope-is-set-by-real-use-not-feature-parity).
-The data model already reserves schema for a permissions and favorites system that has
-not been built yet — placeholders, not a promise of imminent delivery. Read their
+The data model already reserves schema (`Owners`) for a permissions system that has
+not been built yet — a placeholder, not a promise of imminent delivery. Read its
 presence as a marker of direction, not as in-progress work.
 
 The same principle governs which file formats are recognized. Format support has grown
@@ -189,14 +201,16 @@ quickbbs/
 ├── cache_registry.py    Shared cache instances + cross-cutting invalidation
 ├── natsort_model.py     NaturalSortField Django model field
 │
-├── models.py         Re-export facade for DirectoryIndex, FileIndex, Owners, Favorites
+├── models.py         Owners model + re-export facade for DirectoryIndex, FileIndex, Favorite
+├── favorite.py       Favorite model (per-user favorites, stored by SHA256)
 ├── directoryindex.py DirectoryIndex model + filesystem sync + cache invalidation
 ├── fileindex.py       FileIndex model + file metadata + rendering + link resolution
 │
 ├── tasks.py           django-dbtasks background tasks (thumbnails, vacuum, SSL, stats)
 │
-└── middleware/         Response compression (active); download optimization and IP
-                         filtering are written but not currently wired into MIDDLEWARE
+└── middleware/         Response compression for text-like content types (active);
+                         download optimization and IP filtering are written but not
+                         currently wired into MIDDLEWARE
 ```
 
 ---
@@ -215,9 +229,8 @@ respectively, and `models.py` imports and re-exposes both from one place.
 
 `DirectoryIndex` and `FileIndex` mutually reference each other, and `cache_registry.py`
 needs both — a genuine three-way import cycle, not an accident of file organization.
-`models.py` breaks it by defining `Owners` and `Favorites` first (satisfying
-`FileIndex`'s FK to `Owners`), then importing and re-exporting `DirectoryIndex` and
-`FileIndex` at the bottom of the file, after their class bodies exist. See Section 6 for the
+`models.py` breaks it by defining `Owners` first (satisfying `FileIndex`'s FK to
+`Owners`), then importing and re-exporting `DirectoryIndex`, `Favorite` and `FileIndex` at the bottom of the file, after their class bodies exist. See Section 6 for the
 full cycle across all three files.
 
 ### 4.2 `directoryindex.py`
@@ -261,7 +274,7 @@ paying index-maintenance cost on every scan.
 
 ---
 
-#### `update_database_from_disk(directory_record)`
+#### `update_database_from_disk(directory_record, unchanged=None)`
 
 **What does this do?** Makes sure what a directory's page shows matches what is
 actually on disk, without paying the cost of checking the filesystem on every single
@@ -289,39 +302,47 @@ update_database_from_disk(directory_record)
     ├── is_cached re-check               ← re-validated during the reload race window
     ├── return_disk_listing_sync(dirpath)
     │   └── not found → handle_missing() ← directory vanished; delete row, invalidate parent
-    ├── sync_subdirectories(fs_entries)
-    ├── sync_files(fs_entries, bulk_size)
+    ├── sync_subdirectories(listing.directories)
+    ├── sync_files(listing.files, bulk_size)
     ├── mark_scanned()                   ← cache_invalidated=False, fresh cache_lastscan
     └── close_old_connections()
 ```
 
+`scan --add_files` selects the directories that are already flagged. `scan --verify_files`
+selects every directory and flags each batch before loading it, because an unflagged
+directory would be skipped here. Both load directories in batches and pass the
+`unchanged` list. The reload is then skipped, a directory that already matches the disk
+is added to the list, and `mark_scanned_in_bulk()` marks the batch with one UPDATE. A
+directory invalidated after the batch was loaded keeps its flag. A directory that has
+changed is still marked at once by `mark_scanned()`.
+
 ---
 
-#### `sync_subdirectories(fs_entries)`
+#### `sync_subdirectories(fs_directories)`
 
 **What does this do?** Keeps a directory's list of subfolders honest — adds the ones
 that showed up on disk, drops the ones that vanished, and refreshes the ones whose
 timestamps changed.
 
 **What is its purpose?** Reconciles a directory's immediate `DirectoryIndex` children
-against the filesystem entries passed in.
+against the subdirectories passed in.
 
 Changed `mtime` triggers a `bulk_update` under `SELECT FOR UPDATE (skip_locked)` to
 avoid racing a concurrent sync of the same rows. Directories on disk but not in the
-database are created one at a time through `add_directory()`, since that function's own
-parent-chain recursion makes a bulk-insert path impractical. Directories in the
+database are created together through `add_subdirectories()`, which writes the same
+values as `add_directory()`. Directories in the
 database but gone from disk are deleted outright.
 
 ---
 
-#### `sync_files(fs_entries, bulk_size)`
+#### `sync_files(fs_files, bulk_size)`
 
 **What does this do?** Keeps a directory's list of files honest, the same way
 `sync_subdirectories` does for folders, but cheaply enough to run on every rescan of a
 directory with thousands of files.
 
 **What is its purpose?** Reconciles a directory's `FileIndex` rows against the
-filesystem entries passed in, using a two-stage change-detection pass in front of the
+files passed in, using a two-stage change-detection pass in front of the
 usual create/update/delete reconciliation.
 
 Stage 1 pulls a plain `.values()` dict per matched file — no ORM object, no joined
@@ -344,6 +365,7 @@ upward when it needs to.
 |---|---|---|
 | `is_cached` | `@property` | Reads `not self.cache_invalidated` directly — no query |
 | `mark_scanned()` | instance | Marks this row valid: `cache_invalidated=False`, fresh `cache_lastscan` |
+| `mark_scanned_in_bulk()` | `@staticmethod` | Marks a scanned batch valid in one UPDATE, except rows invalidated since the batch was loaded |
 | `cache_valid_for_sha(sha256)` | `@staticmethod` | Existence check for a valid (non-invalidated) directory by SHA |
 | `invalidate_cache()` | instance | Single-directory invalidation: clears thumbnail, flips the flag, clears layout caches |
 | `invalidate_cache_by_sha(sha256)` | `@staticmethod` | Look up by SHA, then delegate to `invalidate_cache()` |
@@ -363,7 +385,8 @@ the leaf.
 
 | Method | Type | Description |
 |---|---|---|
-| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; the sole chokepoint for row creation (Section 1.4) |
+| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; row creation goes through this method and `add_subdirectories()` (Section 1.4) |
+| `add_subdirectories(parent_path, subdirectory_paths)` | `@staticmethod` | `add_directory()` for several subdirectories of one directory, written with one INSERT |
 | `search_for_directory_by_sha(sha)` | `@staticmethod` `@cached` | Primary lookup, cached; never caches a miss (Section 1.2) |
 | `search_for_directory(fqpn)` | `@staticmethod` | Delegates to the SHA lookup — not independently cached, to avoid duplicate entries |
 | `find_by_physical_path(path)` | `@classmethod` | Resolves an alias/bookmark target on any volume to its gallery directory — see below |
@@ -478,8 +501,8 @@ is what every external URL uses — it is regenerable from content and path alon
 the UUID primary key it replaced, which was random and unrecoverable after a row was
 deleted and recreated.
 
-**Class-level caches:** `_encoding_cache` (avoids re-detecting text encoding on repeat
-reads of the same file) and `_alias_cache` (caches resolved macOS `.alias` targets).
+**Class-level caches:** `_encoding_cache` (avoids re-detecting text encoding until the
+file changes) and `_alias_cache` (caches resolved macOS `.alias` targets).
 
 ---
 
@@ -518,23 +541,32 @@ sync with the actual file on disk, and if so, brings it back in line — without
 re-hashing every file on every scan just to be sure.
 
 **What is its purpose?** Compares a `FileIndex` record against its matching filesystem
-entry (mtime, size, link target, animated-GIF flag, movie duration) and applies any
+entry (mtime, size, content SHA256, link target, animated-GIF flag, movie duration) and applies any
 detected drift onto the in-memory record.
 
-Change detection here is a deliberate tradeoff, not an oversight: SHA256 is only
-recomputed when a record has none at all — a content edit that preserves name, size,
-and modification time updates `lastmod`/`size` on the next sync but leaves
-`file_sha256`/`unique_sha256` untouched, so SHA-keyed features (thumbnails, duplicate
-detection) will not notice it. Detecting that case would mean rehashing every file on
-every sync regardless of whether anything actually looks different — full
-antivirus-grade tamper detection, at a cost the gallery does not need to pay. The
-watchdog still sees the underlying filesystem write and forces a rescan of the
-directory; what it does not force is a SHA recompute for a file whose observable
-attributes didn't change. Reproducing that exact scenario requires filesystem-level
-access and deliberate effort to hold size and mtime constant — usability and
-performance win over closing a gap that narrow. Pinned by a test
-(`test_sync.py::test_modified_file_updated_in_place`) so the behavior stays intentional
-rather than silently regressing.
+A link file whose modification time or size changed has its target resolved again, so
+replacing an alias on disk repoints `virtual_directory` at the next rescan. If the
+replacement cannot be resolved, the record keeps its old `lastmod` and `size`, and the
+following rescan tries again.
+
+A file whose modification time or size changed is hashed again. When its content is
+the same, only `lastmod` and `size` are updated. When the content differs, the record
+keeps its primary key and gets the new `file_sha256` and `unique_sha256`, and
+`bulk_sync()` makes these changes in the same transaction:
+
+- The file's favorites move to the new `unique_sha256`, for every user.
+- The thumbnail link and the generic-icon flag are cleared, so the next request links
+  or generates the thumbnail of the new content. The old `ThumbnailFiles` row is not
+  changed, because copies of the old content can still use it.
+- Movie duration and the animated-GIF flag are read again.
+
+Other rows with the old `file_sha256` are copies whose content did not change, and are
+not updated. The file's URLs contain `unique_sha256`, so links to the old version stop
+working. A file that cannot be read keeps its stored `lastmod` and `size`, and the
+following rescan tries again.
+
+An edit that preserves both modification time and size is not detected. Detecting it
+would mean hashing every file on every sync.
 
 ---
 
@@ -545,8 +577,8 @@ rather than silently regressing.
 | `inline_sendfile(request, ranged=False)` | instance | Streaming file response (sync); ranged variant for video seeking |
 | `async_inline_sendfile(request, ranged=False)` | async instance | ASGI streaming response via `aiofiles`, always range-aware |
 | `get_content_html(webpath)` | instance | Renders text/Markdown/HTML file content for inline display |
-| `get_text_encoding()` / `get_text_encoding_cached()` | instance | Encoding detection over the first 4KB via `charset_normalizer`; the cached variant is backed by `_encoding_cache` |
-| `resolve_macos_alias(alias_path)` | `@classmethod` `@cached` | Resolves a macOS `.alias` bookmark to its target path, via `_alias_cache` |
+| `get_text_encoding()` / `get_text_encoding_cached()` | instance | Encoding detection over the first 4KB via `charset_normalizer`, with ASCII reported as UTF-8; the cached variant is backed by `_encoding_cache` |
+| `resolve_macos_alias(alias_path)` | `@classmethod` `@cached` | Resolves a macOS `.alias` bookmark to its target path, via `_alias_cache`; a replaced alias file is resolved again |
 
 ---
 
@@ -713,12 +745,8 @@ pool is a lazily-initialized module-level singleton so repeated calls reuse warm
 threads instead of paying spawn overhead each time, and it registers its own `atexit`
 shutdown.
 
-**`normalize_string_lower()` and `normalize_string_title()` share one cache but not one
-keyspace.** Both are backed by `normalized_strings_cache`, but `cachetools` keys purely
-on function arguments — a bare `hashkey(s)` would let whichever function ran first for
-a given string silently poison the result for the other. Each function's `@cached` key
-is namespaced (`hashkey("lower", s)` / `hashkey("title", s)`) so the shared cache never
-crosses the two.
+**`normalize_string_lower()` and `normalize_string_title()` are not cached.** Each runs
+one or two built-in string methods, which take less time than a cache lookup.
 
 ### 4.7 `tasks.py`
 
@@ -791,22 +819,23 @@ startup sequence where they can be done deterministically:
 | `all_files_shas_cache` | `cache_registry.py` | `hashkey(directory_instance, sort)` | `clear_layout_cache_for_directories()` |
 | `layout_manager_cache` | `cache_registry.py` | `hashkey(page, dir.pk, sort, show_dupes)` | `clear_layout_cache_for_directories()` (key-scan) |
 | `dir_counts_cache` | `cache_registry.py` | `hashkey(directory_pk)` | `clear_layout_cache_for_directories()` |
+| `file_counts_cache` | `cache_registry.py` | `hashkey(directory_pk)` | `clear_layout_cache_for_directories()` |
 | `sibling_dirs_cache` | `cache_registry.py` | `hashkey(parent_pk, sort)` | `clear_layout_cache_for_directories()` |
-| `directoryindex_cache` | `directoryindex.py` | `hashkey(sha256)` | invalidation methods, `add_directory()` |
+| `directoryindex_cache` | `directoryindex.py` | `hashkey(sha256)` | invalidation methods, `add_directory()`, `drop_outdated_caches()` |
+| `_scan_times_seen` | `directoryindex.py` | directory pk | `drop_outdated_caches()` replaces the value |
 | `get_view_url_cache` | `directoryindex.py` | `DirectoryIndex` instance | Never (URLs are stable) |
-| `fileindex_cache` | `fileindex.py` | `hashkey(sha, unique, select_related)` | Never evicted explicitly (LRU only) |
-| `fileindex_download_cache` | `fileindex.py` | `hashkey(sha, unique, select_related)` | Never evicted explicitly (LRU only) |
-| `normalized_strings_cache` | `common.py` | `hashkey("lower"/"title", s)` — namespaced, shared by two functions | Never (pure function) |
+| `fileindex_cache` | `fileindex.py` | `hashkey(sha, unique, select_related)` | `clear_fileindex_caches()` |
+| `fileindex_download_cache` | `fileindex.py` | `hashkey(sha, unique, select_related)` | `clear_fileindex_caches()` |
 | `directory_sha_cache` | `common.py` | directory path | Never (pure function) |
 | `normalized_paths_cache` | `common.py` | directory path | Never (pure function) |
-| `_encoding_cache` | `FileIndex` class attribute | full filepathname | Never evicted explicitly (LRU only) |
-| `_alias_cache` | `FileIndex` class attribute | alias path | Never evicted explicitly (LRU only) |
+| `_encoding_cache` | `FileIndex` class attribute | full filepathname, modification time and size | Never evicted explicitly (LRU only) |
+| `_alias_cache` | `FileIndex` class attribute | alias path, modification time and size | Never evicted explicitly (LRU only) |
 
 `webpaths_cache` and `breadcrumbs_cache` live in `frontend.utilities`, not in this app,
 but are registered in the same `_MONITORED_CACHE_LOCATIONS` list so they appear
 alongside these in cache-statistics snapshots; see `frontend_design.md` Section 6.
 
-All fourteen caches above are constructed through `create_cache()` (Section 4.5), so all of
+All fifteen caches above are constructed through `create_cache()` (Section 4.5), so all of
 them are thread-safe regardless of whether monitoring is enabled.
 
 ---
@@ -883,7 +912,8 @@ quickbbs/
 ├── cache_registry.py      # Shared caches + clear_layout_cache_for_directories()
 ├── natsort_model.py       # NaturalSortField custom Django model field
 │
-├── models.py              # Re-export facade: Owners, Favorites, DirectoryIndex, FileIndex
+├── models.py              # Owners + re-export facade: DirectoryIndex, FileIndex, Favorite
+├── favorite.py            # Favorite model, stored by target SHA256
 ├── directoryindex.py      # DirectoryIndex model + sync + cache invalidation
 ├── fileindex.py           # FileIndex model + rendering + link resolution + bulk ops
 │

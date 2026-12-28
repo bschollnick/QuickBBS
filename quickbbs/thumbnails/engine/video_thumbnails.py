@@ -65,6 +65,9 @@ class VideoBackend(AbstractBackend):
             FileNotFoundError: If the video file does not exist.
             VideoProcessingError: If FFmpeg cannot probe the file or extract a frame.
         """
+        # ffprobe reports a missing file as ffmpeg.Error, the same as an unreadable one.
+        if not Path(file_path).exists():
+            raise FileNotFoundError(f"Video file not found: {file_path}")
         video_data = read_video_info(file_path)
         height, width = video_data["height"], video_data["width"]
         capture_time = int(video_data["duration"] / 2)  # Capture at half the duration
@@ -141,15 +144,10 @@ def _generate_thumbnail_to_pil(
         PIL Image object of the extracted video frame.
 
     Raises:
-        FileNotFoundError: If the video file does not exist.
         VideoProcessingError: If FFmpeg exits with an error or produces no
-            frame data (e.g. corrupt stream, seek past the last frame).
+            frame data (e.g. missing file, corrupt stream, seek past the
+            last frame).
     """
-    video_path = Path(video_path)
-
-    if not video_path.exists():
-        raise FileNotFoundError(f"Video file not found: {video_path}")
-
     try:
         # Use ffmpeg with hardware-accelerated scaling to extract frame at target size
         process = (

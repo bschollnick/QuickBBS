@@ -21,8 +21,7 @@ Usage:
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import logging
 from typing import Any
 
 from django.core.management.base import BaseCommand
@@ -30,8 +29,7 @@ from django.db.models import Count, Q
 
 from quickbbs.directoryindex import DirectoryIndex, update_database_from_disk
 from quickbbs.fileindex import FileIndex
-
-BULK_UPDATE_BATCH_SIZE = 250
+from quickbbs.management.commands.management_helper import repair_links
 
 
 class Command(BaseCommand):
@@ -70,23 +68,31 @@ class Command(BaseCommand):
         # Stale resolutions may be cached from before a mapping/algorithm change
         FileIndex._alias_cache.clear()  # pylint: disable=protected-access
 
-        synced = self._sync_link_directories()
+        # A rescan logs one INFO line per directory, whether or not anything changed.
+        sync_logger = logging.getLogger("quickbbs.directoryindex")
+        previous_level = sync_logger.level
+        sync_logger.setLevel(logging.WARNING)
+        try:
+            synced = self._sync_link_directories()
+        finally:
+            sync_logger.setLevel(previous_level)
         self.stdout.write(f"Synced {synced} link-holding directories from disk")
 
-        repointed, unchanged, unresolvable, missing_files = self._repair_links(dry_run)
+        result = repair_links(dry_run=dry_run)
+        for link_path, old_target, new_target in result.repointed:
+            self.stdout.write(f"{prefix}repoint {link_path}\n    {old_target}\n    → {new_target}")
 
         self.stdout.write("")
-        self.stdout.write(self.style.SUCCESS(f"{prefix}Repointed: {repointed}   Unchanged: {unchanged}"))
-
-        if missing_files:
-            self.stdout.write(self.style.WARNING(f"\nLink files in DB but missing on disk: {len(missing_files)}"))
-            for path in missing_files:
-                self.stdout.write(f"    {path}")
-
-        if unresolvable:
-            self.stdout.write(self.style.WARNING(f"\nUnresolvable link targets (see log for reasons): {len(unresolvable)}"))
-            for entry in unresolvable:
-                self.stdout.write(f"    {entry}")
+        self.stdout.write(self.style.SUCCESS(f"{prefix}Checked: {result.checked}   Repointed: {len(result.repointed)}"))
+        for heading, paths in (
+            ("Link files in DB but missing on disk", result.missing_files),
+            ("Links that no longer resolve but whose gallery directory exists (left as they are)", result.kept),
+            ("Broken links (see log for reasons)", result.broken),
+        ):
+            if paths:
+                self.stdout.write(self.style.WARNING(f"\n{heading}: {len(paths)}"))
+                for path in paths:
+                    self.stdout.write(f"    {path}")
 
         self._report_out_of_tree_directories()
 
@@ -130,65 +136,6 @@ class Command(BaseCommand):
             update_database_from_disk(directory)
             synced += 1
         return synced
-
-    def _repair_links(self, dry_run: bool) -> tuple[int, int, list[str], list[str]]:
-        """
-        Re-resolve every link file and repoint stale virtual_directory values.
-
-        Args:
-            dry_run: When True, report repoints without saving them.
-
-        Returns:
-            Tuple of (repointed count, unchanged count, unresolvable link
-            descriptions, missing-on-disk link paths). Both lists are sorted
-            alphabetically; repoint messages print in path order via the
-            queryset ordering.
-        """
-        prefix = "[dry-run] " if dry_run else ""
-        links = (
-            FileIndex.objects.filter(filetype__is_link=True, delete_pending=False)
-            .select_related("filetype", "virtual_directory", "home_directory")
-            .order_by("home_directory__fqpndirectory", "name")
-        )
-
-        repointed = 0
-        unchanged = 0
-        unresolvable: list[str] = []
-        missing_files: list[str] = []
-        to_update: list[FileIndex] = []
-
-        for link in links.iterator():
-            if link.home_directory is None:
-                missing_files.append(f"{link.name}  (no home_directory)")
-                continue
-            link_path = os.path.join(link.home_directory.fqpndirectory, link.name)
-            if not os.path.exists(link_path):
-                missing_files.append(link_path)
-                continue
-
-            virtual_dir = FileIndex.process_link_file(Path(link_path), link.filetype, link.name)
-            old = link.virtual_directory.fqpndirectory if link.virtual_directory else None
-
-            if virtual_dir is None:
-                # The reason (dangling bookmark, missing gallery copy, ambiguous
-                # target) is logged by process_link_file/find_by_physical_path.
-                unresolvable.append(f"{link_path}  (currently: {old})")
-                continue
-
-            if virtual_dir.pk == link.virtual_directory_id:
-                unchanged += 1
-                continue
-
-            repointed += 1
-            self.stdout.write(f"{prefix}repoint {link_path}\n    {old}\n    → {virtual_dir.fqpndirectory}")
-            if not dry_run:
-                link.virtual_directory = virtual_dir
-                to_update.append(link)
-
-        if to_update:
-            FileIndex.objects.bulk_update(to_update, ["virtual_directory"], batch_size=BULK_UPDATE_BATCH_SIZE)
-
-        return repointed, unchanged, sorted(unresolvable), sorted(missing_files)
 
     def _report_out_of_tree_directories(self) -> None:
         """Report DirectoryIndex rows outside the albums tree (never deletes)."""

@@ -9,61 +9,80 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import sys
-from pathlib import Path
+import zipfile
 
 from django.contrib.auth import get_user_model
 from django.template.loader import render_to_string
-from django.test import Client
-
+from django.test import Client, RequestFactory
 from ink_engine.game_panel import exits_section
-from interactive_fiction.engine_api import clear_api_descriptor_cache
-from interactive_fiction.models import CurrentGame, EngineAPI, Story
+
+from interactive_fiction.engine_services import game_panel_context
+from interactive_fiction.models import CurrentGame, Story
+from interactive_fiction.tests.fixture_games import FIXTURES, FixtureGame, FixtureGamePageTestCase, create_trusted_story, prepare_fixture_game
 from quickbbs.tests.albums_root import AlbumsRootTestCase
 
-FIXTURE = Path(__file__).parent / "fixtures" / "game_with_exits"
-GAME_PACKAGE = "exitsgame"
-GAME_MODULES = (GAME_PACKAGE, f"{GAME_PACKAGE}.plugins", f"{GAME_PACKAGE}.sidebar")
+EXITS_GAME = FixtureGame(folder=FIXTURES / "game_with_exits", package="exitsgame", submodules=("plugins", "sidebar"), plugin="fixture_map")
+TAGGED_EXITS_GAME = FixtureGame(
+    folder=FIXTURES / "game_with_tagged_exits", package="taggedgame", submodules=("plugins", "sidebar"), plugin="fixture_map"
+)
 EXIT_ID_INPUT = re.compile(rb'name="exit_id" value="([^"]+)"')
 
 
-def _forget_game_modules() -> None:
-    """Drop the fixture game's modules, so each test imports its own copy."""
-    for name in GAME_MODULES:
-        sys.modules.pop(name, None)
+class TakeTaggedExitTests(FixtureGamePageTestCase):
+    """A compass that follows the story's tagged choices, as the desktop player's `TakeTaggedExitTests` checks."""
+
+    GAME = TAGGED_EXITS_GAME
+    USERNAME = "wanderer"
+    TITLE = "Tagged Exits Game"
+
+    def _take(self, exit_id: str) -> object:
+        data = {"exit_id": exit_id, "turn_count": self._turn_count()}
+        return self.client.post(f"/if/{self.story.slug}/take-exit/", data, secure=True, HTTP_HX_REQUEST="true")
+
+    def test_the_compass_shows_the_choice_and_the_list_leaves_it_out(self):
+        """The garden exit is labelled from its choice, whose text is not listed."""
+        self.assertEqual([match.decode() for match in EXIT_ID_INPUT.findall(self.page.content)], ["position:s"])
+        self.assertIn(b"Garden", self.page.content)
+        self.assertNotIn(b"Go to the garden", self.page.content)
+
+    def test_taking_the_exit_takes_its_choice(self):
+        """The exit plays the garden as a turn and records the compass label; a long exit text stays listed."""
+        before = self._turn_count()
+        response = self._take("position:s")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"You are in the garden.", response.content)
+        self.assertIn(b"Go to the gazebo at the far end of the lawn", response.content)
+        self.assertEqual(self._turn_count(), before + 1)
+        transcript = CurrentGame.objects.get(user=self.user, story=self.story).state["transcript"]
+        self.assertEqual(transcript[-1]["chosen_label"], "Garden")
+
+    def _play_content(self, choices: list[dict], *, stalled: bool = False) -> str:
+        request = RequestFactory().get("/")
+        setattr(request, "htmx", False)
+        context = {"story": self.story, "request": request, "sections": [], "choices": choices, "done": False, "stalled": stalled}
+        return render_to_string("interactive_fiction/play_content.jinja", context, using="Jinja2")
+
+    def test_a_turn_whose_choices_are_all_on_the_compass_is_not_stalled(self):
+        """With no listed choice, the "no more choices" note follows `stalled`, which counts the compass's choices."""
+        self.assertNotIn("no more choices", self._play_content([], stalled=False))
+        self.assertIn("no more choices", self._play_content([], stalled=True))
+
+    def test_a_linked_choice_is_taken_from_its_words_and_leaves_the_list(self):
+        """A choice with a `link` id is a hidden button beside the numbered list; with only linked choices the list is hidden."""
+        choices = [{"index": 0, "text": "Wait", "image_urls": [], "link": None}, {"index": 1, "text": "unlocked", "image_urls": [], "link": "room_1"}]
+        html = self._play_content(choices)
+        self.assertIn('data-choice-key="1">Wait', html)
+        self.assertIn('<button type="submit" name="choice" value="1" data-link="room_1" hidden></button>', html)
+        self.assertNotIn('data-choice-key="2"', html)
+        self.assertIn('if-current-turn-fade" hidden>', self._play_content(choices[1:]))
 
 
-class TakeExitTests(AlbumsRootTestCase):
+class TakeExitTests(FixtureGamePageTestCase):
     """A trusted three-column game whose panel draws a compass of the room's exits."""
 
-    def setUp(self):
-        super().setUp()
-        _forget_game_modules()
-        self.addCleanup(_forget_game_modules)
-        clear_api_descriptor_cache()
-        self.addCleanup(clear_api_descriptor_cache)
-
-        game_dir = Path(self.albums_dir) / "interactive_fiction" / GAME_PACKAGE
-        shutil.copytree(FIXTURE, game_dir, ignore=shutil.ignore_patterns("__pycache__"))
-        EngineAPI.objects.update_or_create(name="fixture_map", defaults={"display_name": "Fixture map", "is_enabled": True})
-        self.user = get_user_model().objects.create_user(username="explorer", password="pw")
-        self.story = Story.objects.create(
-            owner=self.user,
-            title="Exits Game",
-            slug="exits-game",
-            compiled_json=json.loads((game_dir / "story.inkj").read_text(encoding="utf-8-sig")),
-            is_public=True,
-            is_engine_trusted=True,
-            game_required_plugins=["fixture_map"],
-            source_fqfn=str((game_dir / "story.inkj").resolve()).lower(),
-        )
-        self.client = Client()
-        self.client.force_login(self.user)
-        self.page = self.client.get(f"/if/{self.story.slug}/", secure=True)
-
-    def _turn_count(self) -> int:
-        return CurrentGame.objects.get(user=self.user, story=self.story).turn_count
+    GAME = EXITS_GAME
+    USERNAME = "explorer"
+    TITLE = "Exits Game"
 
     def _post(self, route: str, data: dict) -> object:
         return self.client.post(f"/if/{self.story.slug}/{route}/", data, secure=True, HTTP_HX_REQUEST="true")
@@ -131,6 +150,13 @@ class TakeExitTests(AlbumsRootTestCase):
         self.assertEqual(self._take("position:up").status_code, 400)
         self.assertEqual(self._turn_count(), before)
 
+    def test_an_exit_the_story_hides_is_refused(self):
+        """The pantry's condition function answers false, so its exit is neither drawn nor taken."""
+        self.assertNotIn("position:w", self._exit_ids(self.page.content))
+        before = self._turn_count()
+        self.assertEqual(self._take("position:w").status_code, 400)
+        self.assertEqual(self._turn_count(), before)
+
     def test_an_exit_the_room_does_not_offer_is_refused(self):
         """An id the room does not offer, or none at all, is refused."""
         self.assertEqual(self._take("position:e").status_code, 400)
@@ -162,7 +188,7 @@ class ClassicLayoutTests(AlbumsRootTestCase):
     def test_a_turn_returns_no_panel(self):
         """A classic-layout story's turn response carries no panel, and keeps its GO choice."""
         user = get_user_model().objects.create_user(username="reader", password="pw")
-        compiled = json.loads((FIXTURE / "story.inkj").read_text(encoding="utf-8-sig"))
+        compiled = json.loads((EXITS_GAME.folder / "story.inkj").read_text(encoding="utf-8-sig"))
         story = Story.objects.create(owner=user, title="Plain", slug="plain-story", compiled_json=compiled, is_public=True)
         client = Client()
         client.force_login(user)
@@ -173,3 +199,21 @@ class ClassicLayoutTests(AlbumsRootTestCase):
         self.assertNotIn(b"if-game-panel", response.content)
         # Without a compass, the story's own movement choice stays in the list.
         self.assertIn(b"GO", response.content)
+
+
+class BundledGamePanelTests(AlbumsRootTestCase):
+    """A game published as a `.zip` whose file name differs from the package it holds still draws its panel."""
+
+    def test_the_panel_comes_from_the_package_inside_the_bundle(self):
+        """The bundle `exits_bundle.zip` holds the package `exitsgame`, whose `sidebar.py` gives the panel."""
+        bundle = prepare_fixture_game(self, EXITS_GAME).parent / "exits_bundle.zip"
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(bundle, "w") as archive:
+            for path in EXITS_GAME.folder.iterdir():
+                if path.is_file():
+                    archive.write(path, f"{EXITS_GAME.package}/{path.name}")
+        owner = get_user_model().objects.create_user(username="bundled", password="pw")
+        story = create_trusted_story(EXITS_GAME, owner=owner, title="Bundled Exits Game", source=bundle)
+        engine_state = {"fixture_map": {}}
+        panel = game_panel_context(story, engine_state, {"current_location": "hall"})
+        self.assertIsNotNone(panel)
