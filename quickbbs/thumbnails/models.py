@@ -22,6 +22,7 @@ from frontend.serve_up import send_file_response
 from quickbbs.cache_registry import clear_layout_cache_for_directories
 from thumbnails.engine import (
     BackendType,
+    ThumbnailResult,
     create_thumbnails_from_path,
     is_all_white_thumbnail,
 )
@@ -53,17 +54,6 @@ __url__ = "https://github.com/bschollnick/quickbbs"
 __license__ = "TBD"
 
 
-ThumbnailFiles_Prefetch_List = [
-    "FileIndex__filetype",
-    "FileIndex__home_directory",
-]
-
-# Optimized prefetch for bulk operations
-ThumbnailFiles_Bulk_Prefetch_List = [
-    "FileIndex__filetype",
-    "FileIndex__home_directory",
-]
-
 # =============================================================================
 # THUMBNAILFILES PREFETCH_RELATED CONSTANTS
 # Colocated with ThumbnailFiles class for use by class methods and external callers
@@ -76,6 +66,9 @@ THUMBNAILFILES_PR_FILEINDEX_FILETYPE = ("FileIndex__filetype",)
 
 # Empty-value sentinel for thumbnail existence checks (avoids per-call list creation)
 _EMPTY_THUMB_VALUES = ("", b"", None)
+
+# How long a browser may reuse a thumbnail before asking whether it has changed
+THUMBNAIL_CACHE_SECONDS = 300
 
 
 def _is_suspect_all_white(small_thumb: bytes) -> bool:
@@ -91,6 +84,30 @@ def _is_suspect_all_white(small_thumb: bytes) -> bool:
         True if the blob is below the safeguard size and entirely white.
     """
     return len(small_thumb) < settings.SMALL_THUMBNAIL_SAFEGUARD_SIZE and is_all_white_thumbnail(small_thumb)
+
+
+def _backends_for(filetype: filetypes) -> tuple[BackendType, BackendType]:
+    """Return the backend for a type that can have a thumbnail, and the cross-platform one to retry with.
+
+    The first of each pair resolves to a macOS backend only when
+    settings.MACINTOSH_OPTIMIZATIONS is True and the machine supports it.
+    """
+    if filetype.is_image:
+        return "auto", "image"
+    if filetype.is_movie:
+        return "corevideo", "video"
+    return "pdf", "pymupdf"
+
+
+def _create_thumbnails(filename: str, backend: BackendType) -> ThumbnailResult:
+    """Create a file's thumbnails in every size and at the quality the settings specify."""
+    return create_thumbnails_from_path(
+        filename,
+        settings.IMAGE_SIZE,
+        output="JPEG",
+        quality=settings.PIL_IMAGE_QUALITY,
+        backend=backend,
+    )
 
 
 class ThumbnailFiles(models.Model):
@@ -411,60 +428,14 @@ class ThumbnailFiles(models.Model):
             return thumbnail
 
         # Try to create thumbnails, but mark as generic on any failure
-        thumbnails = None  # Initialize to prevent UnboundLocalError
         try:
-            if filetype.is_image:
-                # "auto" resolves to CoreImage only when settings.MACINTOSH_OPTIMIZATIONS
-                # is True (and the platform supports it); otherwise PIL.
-                thumbnails = create_thumbnails_from_path(
-                    filename,
-                    settings.IMAGE_SIZE,
-                    output="JPEG",
-                    quality=settings.PIL_IMAGE_QUALITY,
-                    backend="auto",
+            backend, fallback_backend = _backends_for(filetype)
+            thumbnails = _create_thumbnails(filename, backend)
+            if not thumbnails.images.get("small"):
+                raise ThumbnailGenerationError(
+                    f"Thumbnail creation returned an empty result for {index_data_item.name}",
+                    filename=index_data_item.name,
                 )
-
-                # Validate thumbnail is not empty
-                if not thumbnails or not thumbnails.images.get("small"):
-                    raise ThumbnailGenerationError(
-                        f"Image thumbnail creation returned empty result for {index_data_item.name}",
-                        filename=index_data_item.name,
-                    )
-
-            elif filetype.is_movie:
-                # "corevideo" resolves to AVFoundation only when
-                # settings.MACINTOSH_OPTIMIZATIONS is True; otherwise FFmpeg.
-                thumbnails = create_thumbnails_from_path(
-                    filename,
-                    settings.IMAGE_SIZE,
-                    output="JPEG",
-                    quality=settings.PIL_IMAGE_QUALITY,
-                    backend="corevideo",
-                )
-                # Validate result
-                if not thumbnails or not thumbnails.images.get("small"):
-                    raise ThumbnailGenerationError(
-                        f"Video thumbnail creation returned empty result for {index_data_item.name}",
-                        filename=index_data_item.name,
-                    )
-
-            else:
-                # The remaining type that can have a thumbnail is PDF.
-                # "pdf" resolves to PDFKit only when settings.MACINTOSH_OPTIMIZATIONS
-                # is True (and the platform supports it); otherwise PyMuPDF.
-                thumbnails = create_thumbnails_from_path(
-                    filename,
-                    settings.IMAGE_SIZE,
-                    output="JPEG",
-                    quality=settings.PIL_IMAGE_QUALITY,
-                    backend="pdf",
-                )
-                # Validate result
-                if not thumbnails or not thumbnails.images.get("small"):
-                    raise ThumbnailGenerationError(
-                        f"PDF thumbnail creation returned empty result for {index_data_item.name}",
-                        filename=index_data_item.name,
-                    )
 
             # Creation-time GPU-corruption safeguard (opt-in). A suspiciously
             # small, entirely white small-thumb is regenerated ONCE with the
@@ -472,26 +443,13 @@ class ThumbnailFiles(models.Model):
             # unconditionally — genuinely all-white content (e.g. blank PDF
             # pages) is legitimate and must not loop.
             if settings.MAC_OPTIMIZATION_WHITECHECK and _is_suspect_all_white(thumbnails.images["small"]):
-                fallback_backend: BackendType
-                if filetype.is_image:
-                    fallback_backend = "image"
-                elif filetype.is_movie:
-                    fallback_backend = "video"
-                else:
-                    fallback_backend = "pymupdf"
-                white_defect_msg = (
-                    f"All-white thumbnail detected for {index_data_item.name} "
-                    f"(sha256={file_sha256}) — regenerating with backend '{fallback_backend}'"
+                logger.warning(
+                    "All-white thumbnail detected for %s (sha256=%s) — regenerating with backend '%s'",
+                    index_data_item.name,
+                    file_sha256,
+                    fallback_backend,
                 )
-                logger.warning("%s", white_defect_msg)
-                print(white_defect_msg)
-                thumbnails = create_thumbnails_from_path(
-                    filename,
-                    settings.IMAGE_SIZE,
-                    output="JPEG",
-                    quality=settings.PIL_IMAGE_QUALITY,
-                    backend=fallback_backend,
-                )
+                thumbnails = _create_thumbnails(filename, fallback_backend)
 
             thumbnail.small_thumb = thumbnails.images["small"]
             thumbnail.medium_thumb = thumbnails.images["medium"]
@@ -504,7 +462,6 @@ class ThumbnailFiles(models.Model):
             # on success for ALL instances
             # Use FileIndex classmethod to ensure layout cache is cleared
             if index_data_item.is_generic_icon:
-                # print(f"Thumbnail creation succeeded on retry for {index_data_item.name}, " f"turning off generic flag for all instances")
                 FileIndex.set_generic_icon_for_sha(file_sha256, is_generic=False, clear_cache=True)
 
         except FileNotFoundError as e:
@@ -607,10 +564,26 @@ class ThumbnailFiles(models.Model):
                 blobdata = self.large_thumb
         return bytes(blobdata) if blobdata else b""
 
+    @staticmethod
+    def etag_for(file: FileIndexModel, blob_size: int) -> str | None:
+        """
+        Return the ETag that identifies one thumbnail of a file.
+
+        It changes with the file's content and path, and when a thumbnail is
+        remade at a different byte size.
+
+        Args:
+            file: The file the thumbnail was made from.
+            blob_size: Size of the thumbnail in bytes.
+
+        Returns:
+            The quoted ETag, or None if the file has no unique_sha256.
+        """
+        return f'"{file.unique_sha256}-{blob_size}"' if file.unique_sha256 else None
+
     def send_thumbnail(
         self,
         filename_override: str | None = None,
-        fext_override: str | None = None,
         size: str = "small",
         index_data_item: FileIndexModel | None = None,
     ):
@@ -619,7 +592,6 @@ class ThumbnailFiles(models.Model):
 
         Args:
             filename_override: Optional filename to use instead of the original
-            fext_override: Unused; retained for API compatibility
             size: The size of thumbnail to send (small, medium, or large)
             index_data_item: Pre-fetched FileIndex to avoid additional query
 
@@ -657,7 +629,6 @@ class ThumbnailFiles(models.Model):
         # Use provided index_data_item for filename
         filename = filename_override or index_data_item.name if index_data_item else filename_override or "thumbnail"
 
-        mtype = "image/jpeg"
         blob = self.retrieve_sized_tnail(size=size)
 
         # Validate that thumbnail blob is not empty
@@ -667,21 +638,21 @@ class ThumbnailFiles(models.Model):
         response = send_file_response(
             filename=filename,
             content_to_send=io.BytesIO(blob),
-            mtype=mtype or "image/jpeg",
+            mtype="image/jpeg",
             attachment=False,
-            expiration=300,
+            expiration=THUMBNAIL_CACHE_SECONDS,
         )
         # Lets ConditionalGetMiddleware answer 304 when the browser has this thumbnail.
         # A filetype icon has no ETag, so it is replaced once a thumbnail exists.
-        if index_data_item is not None and index_data_item.unique_sha256:
-            response["ETag"] = f'"{index_data_item.unique_sha256}"'
+        if index_data_item is not None and (etag := self.etag_for(index_data_item, len(blob))):
+            response["ETag"] = etag
         return response
 
     # Batch thumbnail generation lives in quickbbs.tasks.generate_missing_thumbnails
     # (suppress_save=True + one bulk_update). Image decode there is sequential by
     # design: ThreadPoolExecutor with the ORM is forbidden (see
-    # .claude/critical-runtime.md) and ProcessPoolExecutor cannot spawn from the
-    # daemon worker threads that run tasks (see quickbbs/common.py).
+    # .claude/critical-runtime.md) and ProcessPoolExecutor cannot start child
+    # processes from a daemon server process (see quickbbs/common.py).
     @classmethod
     def get_files_needing_thumbnail_shas(cls, directory: DirectoryIndex, sort_ordering: int) -> QuerySet:
         """

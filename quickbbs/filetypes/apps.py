@@ -34,7 +34,7 @@ class FiletypesConfig(AppConfig):
         """
         from filetypes.models import filetypes, load_filetypes
 
-        def reload_filetypes(sender, **kwargs):
+        def reload_filetypes(**_kwargs):
             """Reload the in-memory filetypes cache after a row is saved or deleted."""
             logger.info("Filetypes changed - reloading...")
             load_filetypes(force=True)

@@ -56,12 +56,12 @@ def is_apple_silicon() -> bool:
 
 @functools.cache
 def _check_core_image_available() -> bool:
-    """Check if the Core Image backend can be imported (checked once)."""
+    """Check if the Core Image backend is available (checked once)."""
     try:
-        importlib.import_module(".core_image_thumbnails", __package__)
+        module = importlib.import_module(".core_image_thumbnails", __package__)
     except ImportError:
         return False
-    return True
+    return bool(module.CORE_IMAGE_AVAILABLE)
 
 
 @functools.cache
@@ -104,11 +104,8 @@ def _resolve_video_info_impl() -> Callable[[str], dict[str, Any]]:
     Returns:
         The resolved metadata function taking a path and returning a dict.
     """
-    if platform.system() == "Darwin":
-        try:
-            return importlib.import_module(".avfoundation_video_thumbnails", __package__).read_video_info
-        except ImportError:
-            pass
+    if _check_avfoundation_available():
+        return importlib.import_module(".avfoundation_video_thumbnails", __package__).read_video_info
     return _ffmpeg_video_info()
 
 
@@ -133,7 +130,7 @@ def get_video_info(path: str) -> dict[str, Any]:
         return impl(path)
     except MediaProcessingError:
         # AVFoundation has no decoder for some containers/codecs (e.g. WMV,
-        # FLV, MPEG-1) and reports "No video tracks found" for them. Retry
+        # FLV, MKV) and reports "No video tracks found" for them. Retry
         # with the ffmpeg probe, which supports those formats. If the resolved
         # probe already IS the ffmpeg one, there is nothing to fall back to.
         ffmpeg_probe = _ffmpeg_video_info()
@@ -221,6 +218,10 @@ _BACKEND_RULES: dict[str, Callable[[], str]] = {
 #: say) and then fall back instead of raising.
 _FALLBACK_ON_CONSTRUCTION_ERROR: dict[str, str] = {"auto": "image"}
 
+#: Selectors whose chosen backend may be unable to read a file that another
+#: backend can: macOS has no decoder for some video formats that ffmpeg reads.
+_FALLBACK_ON_MEDIA_ERROR: dict[str, BackendType] = {"corevideo": "video"}
+
 
 class FastImageProcessor:
     """Multi-backend image processor with automatic backend selection and caching."""
@@ -295,8 +296,14 @@ class FastImageProcessor:
         return type(self._backend).__name__
 
     def process_image_file(self, file_path: str, output_format: str = "JPEG", quality: int = 85) -> ThumbnailResult:
-        """Process image file and generate multiple thumbnails."""
-        return self._backend.process_from_file(file_path, self.image_sizes, output_format, quality)
+        """Generate thumbnails from a media file, trying the fallback backend if the first cannot read it."""
+        try:
+            return self._backend.process_from_file(file_path, self.image_sizes, output_format, quality)
+        except MediaProcessingError:
+            fallback = _FALLBACK_ON_MEDIA_ERROR.get(self.backend_type)
+            if fallback is None or isinstance(self._backend, _backend_class(fallback)):
+                raise
+        return _get_cached_processor(self.image_sizes, fallback).process_image_file(file_path, output_format, quality)
 
     def process_image_bytes(self, image_bytes: bytes, output_format: str = "JPEG", quality: int = 85) -> ThumbnailResult:
         """Process image from bytes and generate multiple thumbnails."""
@@ -356,11 +363,13 @@ def _fork_reset_child() -> None:
     _backend_cache.clear()
 
 
-os.register_at_fork(
-    before=_fork_acquire_locks,
-    after_in_parent=_fork_release_locks_parent,
-    after_in_child=_fork_reset_child,
-)
+# Windows has neither os.fork() nor this function.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_fork_acquire_locks,
+        after_in_parent=_fork_release_locks_parent,
+        after_in_child=_fork_reset_child,
+    )
 
 
 def _get_cached_processor(sizes: dict[str, tuple[int, int]], backend: BackendType) -> FastImageProcessor:
@@ -388,16 +397,7 @@ def resolve_backend_name(backend: BackendType, sizes: dict[str, tuple[int, int]]
     return _get_cached_processor(sizes, backend).current_backend
 
 
-def _peak_rss_kb() -> int | None:
-    """Return the process's peak resident set size in KB, or None where `resource` does not exist (Windows)."""
-    try:
-        resource = importlib.import_module("resource")
-    except ImportError:
-        return None
-    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-
-
-def clear_backend_caches(force_gc: bool = True) -> dict[str, int | float]:
+def clear_backend_caches(force_gc: bool = True) -> dict[str, int]:
     """
     Clear cached processor and backend instances to release resources.
 
@@ -417,8 +417,6 @@ def clear_backend_caches(force_gc: bool = True) -> dict[str, int | float]:
         - processors_cleared: Number of processor instances cleared
         - backends_cleared: Number of backend instances cleared
         - gc_objects_collected: Number of objects collected by GC
-        - memory_freed_mb: Estimated memory freed (may be negative due to
-          OS caching; 0 when force_gc is False)
 
     Example:
         >>> # After batch thumbnail generation
@@ -434,22 +432,10 @@ def clear_backend_caches(force_gc: bool = True) -> dict[str, int | float]:
         backends_cleared = len(_backend_cache)
         _backend_cache.clear()
 
-    # Optional garbage collection to force cleanup
-    if force_gc:
-        rss_before_kb = _peak_rss_kb()
-        # Force collection of all generations
-        collected = gc.collect(generation=2)
-        rss_after_kb = _peak_rss_kb()
-        memory_freed_mb = (rss_before_kb - rss_after_kb) / 1024 if rss_before_kb is not None and rss_after_kb is not None else 0
-    else:
-        collected = 0
-        memory_freed_mb = 0
-
     return {
         "processors_cleared": processors_cleared,
         "backends_cleared": backends_cleared,
-        "gc_objects_collected": collected,
-        "memory_freed_mb": memory_freed_mb,
+        "gc_objects_collected": gc.collect() if force_gc else 0,
     }
 
 

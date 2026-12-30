@@ -1,5 +1,4 @@
-{% from 'macros/metadata.jinja' import show_item_metadata %}
-{% from 'macros/htmx.jinja' import show_htmx_attrs, show_nav_link %}
+{% from 'macros/htmx.jinja' import show_nav_link %}
 {% from 'macros/gallery.jinja' import show_gallery_item_card %}
 
 {#
@@ -14,6 +13,8 @@
   - prev_uri: Previous directory navigation (optional, for gallery only)
   - next_uri: Next directory navigation (optional, for gallery only)
   - show_directory_nav: Boolean (default True for gallery, False for search)
+  - show_view_tabs: Boolean (default False). Shows the View All and Favorites tabs
+  - favorites_only: Boolean. True while the Favorites tab is open
   - small_width: Thumbnail width for CSS variables
   - small_height: Thumbnail height for CSS variables
 
@@ -34,7 +35,7 @@
 {# Static layout rules live in resources/css/gallery-grid.css — only the
    per-request thumbnail dimensions are set here, inherited by descendants. #}
 <div class="gallery-container" style="--thumbnail-small-width: {{ small_width }}px; --thumbnail-small-height: {{ small_height }}px;">
-    <!-- Navigation Header using Bulma Level -->
+    {# Navigation Header using Bulma Level #}
     {% with
         sort_param = '?sort=' ~ sort,
         swap_mode = 'innerHTML show:window:top transition:true'
@@ -68,17 +69,38 @@
     </nav>
     {% endwith %}
 
-    <!-- Gallery Grid -->
+    {% if show_view_tabs|default(False) %}
+    <div class="tabs gallery-view-tabs">
+        <ul>
+            {% for label, view_param, is_open in [('View All', '', not favorites_only), ('Favorites', '&view=favorites', favorites_only)] %}
+            {% set tab_url = webpath|urlencode ~ '?sort=' ~ sort ~ view_param %}
+            <li{% if is_open %} class="is-active"{% endif %}>
+                <a href="{{ tab_url }}"
+                   hx-get="{{ tab_url }}"
+                   hx-target="body"
+                   hx-swap="innerHTML show:window:top transition:true"
+                   hx-push-url="true"
+                   hx-sync="body:abort"{% if is_open %}
+                   aria-current="page"{% endif %}>{{ label }}</a>
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+    {% endif %}
+
+    {# Gallery Grid #}
     {# The fragment cache below has no user dimension: it is only safe for
        anonymous traffic, where the favorite star always renders the same
        disabled/login-prompt state regardless of visitor. An authenticated
-       user's per-user favorite state (star fill, favorite-first item order)
+       user's per-user favorite state (star fill, favorites tab)
        must render fresh every request, so authenticated requests skip the
        cache entirely. Revisit if this becomes a measured perf cost. #}
     {% if user.is_authenticated %}
     <div class="gallery-grid">
         {%- for item in items_to_display -%}
             {{ show_gallery_item_card(item, loop.index, sort, fromtimestamp, csrf_token, True) }}
+        {%- else -%}
+            {% if favorites_only %}<p class="gallery-empty-message">You have no favorites in this folder. Click the star on an item in View All to add it.</p>{% endif %}
         {% endfor %}
     </div>
     {% else %}

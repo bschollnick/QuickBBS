@@ -2,24 +2,25 @@
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import multiprocessing
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from typing import TextIO
 
 from django.conf import settings
+from django.core.files import locks
 
 from cache_watcher.exceptions import WatcherTimeout
 
 logger = logging.getLogger(__name__)
 
-WATCHDOG_LOCK_PATH = "/tmp/quickbbs_watchdog.lock"
+WATCHDOG_LOCK_PATH = os.path.join("/tmp" if os.name == "posix" else tempfile.gettempdir(), "quickbbs_watchdog.lock")
 
 
 def server_pid() -> int:
@@ -36,10 +37,11 @@ class WatcherStartup:
     """
     Take the watcher lock and start the watcher, retrying while another server holds the lock.
 
-    The lock is an `fcntl` lock on a file that records the holder's PID and its
-    server's PID. The operating system releases it when the holder exits. The
-    file is never deleted: a process could then lock the deleted file while
-    another locks its replacement, and both would run a watcher.
+    The operating system releases the lock when the holder exits. The lock file
+    is never deleted: a process could then lock the deleted file while another
+    locks its replacement, and both would run a watcher. The holder's PID and
+    its server's PID are in a second file beside it, because Windows lets no
+    other process read a locked file.
     """
 
     def __init__(self, start_watcher: Callable[[], None], lock_path: str = WATCHDOG_LOCK_PATH) -> None:
@@ -50,6 +52,7 @@ class WatcherStartup:
         """
         self._start_watcher = start_watcher
         self._lock_path = lock_path
+        self._holder_path = f"{lock_path}.holder"
         # Held open for the life of the process: closing it releases the lock.
         self._lock_file: TextIO | None = None
 
@@ -103,20 +106,20 @@ class WatcherStartup:
             logger.critical("Stopping the server: it has no filesystem watcher", exc_info=True)
             try:
                 os.kill(server_pid(), signal.SIGTERM)
-            except ProcessLookupError:
+            except OSError:
+                # No such process: Windows raises OSError, other systems its ProcessLookupError subclass.
                 os.kill(os.getpid(), signal.SIGTERM)
             raise
 
     def _take_lock(self) -> bool:
-        """Take the lock and record this process in the file; return False if it is held or cannot be opened."""
+        """Take the lock and record this process as its holder; return False if it is held or cannot be opened."""
         lock_file: TextIO | None = None
         try:
-            # Append mode leaves the holder's record in place when the lock is refused.
-            lock_file = open(self._lock_path, "a+", encoding="utf-8")  # pylint: disable=consider-using-with
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock_file.truncate(0)
-            lock_file.write(f"{os.getpid()} {server_pid()}\n")
-            lock_file.flush()
+            lock_file = open(self._lock_path, "a", encoding="utf-8")  # pylint: disable=consider-using-with
+            if not locks.lock(lock_file, locks.LOCK_EX | locks.LOCK_NB):
+                raise BlockingIOError(f"{self._lock_path} is locked by another process")
+            with open(self._holder_path, "w", encoding="utf-8") as holder_file:
+                holder_file.write(f"{os.getpid()} {server_pid()}\n")
         except OSError as e:
             logger.debug("Watchdog lock not acquired: %s", e)
             if lock_file is not None:
@@ -127,9 +130,9 @@ class WatcherStartup:
         return True
 
     def _holder_server_pid(self) -> int | None:
-        """Return the server PID recorded in the lock file, or None if it has none."""
+        """Return the server PID the lock's holder recorded, or None if there is no record."""
         try:
-            with open(self._lock_path, encoding="utf-8") as lock_file:
-                return int(lock_file.read().split()[1])
+            with open(self._holder_path, encoding="utf-8") as holder_file:
+                return int(holder_file.read().split()[1])
         except (OSError, ValueError, IndexError):
             return None

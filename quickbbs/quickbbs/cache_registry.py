@@ -25,8 +25,7 @@ from quickbbs.MonitoredCache import create_cache
 # ---------------------------------------------------------------------------
 
 # Per-directory distinct file SHA lists (for pagination efficiency)
-# Cache key: hashkey(directory_instance, sort_ordering, user_pk)
-# user_pk is None for anonymous/no-user calls (unaffected by favorites).
+# Cache key: hashkey(directory_instance, sort_ordering)
 distinct_files_cache = create_cache(
     settings.DISTINCT_FILES_CACHE_SIZE,
     "distinct_files",
@@ -36,8 +35,7 @@ distinct_files_cache = create_cache(
 # Per-directory full (non-distinct) file SHA lists — the show_duplicates
 # counterpart of distinct_files_cache, shared by item-view navigation and
 # layout_manager pagination
-# Cache key: hashkey(directory_instance, sort_ordering, user_pk)
-# user_pk is None for anonymous/no-user calls (unaffected by favorites).
+# Cache key: hashkey(directory_instance, sort_ordering)
 all_files_shas_cache = create_cache(
     settings.ALL_FILES_SHAS_CACHE_SIZE,
     "all_files_shas",
@@ -69,7 +67,7 @@ file_counts_cache = create_cache(
 )
 
 # Ordered sibling-directory lists per parent directory (prev/next navigation
-# and layout_manager page_locale computation)
+# and the Go Up page, frontend.managers.page_in_parent)
 # Cache key: hashkey(parent_pk, sort)
 # Cache value: ordered list of (dir_fqpn_sha256, fqpndirectory) tuples
 sibling_dirs_cache = create_cache(
@@ -175,13 +173,9 @@ def clear_layout_cache_for_directories(directory_ids: AbstractSet[int | None]) -
             if sibling_dirs_cache.pop(hashkey(pk, sort), None) is not None:
                 count += 1
 
-    # distinct_files_cache/all_files_shas_cache: scan keys (user_pk is
-    # unbounded — one favoriting user's toggle must not require enumerating
-    # every user to construct a matching key — so this scans rather than
-    # constructs, same rationale as layout_manager_cache below). cachetools'
-    # hashkey() is a tuple subclass, so key[0] (the directory instance) is
-    # directly indexable and comparable via Django's pk-based model __eq__.
-    # Keys are hashkey(directory_instance, sort, user_pk).
+    # distinct_files_cache/all_files_shas_cache: keys are
+    # hashkey(directory_instance, sort), and key[0] is the instance. Only its
+    # pk is known here, so scan the keys rather than construct them.
     for cache in (distinct_files_cache, all_files_shas_cache):
         for key in list(cache.keys()):
             try:
@@ -192,7 +186,7 @@ def clear_layout_cache_for_directories(directory_ids: AbstractSet[int | None]) -
                 continue
 
     # layout_manager_cache: scan keys (page_number is unbounded, can't construct keys)
-    # Keys are hashkey(page_number, directory_pk, sort_ordering, show_duplicates, user_pk)
+    # Keys are hashkey(page_number, directory_pk, sort_ordering, show_duplicates)
     # key[1] is directory pk (int); page_number is unbounded so we scan rather than construct.
     for key in list(layout_manager_cache.keys()):
         try:

@@ -13,10 +13,11 @@ from __future__ import annotations
 # Direct imports (replacing re-exports from .models)
 import logging
 import os
+import stat
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 from urllib.parse import quote, unquote
 
 from cachetools import cached, cachedmethod
@@ -36,6 +37,7 @@ from quickbbs.common import (
     DIR_SORT_MATRIX,
     SORT_MATRIX,
     _batch_compute_file_shas,
+    disk_path_to_web_path,
     get_dir_sha,
     normalize_fqpn,
     normalize_string_title,
@@ -216,7 +218,7 @@ class DirectoryIndex(models.Model):
     def get_albums_prefix(cls) -> str:
         """Return the lowercased albums path prefix (cached at class level)."""
         if cls._albums_prefix is None:
-            cls._albums_prefix = settings.ALBUMS_PATH.lower() + r"/albums/"
+            cls._albums_prefix = f"{settings.ALBUMS_PATH.lower()}{os.sep}albums{os.sep}"
         return cls._albums_prefix
 
     @classmethod
@@ -334,9 +336,9 @@ class DirectoryIndex(models.Model):
         Returns:
             Tuple of (success, record). success is True whenever a record was
             created, updated, or found already up to date; (False, None) is
-            returned when the directory does not exist on the filesystem
-            (stat failure) or lies outside the albums root (rejected — no
-            row is ever created for out-of-tree paths).
+            returned when the path does not exist on the filesystem (stat
+            failure), is not a directory, or lies outside the albums root
+            (rejected — no row is ever created for out-of-tree paths).
         """
         # Normalize once and compute SHA once
         fqpn_directory = normalize_fqpn(fqpn_directory)
@@ -382,6 +384,8 @@ class DirectoryIndex(models.Model):
             stat_info = Path(fqpn_directory).stat()
         except (FileNotFoundError, OSError):
             return (False, None)  # Return None when directory doesn't exist
+        if not stat.S_ISDIR(stat_info.st_mode):
+            return (False, None)
 
         # Fast path: skip the write entirely when the stored record already
         # matches the filesystem and its parent link is correct. The
@@ -1083,29 +1087,71 @@ class DirectoryIndex(models.Model):
         # suffix first. Stops at two components — never a bare basename.
         components = [part for part in path.split(os.sep) if part]
         for start in range(len(components) - 1):
-            suffix = os.sep + os.sep.join(components[start:]) + os.sep
-            for candidate in dict.fromkeys((suffix, suffix.replace(" ", "_"))):
-                matches = list(
-                    cls.objects.filter(
-                        fqpndirectory__startswith=albums_root,
-                        fqpndirectory__endswith=candidate,
-                        delete_pending=False,
-                    )[:2]
+            matches = cls._ending_with(components[start:])
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                logger.warning(
+                    "Ambiguous alias target %s — suffix %s matches multiple gallery directories: %s",
+                    path,
+                    os.sep.join(components[start:]),
+                    ", ".join(match.fqpndirectory for match in matches),
                 )
-                if len(matches) == 1:
-                    return matches[0]
-                if len(matches) > 1:
-                    logger.warning(
-                        "Ambiguous alias target %s — suffix %s matches multiple gallery directories: %s",
-                        path,
-                        candidate,
-                        ", ".join(match.fqpndirectory for match in matches),
-                    )
-                    return None
+                return None
         logger.warning(
             "No gallery match for alias target %s — gallery copy missing or not yet scanned",
             path,
         )
+        return None
+
+    @classmethod
+    def _ending_with(cls, folder_names: list[str]) -> list[Self]:
+        """Return up to two gallery directories whose path ends with these folder names.
+
+        Names with spaces are also tried with underscores, when the first form matches nothing.
+        """
+        suffix = os.path.join(os.sep, *folder_names, "")
+        for candidate in dict.fromkeys((suffix, suffix.replace(" ", "_"))):
+            matches = list(
+                cls.objects.filter(
+                    fqpndirectory__startswith=cls.get_albums_root(),
+                    fqpndirectory__endswith=candidate,
+                    delete_pending=False,
+                )[:2]
+            )
+            if matches:
+                return matches
+        return []
+
+    @classmethod
+    def find_by_last_folders(cls, folder_names: list[str], link_name: str) -> DirectoryIndex | None:
+        """
+        Locate a gallery directory by the last folder names of its path.
+
+        Args:
+            folder_names: Lowercase folder names, outermost first. Two or more
+                are needed, as in find_by_physical_path().
+            link_name: The link file's name, for the log
+
+        Returns:
+            The only directory whose path ends with all the names, or None
+            when there is none or more than one (details are logged).
+        """
+        path = os.sep.join(folder_names)
+        if len(folder_names) < 2:
+            logger.warning("Link %s needs at least two folder names, separated by '__'", link_name)
+            return None
+        matches = cls._ending_with(folder_names)
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            logger.warning(
+                "Link %s matches more than one folder, add another folder name: %s",
+                link_name,
+                ", ".join(match.fqpndirectory for match in matches),
+            )
+        else:
+            logger.warning("Skipping link with broken target: %s → %s", link_name, path)
         return None
 
     @staticmethod
@@ -1114,7 +1160,6 @@ class DirectoryIndex(models.Model):
         sort: int,
         select_related: Sequence[str],
         prefetch_related: Sequence[str],
-        user: _AnyUser | None = None,
     ) -> QuerySet[DirectoryIndex]:
         """
         Return directories matching the provided SHA256 list
@@ -1124,9 +1169,6 @@ class DirectoryIndex(models.Model):
             sort: The sort order of the dirs (0-2)
             select_related: Related fields to select (required)
             prefetch_related: Related fields to prefetch (required)
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key). None (default) — byte-identical
-                to the query before this parameter existed.
 
         Returns: The sorted query of directories matching the SHA256 list
         """
@@ -1134,24 +1176,17 @@ class DirectoryIndex(models.Model):
             raise ValueError("select_related parameter is required")
         if prefetch_related is None:
             raise ValueError("prefetch_related parameter is required")
-        # Deferred: avoids a module-load-time cycle — .favorite imports back
-        # into this chain via quickbbs.models.
-        # pylint: disable-next=import-outside-toplevel
-        from .favorite import Favorite
-
         dirs = DirectoryIndex.objects.filter(dir_fqpn_sha256__in=sha256_list, delete_pending=False)
         if select_related:
             dirs = dirs.select_related(*select_related)
         if prefetch_related:
             dirs = dirs.prefetch_related(*prefetch_related)
-        dirs = Favorite.annotate_is_favorited(dirs, user, target_field="directory")
         return dirs.order_by(*SORT_MATRIX[sort])
 
     def _distinct_file_pks(
         self,
         sort: int,
         additional_filters: dict[str, Any] | None = None,
-        user: _AnyUser | None = None,
     ) -> QuerySet:
         """
         Return a values("pk") queryset of this directory's files, deduplicated by file_sha256.
@@ -1170,25 +1205,13 @@ class DirectoryIndex(models.Model):
         Args:
             sort: Sort order to apply (0-2)
             additional_filters: Additional Django ORM filters to apply
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key), or None for the no-favorite path.
-                When a file_sha256 has duplicate rows across directories,
-                DISTINCT ON's leading (file_sha256, -is_favorited, ...)
-                ordering means the favorited instance is preferred as the
-                representative row.
 
         Returns:
             QuerySet selecting one PK per distinct file_sha256, for use as a
             pk__in subquery.
         """
         additional_filters = additional_filters or {}
-        # Deferred: avoids a module-load-time cycle — .favorite imports back
-        # into this chain via quickbbs.models.
-        # pylint: disable-next=import-outside-toplevel
-        from .favorite import Favorite
-
         queryset = self.FileIndex_entries.filter(delete_pending=False, **additional_filters)
-        queryset = Favorite.annotate_is_favorited(queryset, user, target_field="file")
         return queryset.order_by("file_sha256", *SORT_MATRIX[sort]).distinct("file_sha256").values("pk")
 
     @overload
@@ -1247,9 +1270,8 @@ class DirectoryIndex(models.Model):
                         use filetype relations, so step 2 falls back to full rows;
                         step 1 always selects PKs only regardless of this parameter.
             select_related: List of related fields to select (required)
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key). None (default) — the query is
-                byte-identical to before this parameter existed.
+            user: When given, each file is annotated with whether this user
+                favorited it (is_favorited). The order is the same for everyone.
 
         Returns: QuerySet[FileIndex] when distinct=False, list[FileIndex] when distinct=True
 
@@ -1288,7 +1310,7 @@ class DirectoryIndex(models.Model):
             # file_sha256 as first ORDER BY field, disrupting user's sort order).
             # _distinct_file_pks selects only the PK column — the ORDER BY joins
             # need no select_related/only decoration.
-            distinct_pks = self._distinct_file_pks(sort, additional_filters, user=user)
+            distinct_pks = self._distinct_file_pks(sort, additional_filters)
 
             # Step 2: Wrap the subquery with the user's sort order — a single
             # round-trip; the deduplicated PK set never leaves the database.
@@ -1320,17 +1342,14 @@ class DirectoryIndex(models.Model):
         files = files.order_by(*SORT_MATRIX[sort])
         return files
 
-    # Explicit key normalizes keyword and positional calls to hashkey(self, sort, user);
+    # Explicit key normalizes keyword and positional calls to hashkey(self, sort);
     # cachetools' default key would store get_distinct_file_shas(sort=1) under
-    # hashkey(self, sort=1), which clear_layout_cache_for_directories() (which
-    # pops the positional hashkey(stub, sort, user_pk)) could never find.
-    # user_pk (not the user object) keys the cache: user objects aren't stably
-    # hashable/comparable across requests the way a pk int is.
+    # hashkey(self, sort=1), a second entry for the same list.
     @cachedmethod(
         lambda _self: distinct_files_cache,
-        key=lambda self, sort=0, user=None: hashkey(self, sort, user.pk if user is not None and user.is_authenticated else None),
+        key=lambda self, sort=0: hashkey(self, sort),
     )
-    def get_distinct_file_shas(self, sort: int = 0, user: _AnyUser | None = None) -> list[str]:
+    def get_distinct_file_shas(self, sort: int = 0) -> list[str]:
         """
         Get distinct file SHA256s for this directory with caching.
 
@@ -1338,10 +1357,8 @@ class DirectoryIndex(models.Model):
         Instead of caching full FileIndex objects (~1KB each), it caches only SHA256 strings
         (~64 bytes each), reducing memory usage by ~94%.
 
-        Cache key: (self, sort, user.pk) - directory instance, sort order,
-        and requesting user (None for anonymous/no-user calls, which are
-        byte-identical to the pre-favorites query and share one cache entry
-        across all anonymous requests).
+        Cache key: (self, sort) - directory instance and sort order. The
+        list is the same for every user.
         Allows efficient pagination across multiple pages without re-fetching distinct files.
 
         Performance Impact:
@@ -1349,21 +1366,16 @@ class DirectoryIndex(models.Model):
           inside the outer SHA256 values_list query, so no FileIndex objects,
           joined rows, or PK lists are materialized in Python
         - Subsequent calls: Returns cached list (instant, no DB query)
-        - Memory: ~64KB per 1,000 files (just SHA256 strings), multiplied by
-          active authenticated-user count now that the key includes user.pk
+        - Memory: ~64KB per 1,000 files (just SHA256 strings)
 
         Cache Invalidation:
         Automatically cleared by clear_layout_cache_for_directories() when:
         - Directory contents change (cache_watcher)
         - Thumbnails are generated (web views)
         - File properties change (management commands)
-        - A favorite affecting this directory is toggled (Favorite.toggle())
 
         Args:
             sort: Sort order to apply (0-2)
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key). None (default) — byte-identical
-                to the query before this parameter existed.
 
         Returns:
             List of unique_sha256 strings for distinct files in the directory,
@@ -1375,14 +1387,10 @@ class DirectoryIndex(models.Model):
         # FileIndex objects, joined rows, or PK lists materialized in Python.
         # Import here to avoid circular import at module level
         # pylint: disable-next=import-outside-toplevel
-        from .favorite import Favorite
-
-        # pylint: disable-next=import-outside-toplevel
         from .fileindex import FileIndex as FileIndexModel
 
-        distinct_pks = self._distinct_file_pks(sort, user=user)
+        distinct_pks = self._distinct_file_pks(sort)
         queryset = FileIndexModel.objects.filter(pk__in=distinct_pks)
-        queryset = Favorite.annotate_is_favorited(queryset, user, target_field="file")
         # cast: unique_sha256 is nullable in the schema (django-stubs types the
         # values_list element as str | None), but scanned files carry a SHA and
         # existing behavior keeps any transient NULL rows in the list rather
@@ -1395,9 +1403,9 @@ class DirectoryIndex(models.Model):
     # Same key normalization as get_distinct_file_shas — see the note there.
     @cachedmethod(
         lambda _self: all_files_shas_cache,
-        key=lambda self, sort=0, user=None: hashkey(self, sort, user.pk if user is not None and user.is_authenticated else None),
+        key=lambda self, sort=0: hashkey(self, sort),
     )
-    def get_all_file_shas(self, sort: int = 0, user: _AnyUser | None = None) -> list[str]:
+    def get_all_file_shas(self, sort: int = 0) -> list[str]:
         """
         Get all file SHA256s for this directory (duplicates included) with caching.
 
@@ -1406,27 +1414,19 @@ class DirectoryIndex(models.Model):
         navigation (build_context_info) and gallery pagination (layout_manager)
         share this list, so prev/next ordering and page boundaries agree even
         for rows with tied sort keys — the DB is consulted once per
-        (directory, sort, user) instead of re-deriving positions per request.
+        (directory, sort) instead of re-deriving positions per request.
 
-        Cache key: (self, sort, user.pk) — directory instance, sort order,
-        and requesting user, identical shape to distinct_files_cache, and
+        Cache key: (self, sort) — identical to distinct_files_cache, and
         invalidated alongside it by clear_layout_cache_for_directories().
 
         Args:
             sort: Sort order to apply (0-2)
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key). None (default) — byte-identical
-                to the query before this parameter existed.
 
         Returns:
             List of unique_sha256 strings for all non-deleted files in the
             directory, sorted according to sort order
         """
-        # pylint: disable-next=import-outside-toplevel
-        from .favorite import Favorite
-
         queryset = self.FileIndex_entries.filter(delete_pending=False)
-        queryset = Favorite.annotate_is_favorited(queryset, user, target_field="file")
         # cast: same nullable unique_sha256 rationale as get_distinct_file_shas.
         return cast(
             "list[str]",
@@ -1446,6 +1446,9 @@ class DirectoryIndex(models.Model):
             2 — any other file whose type can have a thumbnail
                 (filetypes.thumbnail_extensions())
 
+        A file whose thumbnail could not be made (is_generic_icon) is never
+        chosen.
+
         The flagged=0 tier folds the previous flagged-cover short-circuit
         under the thumbnailable filter; this is safe because cover_image is
         only ever set on files chosen from the thumbnailable set
@@ -1459,7 +1462,7 @@ class DirectoryIndex(models.Model):
         files = cast(
             "QuerySet[FileIndex]",
             self.files_in_dir(sort=0, select_related=FILEINDEX_SR_FILETYPE),
-        ).filter(filetype__in=filetypes.thumbnail_extensions())
+        ).filter(filetype__in=filetypes.thumbnail_extensions(), is_generic_icon=False)
 
         return (
             files.annotate(
@@ -1491,9 +1494,8 @@ class DirectoryIndex(models.Model):
                         Useful when only paths or IDs are needed for comparison.
             select_related: List of related fields to select (required)
             prefetch_related: List of related fields to prefetch (required)
-            user: Requesting user for favorite-first ordering (DIR_SORT_MATRIX's
-                leading -is_favorited key). None (default) — the query is
-                byte-identical to before this parameter existed.
+            user: When given, each directory is annotated with whether this user
+                favorited it (is_favorited). The order is the same for everyone.
 
         Returns: The sorted query of directories
 
@@ -1545,12 +1547,13 @@ class DirectoryIndex(models.Model):
             Django URL object
 
         """
-        webpath = self.fqpndirectory.removeprefix(self.get_albums_prefix())
-        # URL-encode each path component while preserving / separators
-        parts = webpath.split("/")
-        encoded_parts = [quote(part, safe="") for part in parts]
-        webpath = "/".join(encoded_parts)
-        return reverse("directories") + webpath
+        return self._web_address(self.fqpndirectory)
+
+    @classmethod
+    def _web_address(cls, fqpn: str) -> str:
+        """Return the gallery address of a stored directory path, each folder name percent-encoded."""
+        webpath = disk_path_to_web_path(fqpn.removeprefix(cls.get_albums_prefix()))
+        return reverse("directories") + "/".join(quote(part, safe="") for part in webpath.split("/"))
 
     # pylint: disable-next=unused-argument
     def get_thumbnail_url(self, size=None) -> str:
@@ -1585,11 +1588,8 @@ class DirectoryIndex(models.Model):
             Dict with 'url' (percent-encoded, reverse("directories")-prefixed)
             and 'name' (human-readable) keys
         """
-        webpath = fqpn.removeprefix(DirectoryIndex.get_albums_prefix()).rstrip("/")
-        parts = webpath.split("/")
-        encoded_path = "/".join(quote(part, safe="") for part in parts)
-        name = unquote(parts[-1]) if parts and parts[-1] else ""
-        return {"url": reverse("directories") + encoded_path, "name": name}
+        path = fqpn.rstrip(os.sep)
+        return {"url": DirectoryIndex._web_address(path), "name": unquote(path.rpartition(os.sep)[2])}
 
     def get_prev_next_siblings(self, sort_order: int = 0) -> tuple[dict | None, dict | None]:
         """
@@ -2007,7 +2007,7 @@ class DirectoryIndex(models.Model):
             fileext = fs_entry.suffix.lower() if fs_entry.suffix else ""
             # Only batch non-link files (links are hashed individually
             # in FileIndex.from_filesystem).
-            if fileext and fileext != "." and fileext not in (".link", ".alias"):
+            if fileext and fileext != "." and fileext not in (".link", ".alias", ".lnk"):
                 new_file_paths.append(str(fs_entry))
 
         # Parallel SHA256 computation for new files
@@ -2040,7 +2040,7 @@ def get_ordered_sibling_dirs(parent_pk: int, sort: int) -> list[tuple[str, str]]
 
     Shared, cached source for sibling-directory ordering: consumed by
     DirectoryIndex.get_prev_next_siblings() (prev/next navigation links) and
-    frontend.managers.layout_manager() (page_locale computation), replacing
+    frontend.managers.page_in_parent(), replacing
     the per-request sibling fetch each of those previously performed.
 
     Results are cached in sibling_dirs_cache keyed hashkey(parent_pk, sort)
@@ -2056,22 +2056,8 @@ def get_ordered_sibling_dirs(parent_pk: int, sort: int) -> list[tuple[str, str]]
     Returns:
         Ordered list of (dir_fqpn_sha256, fqpndirectory) tuples for the
         parent's subdirectories, excluding delete-pending rows.
-
-    Note:
-        Sibling navigation order is NOT favorite-aware; favorite-first
-        ordering applies to gallery listings only. DIR_SORT_MATRIX's
-        leading -is_favorited key still needs an is_favorited annotation
-        on any queryset it orders, so this always annotates the
-        `Value(False, ...)` no-op constant, NEVER a user-correlated
-        Exists.
     """
-    # Deferred: avoids a module-load-time cycle — .favorite imports back
-    # into this chain via quickbbs.models.
-    # pylint: disable-next=import-outside-toplevel
-    from .favorite import Favorite
-
     queryset = DirectoryIndex.objects.filter(parent_directory=parent_pk, delete_pending=False)
-    queryset = Favorite.annotate_is_favorited(queryset, None, target_field="directory")
     # cast: dir_fqpn_sha256 is nullable in the schema (django-stubs types the
     # tuple element as str | None), but add_directory() always computes it, so
     # every stored row carries a SHA.
@@ -2172,19 +2158,6 @@ def update_database_from_disk(directory_record: DirectoryIndex, unchanged: list[
     # subdirectories already changed.
     dirs_changed = directory_record.sync_subdirectories(listing.directories)
     files_changed = directory_record.sync_files(listing.files, bulk_size)
-
-    # A newly-appeared .inkj file gets its FileIndex row from sync_files()
-    # above, same as any other file type, but still needs turning into a
-    # playable Story — the live-web counterpart to `manage.py scan
-    # --add_files`'s ingest_stories() pass, scoped to just this directory.
-    # Only worth the query when something on disk actually changed.
-    # Inline import: quickbbs -> interactive_fiction would otherwise be a
-    # reverse dependency (interactive_fiction already imports quickbbs.models).
-    if files_changed:
-        # pylint: disable-next=import-outside-toplevel
-        from interactive_fiction.ingestion import ingest_stories_in_directory
-
-        ingest_stories_in_directory(directory_record)
 
     # Cache the result using the directory record
     if unchanged is None or dirs_changed or files_changed:

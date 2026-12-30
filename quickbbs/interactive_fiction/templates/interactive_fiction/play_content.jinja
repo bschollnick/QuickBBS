@@ -1,4 +1,4 @@
-<!-- Play content partial: transcript + story text + choices for the current turn. -->
+{# Play content partial: transcript + story text + choices for the current turn. #}
 {#- A turn's sections (if_session.turn_sections): a stacked section draws its cells in order; a table draws each
     row as a grid with the section's columns, so a short row leaves its remaining cells empty. -#}
 {% macro turn_cell(cell) -%}
@@ -72,6 +72,7 @@
                   hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
                   class="if-choices">
                 <input type="hidden" name="turn_count" value="{{ turn_count }}">
+                <input type="hidden" name="turn_token" value="{{ turn_token }}">
                 <div class="buttons">
                     {# Shortcut keys number the choices as shown; "value" keeps
                        each choice's own story index, since a compass in the
@@ -124,6 +125,8 @@
                 document.removeEventListener("keydown", onKeydown);
                 return;
             }
+            // Cmd+1 and the like belong to the browser.
+            if (event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
             var button = content.querySelector('.if-choice-button[data-choice-key="' + event.key + '"]');
             if (button) button.click();
         }

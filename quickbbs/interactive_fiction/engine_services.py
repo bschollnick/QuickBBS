@@ -4,8 +4,8 @@
 anything, `InkRuntimeState` should be given, and **the ONLY place allowed
 to branch on `Story.is_engine_trusted`.**
 
-**Per-story API isolation**: a story's bindings come from its OWN
-its manifest's own `REQUIRED_PLUGINS`, never a flat merge of every globally-enabled
+**Per-story API isolation**: a story's bindings come from its
+manifest's own `REQUIRED_PLUGINS`, never a flat merge of every globally-enabled
 API. Two stories can each opt into `"scheduling"` independently; neither's
 row, config, or resulting bindings are visible to the other.
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -42,8 +43,9 @@ from ink_engine.discovery import game_package
 from ink_engine.engine import BindingSandbox, load_list_defs
 from ink_engine.game_folder import GameFolderError, plugin_denied_text
 from ink_engine.game_panel import CommandResult, GamePanel
-from ink_engine.game_source import GameSourceError
+from ink_engine.game_source import GameSource, GameSourceError, ZipGameSource
 
+from interactive_fiction.bundle_media import bundle_source
 from interactive_fiction.engine_api import discover_api_descriptors
 from interactive_fiction.ingestion import read_manifest_value
 from interactive_fiction.models import (
@@ -238,34 +240,35 @@ def _canonical_path(path: str) -> str:
         return str(path).lower()
 
 
-def game_folder_for(story: Story) -> Path | None:
-    """Return the game folder a story was ingested from, if any.
+def game_path_for(story: Story) -> Path | None:
+    """Return the bundle or game folder a story is played from, if any.
 
-    A story is tied to its game folder by `source_fqfn` living inside it —
-    the same linkage `engine_api._game_folder_is_trusted` uses — so the
-    folder is read back off that path rather than from a dedicated field,
-    which deliberately does not exist: the game's own manifest is already
-    the single source of truth for everything about a game, and copying
-    its values onto columns would give each of them two homes that could
-    disagree.
+    Read back off `source_fqfn`: the game's own manifest is the single
+    source of truth about a game, so no column repeats its values.
 
     Args:
-        story: The story whose game folder is wanted.
+        story: The story whose game is wanted.
 
     Returns:
-        The folder's path, or None for a story with no game folder (every
-        uploaded story, and any whose `source_fqfn` is outside the games
-        tree).
+        The bundle's path, or the game folder's for a folder story; None
+        for an uploaded story, and for one whose `source_fqfn` is outside
+        the games tree.
     """
     games_root_path = Path(DirectoryIndex.get_albums_root()) / "interactive_fiction"
-    games_root = _canonical_path(str(games_root_path)).rstrip("/") + "/"
+    games_root = _canonical_path(str(games_root_path)).rstrip(os.sep) + os.sep
     source = _canonical_path(str(story.source_fqfn))
     if not source.startswith(games_root):
         return None
-    remainder = source[len(games_root) :].strip("/")
+    remainder = source[len(games_root) :].strip(os.sep)
     if not remainder:
         return None
-    return games_root_path / remainder.split("/", maxsplit=1)[0]
+    return story.bundle_path or games_root_path / remainder.split(os.sep, maxsplit=1)[0]
+
+
+def _game_files(story: Story) -> GameSource | Path | None:
+    """Return the story's open bundle or its game folder, or None when it has neither or the bundle cannot be opened."""
+    game = game_path_for(story)
+    return bundle_source(game) if game is not None and story.bundle_path is not None else game
 
 
 def _game_module(story: Story, module_stem: str) -> Any:
@@ -288,8 +291,8 @@ def _game_module(story: Story, module_stem: str) -> Any:
     if not story.is_engine_trusted:
         return None
 
-    game_dir = game_folder_for(story)
-    if game_dir is None:
+    game = _game_files(story)
+    if game is None:
         return None
 
     # Puts a trusted game's parent directory on sys.path as a side effect;
@@ -297,7 +300,8 @@ def _game_module(story: Story, module_stem: str) -> Any:
     # not matter.
     discover_api_descriptors()
     try:
-        return importlib.import_module(f"{game_package(game_dir)}.{module_stem}")
+        package = game.package if isinstance(game, ZipGameSource) else game_package(Path(str(game)))
+        return importlib.import_module(f"{package}.{module_stem}")
     except (ModuleNotFoundError, ValueError):
         return None
 
@@ -309,7 +313,7 @@ def game_panel_action(story: Story, engine_state: dict[str, Any], globals_: dict
     panel decides both what actions its rows offer and what each one says.
     Kept separate because it is answered per click rather than per page
     render, and because it must never mutate — see
-    `views.play_panel_action` for why a panel action does not advance a
+    `panel_views.play_panel_action` for why a panel action does not advance a
     turn.
 
     **Also receives real bindings and globals**
@@ -321,7 +325,7 @@ def game_panel_action(story: Story, engine_state: dict[str, Any], globals_: dict
     stateful API (e.g. `player_is_possessing`), not just the item
     catalog's static text. Since this path is read-only by contract (the
     caller never persists `engine_state` afterward — see
-    `views.play_panel_action`), handing it real bindings is safe: a
+    `panel_views.play_panel_action`), handing it real bindings is safe: a
     game's `panel_action` may call any binding to READ state, but nothing
     it does here is ever saved.
 
@@ -355,7 +359,7 @@ def game_panel_command(story: Story, engine_state: dict[str, Any], globals_: dic
 
     **This mutates `engine_state` AND `globals_` in place**, like a
     stateful binding invoked mid-turn. The caller
-    (`views.play_panel_command`) owns the turn-count guard, the
+    (`panel_views.play_panel_command`) owns the turn-count guard, the
     `transaction.atomic()` wrapper, and persisting both back onto
     `CurrentGame` afterward.
 
@@ -500,14 +504,14 @@ def play_layout_for(story: Story) -> str:
 
     Returns:
         A template path from `models.PLAY_LAYOUTS`, falling back to the
-        default layout for a story with no game folder, no manifest, no
+        default layout for a story with no game, no manifest, no
         `PLAY_LAYOUT`, or one naming a layout this engine version lacks.
     """
-    game_dir = game_folder_for(story)
-    if game_dir is None:
+    game = _game_files(story)
+    if game is None:
         return play_layout_template(DEFAULT_PLAY_LAYOUT)
 
-    layout = read_manifest_value(game_dir, "PLAY_LAYOUT", "")
+    layout = read_manifest_value(game, "PLAY_LAYOUT", "")
     if not isinstance(layout, str) or not layout:
         return play_layout_template(DEFAULT_PLAY_LAYOUT)
     if layout not in PLAY_LAYOUTS:

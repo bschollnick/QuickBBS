@@ -1,4 +1,4 @@
-"""WatchdogManager start, stop, shutdown, restart and pending-event processing, driven through mocks.
+"""WatchdogManager start, stop, restart and pending-event processing, driven through mocks.
 
 watchdog.startup and watchdog.stop_observer are patched where cache_watcher.models
 imports them, and threading.Timer is patched, so no real threads or timers are
@@ -17,7 +17,7 @@ from django.test import TestCase
 from cache_watcher.models import (
     WATCHDOG_RESTART_INTERVAL,
     WatchdogManager,
-    optimized_event_buffer,
+    changed_directory_buffer,
 )
 from quickbbs.common import get_dir_sha
 from quickbbs.models import DirectoryIndex
@@ -133,51 +133,6 @@ class TestWatchdogManagerStop(TestCase):
         mock_wdog.stop_observer.assert_not_called()
 
 
-class TestWatchdogManagerShutdown(TestCase):
-    """Tests for WatchdogManager.shutdown()."""
-
-    def setUp(self):
-        self.manager = WatchdogManager()
-
-    def test_shutdown_cancels_restart_timer(self):
-        """Shutdown cancels restart timer."""
-        mock_timer = MagicMock()
-        mock_timer.is_alive.return_value = True
-        self.manager.restart_timer = mock_timer
-        with patch("cache_watcher.models.watchdog"):
-            self.manager.shutdown()
-        mock_timer.cancel.assert_called_once()
-        assert self.manager.restart_timer is None
-
-    def test_shutdown_sets_is_running_false(self):
-        """Shutdown sets is running false."""
-        mock_timer = MagicMock()
-        mock_timer.is_alive.return_value = True
-        with patch("cache_watcher.models.watchdog"), patch("cache_watcher.models.threading.Timer", return_value=mock_timer):
-            self.manager.start()
-        self.manager.restart_timer = mock_timer
-        with patch("cache_watcher.models.watchdog"):
-            self.manager.shutdown()
-        assert self.manager.is_running is False
-
-    def test_shutdown_when_not_running_does_not_raise(self):
-        """Shutdown when not running does not raise."""
-        assert self.manager.is_running is False
-        with patch("cache_watcher.models.watchdog"):
-            self.manager.shutdown()
-
-    def test_shutdown_clears_event_handler(self):
-        """Shutdown clears event handler."""
-        mock_timer = MagicMock()
-        mock_timer.is_alive.return_value = True
-        with patch("cache_watcher.models.watchdog"), patch("cache_watcher.models.threading.Timer", return_value=mock_timer):
-            self.manager.start()
-        self.manager.restart_timer = mock_timer
-        with patch("cache_watcher.models.watchdog"):
-            self.manager.shutdown()
-        assert self.manager.event_handler is None
-
-
 class TestWatchdogManagerRestart(TestCase):
     """Tests for WatchdogManager.restart()."""
 
@@ -214,8 +169,8 @@ class TestWatchdogManagerRestart(TestCase):
     def test_restart_clears_event_buffer(self):
         """Restart clears event buffer."""
         mock_timer = self._mock_timer()
-        optimized_event_buffer.add_event("/some/path")
-        assert optimized_event_buffer.size() > 0
+        changed_directory_buffer.add_event("/some/path")
+        assert changed_directory_buffer.size() > 0
 
         with (
             patch("cache_watcher.models.watchdog"),
@@ -226,7 +181,7 @@ class TestWatchdogManagerRestart(TestCase):
             self.manager.restart_timer = mock_timer
             self.manager.restart()
 
-        assert optimized_event_buffer.size() == 0
+        assert changed_directory_buffer.size() == 0
 
     def test_restart_uses_force_recreate(self):
         """restart() calls start(force_recreate=True) to prevent memory leaks."""
@@ -312,21 +267,21 @@ class TestWatchdogManagerProcessPendingEvents(TestCase):
 
     def setUp(self):
         self.manager = WatchdogManager()
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
 
     def tearDown(self):
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
 
     def test_empty_buffer_returns_immediately(self):
         """No semaphore acquisition when buffer is empty."""
-        assert optimized_event_buffer.size() == 0
+        assert changed_directory_buffer.size() == 0
         with patch("cache_watcher.models.processing_semaphore") as mock_sem:
             self.manager._process_pending_events()
         mock_sem.acquire.assert_not_called()
 
     def test_non_empty_buffer_acquires_semaphore(self):
         """Non empty buffer acquires semaphore."""
-        optimized_event_buffer.add_event("/some/path")
+        changed_directory_buffer.add_event("/some/path")
         mock_sem = MagicMock()
         mock_sem.acquire.return_value = True
         with patch("cache_watcher.models.processing_semaphore", mock_sem), patch("cache_watcher.models.DirectoryIndex") as mock_di:
@@ -336,7 +291,7 @@ class TestWatchdogManagerProcessPendingEvents(TestCase):
 
     def test_semaphore_released_after_processing(self):
         """Semaphore released after processing."""
-        optimized_event_buffer.add_event("/some/path")
+        changed_directory_buffer.add_event("/some/path")
         mock_sem = MagicMock()
         mock_sem.acquire.return_value = True
         with patch("cache_watcher.models.processing_semaphore", mock_sem), patch("cache_watcher.models.DirectoryIndex") as mock_di:
@@ -346,7 +301,7 @@ class TestWatchdogManagerProcessPendingEvents(TestCase):
 
     def test_semaphore_not_acquired_skips_processing(self):
         """If semaphore is held by another thread, processing is skipped gracefully."""
-        optimized_event_buffer.add_event("/some/path")
+        changed_directory_buffer.add_event("/some/path")
         mock_sem = MagicMock()
         mock_sem.acquire.return_value = False  # Can't acquire — another thread holds it
         with patch("cache_watcher.models.processing_semaphore", mock_sem), patch("cache_watcher.models.DirectoryIndex") as mock_di:
@@ -363,10 +318,10 @@ class TestPendingEventsAddNewDirectories(AlbumsRootTestCase):
 
     def setUp(self):
         super().setUp()
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
 
     def tearDown(self):
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
         super().tearDown()
 
     def test_a_new_directory_gets_an_index_row_and_its_parent_is_invalidated(self):
@@ -375,7 +330,7 @@ class TestPendingEventsAddNewDirectories(AlbumsRootTestCase):
         parent.mark_scanned()
         new_path = os.path.join(self.albums_dir, "parent", "new")
         os.makedirs(new_path)
-        optimized_event_buffer.add_event(new_path)
+        changed_directory_buffer.add_event(new_path)
 
         self.keep_connection_open("cache_watcher.models")
         WatchdogManager()._process_pending_events()

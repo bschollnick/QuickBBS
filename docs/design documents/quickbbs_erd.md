@@ -1,7 +1,7 @@
 # quickbbs — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-27  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -147,7 +147,7 @@ here for completeness, not because the rest of the app depends on it.
 `file_unique_sha256`/`dir_fqpn_sha256`, enforced by the `favorite_exactly_one_target`
 CheckConstraint. The target has no foreign key, so a favorite survives its target's row
 being deleted and re-indexed. `Favorite` is read and written from `frontend/views.py` (`Favorite.toggle()`,
-`Favorite.for_user()`).
+`Favorite.for_user()`, which lists every favorite or only those directly inside one directory).
 
 **[`filetypes`](filetypes_erd.md) is the one table every other model points at, never
 the reverse.** Both `DirectoryIndex.filetype` and `FileIndex.filetype` are `DB_CASCADE`

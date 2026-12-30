@@ -24,9 +24,7 @@
         <div>
             <div class="{{ frame_class }}" id="{{ frame_id }}">
                 {% if is_textual %}
-                    <p class="has-text-left">
-                        {{ html|safe }}
-                    </p>
+                    <div class="has-text-left">{{ html|safe }}</div>
                 {% elif filetype.is_movie %}
                     <div class="has-text-centered">
                         <video class="responsive-video" controls playsinline
@@ -38,8 +36,8 @@
                 {% elif filetype.is_pdf %}
                     <div class="has-text-centered">
                         <figure class="image">
-                            <a href="/resources/javascript/pdfjs/web/viewer.html?file={{ download_uri }}" id="image_link">
-                                <img id="display_image" class="responsive-image" src="{{ thumbnail_uri }}"/>
+                            <a href="/resources/javascript/pdfjs/web/viewer.html?file={{ download_uri|urlencode }}" id="image_link">
+                                <img id="display_image" class="responsive-image" src="{{ thumbnail_uri }}" alt="{{ filename }}"/>
                             </a>
                         </figure>
                     </div>
@@ -52,7 +50,7 @@
                         <figure class="image">
                             <a href="{{ download_uri }}" id="image_link">
                                 <img id="display_image" class="responsive-image"
-                                     src="{{ download_uri if is_animated else thumbnail_uri }}"/>
+                                     src="{{ download_uri if is_animated else thumbnail_uri }}" alt="{{ filename }}"/>
                             </a>
                         </figure>
                     </div>

@@ -4,11 +4,13 @@
 {% set show_next_tab = false %}
 {% set show_download = false %}
 
-{% set up_url = up_uri ~ "?page=" ~ page_locale ~ "&sort=" ~ sort %}
-{% set up_url_newwin = up_url ~ "&newwin=True" %}
-{% set first_url = "?page=1&sort=" ~ sort %}
-{% set prev_url = ("?page=" ~ (current_page - 1) ~ "&sort=" ~ sort) if current_page > 1 else None %}
-{% set next_url = ("?page=" ~ (current_page + 1) ~ "&sort=" ~ sort) if current_page < total_pages else None %}
-{% set last_url = "?page=" ~ total_pages ~ "&sort=" ~ sort %}
+{% set up_url = up_uri|urlencode ~ "?page=" ~ page_locale ~ "&sort=" ~ sort %}
+{# The page links keep the open tab; Go Up always opens the full listing. #}
+{% set view_param = "&view=favorites" if favorites_only else "" %}
+{% set page_url = webpath|urlencode ~ ("?view=favorites" if favorites_only else "") %}
+{% set first_url = "?page=1&sort=" ~ sort ~ view_param %}
+{% set prev_url = ("?page=" ~ (current_page - 1) ~ "&sort=" ~ sort ~ view_param) if current_page > 1 else None %}
+{% set next_url = ("?page=" ~ (current_page + 1) ~ "&sort=" ~ sort ~ view_param) if current_page < total_pages else None %}
+{% set last_url = "?page=" ~ total_pages ~ "&sort=" ~ sort ~ view_param %}
 
 {% include 'components/pagination_sidebar.jinja' %}

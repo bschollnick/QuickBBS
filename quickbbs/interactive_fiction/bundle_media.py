@@ -18,18 +18,22 @@ import hashlib
 import logging
 import os
 import re
-from collections.abc import Iterator
+import zlib
 from pathlib import Path
 from typing import IO, Any
 
 from django.conf import settings
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import HttpRequest, HttpResponse, StreamingHttpResponse
+from django.http.response import HttpResponseBase
+from django.utils.cache import get_conditional_response
 from ink_engine.discovery import mount_game
 from ink_engine.game_source import GameSource, GameSourceError, open_game_source
 from ink_engine.media_resolver import FilesystemMediaResolver, cover_image_path, prose_styles_path
 
+from quickbbs.file_streaming import file_chunks
 from quickbbs.MonitoredCache import ThreadSafeLRUCache
 from thumbnails.engine.engine import create_thumbnails_from_bytes
+from thumbnails.engine.exceptions import MediaProcessingError
 from thumbnails.models import ThumbnailFiles
 
 logger = logging.getLogger(__name__)
@@ -153,7 +157,7 @@ def _game_resolver(bundle_path: Path):
 
 
 #: QuickBBS's own namespace for a character-creation option's image
-#: (`ingestion._new_game_field_image_tag`). These are the game's UI
+#: (`character_creation.jinja`). These are the game's UI
 #: assets, not story content, so the game's own story-tag resolver knows
 #: nothing about them.
 NEW_GAME_TAG_PREFIX = "newgame:"
@@ -218,12 +222,9 @@ _CONTENT_TYPES = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
     ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
     ".css": "text/css",
 }
-
-#: How much of a video to send per read. A game ships videos up to ~75 MB
-#: and reading one whole into memory per request does not scale.
-_STREAM_CHUNK = 64 * 1024
 
 
 def content_type_for(path: str) -> str:
@@ -231,21 +232,22 @@ def content_type_for(path: str) -> str:
     return _CONTENT_TYPES.get(Path(path).suffix.lower(), "application/octet-stream")
 
 
-def _stream(handle: IO[bytes], remaining: int) -> Iterator[bytes]:
-    """Yield `remaining` bytes from `handle`, then close it."""
-    try:
-        while remaining > 0:
-            chunk = handle.read(min(_STREAM_CHUNK, remaining))
-            if not chunk:
-                return
-            remaining -= len(chunk)
-            yield chunk
-    finally:
-        handle.close()
+def is_picture_or_video(path: str) -> bool:
+    """Return whether `path` is a file type the story image and video addresses may serve."""
+    return content_type_for(path).startswith(("image/", "video/"))
 
 
-def open_member(bundle_path: Path, member: str, *, start: int = 0) -> tuple[IO[bytes], int] | None:
-    """Open one file inside a bundle for reading, seeked to `start`.
+def _member_etag(bundle_path: Path, member: str) -> str | None:
+    """Return an ETag that changes when the bundle's file does, or None when it cannot be read."""
+    stamp = _file_stamp(bundle_path)
+    if stamp is None:
+        return None
+    size, modified = stamp
+    return f'"{size:x}-{modified:x}-{zlib.crc32(member.encode("utf-8")):x}"'
+
+
+def open_member(bundle_path: Path, member: str) -> tuple[IO[bytes], int] | None:
+    """Open one file inside a bundle for reading.
 
     Media is STORED rather than deflated (13,047 of one measured game
     bundle's 13,066 entries), so a seek is a seek and a Range request costs no
@@ -254,7 +256,6 @@ def open_member(bundle_path: Path, member: str, *, start: int = 0) -> tuple[IO[b
     Args:
         bundle_path: The bundle to read from.
         member: The path within it, as `resolve_tag_in_bundle()` answers.
-        start: Byte offset to begin at.
 
     Returns:
         `(handle, total_size)`, or None when the bundle or member is
@@ -268,8 +269,6 @@ def open_member(bundle_path: Path, member: str, *, start: int = 0) -> tuple[IO[b
     except GameSourceError as error:
         logger.warning("interactive_fiction.bundle_media: reading '%s' from '%s': %s", member, bundle_path.name, error)
         return None
-    if start:
-        handle.seek(start)
     return handle, size
 
 
@@ -298,54 +297,76 @@ def prose_styles_member(bundle_path: Path) -> str | None:
     return prose_styles_path(source) if source is not None else None
 
 
-def serve_member(request, bundle_path: Path, member: str, *, ranged: bool = False):
+def serve_member(request: HttpRequest, bundle_path: Path, member: str, *, cache_control: str, ranged: bool = False) -> HttpResponseBase:
     """Serve one file from inside a bundle as an HTTP response.
 
     Args:
-        request: The incoming request, read for a Range header.
+        request: The incoming request, read for its conditional and Range headers.
         bundle_path: The bundle to read from.
         member: The path within it.
+        cache_control: The `Cache-Control` value to send.
         ranged: Whether to honour a Range request. Videos need it for a
             browser to seek; images are sent whole.
 
     Returns:
-        A streaming 200, a 206 for a satisfied Range request, or 404 when
-        the member is missing.
+        A 200, streamed for a picture or video, a 304 when the browser's copy is current, a 206
+        for a satisfied Range request, or 404 when the member is missing.
     """
     opened = open_member(bundle_path, member)
     if opened is None:
         return HttpResponse(status=404)
     handle, size = opened
-    content_type = content_type_for(member)
+    etag = _member_etag(bundle_path, member)
 
-    response: HttpResponse | StreamingHttpResponse
-    range_header = request.META.get("HTTP_RANGE", "") if ranged else ""
-    match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-    if match:
+    conditional = get_conditional_response(request, etag=etag)
+    if conditional is not None:
         handle.close()
-        start = int(match.group(1))
-        end = int(match.group(2)) if match.group(2) else size - 1
-        end = min(end, size - 1)
-        if start > end:
-            response = HttpResponse(status=416)
-            response["Content-Range"] = f"bytes */{size}"
-            return response
-        reopened = open_member(bundle_path, member, start=start)
-        if reopened is None:
-            return HttpResponse(status=404)
-        handle, _ = reopened
-        length = end - start + 1
-        response = StreamingHttpResponse(_stream(handle, length), status=206, content_type=content_type)
-        response["Content-Range"] = f"bytes {start}-{end}/{size}"
-        response["Content-Length"] = str(length)
-    else:
-        response = StreamingHttpResponse(_stream(handle, size), content_type=content_type)
-        response["Content-Length"] = str(size)
+        conditional["Cache-Control"] = cache_control
+        return conditional
 
+    if is_picture_or_video(member):
+        response = _member_response(
+            request, handle, size, content_type=content_type_for(member), range_header=_range_header(request, etag) if ranged else ""
+        )
+    else:
+        # A stylesheet: small, and AsyncSafeCompressionMiddleware compresses no asynchronous stream.
+        with handle:
+            response = HttpResponse(handle.read(), content_type=content_type_for(member))
     if ranged:
         response["Accept-Ranges"] = "bytes"
+    if etag is not None:
+        response["ETag"] = etag
+    response["Cache-Control"] = cache_control
     response["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+def _range_header(request: HttpRequest, etag: str | None) -> str:
+    """Return the request's Range header, or "" when its If-Range names another version of the file."""
+    if_range = request.headers.get("If-Range")
+    return "" if if_range is not None and if_range != etag else request.headers.get("Range", "")
+
+
+def _member_response(request: HttpRequest, handle: IO[bytes], size: int, *, content_type: str, range_header: str) -> HttpResponseBase:
+    """Return the 200, 206 or 416 response for one open file, which it closes or streams."""
+    match = re.match(r"bytes=(\d+)-(\d*)", range_header)
+    if not match:
+        whole = StreamingHttpResponse(file_chunks(request, lambda: handle, size), content_type=content_type)
+        whole["Content-Length"] = str(size)
+        return whole
+    start = int(match.group(1))
+    end = min(int(match.group(2)) if match.group(2) else size - 1, size - 1)
+    if start > end:
+        handle.close()
+        refused = HttpResponse(status=416)
+        refused["Content-Range"] = f"bytes */{size}"
+        return refused
+    handle.seek(start)
+    length = end - start + 1
+    partial = StreamingHttpResponse(file_chunks(request, lambda: handle, length), status=206, content_type=content_type)
+    partial["Content-Range"] = f"bytes {start}-{end}/{size}"
+    partial["Content-Length"] = str(length)
+    return partial
 
 
 def build_cover_thumbnail(bundle_path: Path):
@@ -377,18 +398,18 @@ def build_cover_thumbnail(bundle_path: Path):
         return None
 
     digest = hashlib.sha256(raw).hexdigest()
-    row, _created = ThumbnailFiles.objects.get_or_create(sha256_hash=digest)
-    if row.small_thumb:
+    row = ThumbnailFiles.objects.filter(sha256_hash=digest).first()
+    if row is not None and row.small_thumb:
         return row
 
     try:
         blobs = create_thumbnails_from_bytes(raw, settings.IMAGE_SIZE, output="JPEG", quality=settings.PIL_IMAGE_QUALITY)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, MediaProcessingError) as error:
         logger.warning("interactive_fiction.bundle_media: cannot thumbnail cover '%s': %s", member, error)
         return None
 
-    row.small_thumb = blobs.images.get("small") or None
-    row.medium_thumb = blobs.images.get("medium") or None
-    row.large_thumb = blobs.images.get("large") or None
-    row.save(update_fields=["small_thumb", "medium_thumb", "large_thumb"])
+    row, _created = ThumbnailFiles.objects.update_or_create(
+        sha256_hash=digest,
+        defaults={f"{size}_thumb": blobs.images.get(size) or None for size in ("small", "medium", "large")},
+    )
     return row

@@ -21,6 +21,11 @@
                                                 PANEL_TARGET_SIDEBAR.
     panel_tabs      [{id, label, icon}]        the panel's faces, if >1
     panel_active_tab id                        which face is showing
+    panel_game_tab  id                         the face the game selected; it
+                                                differs once the reader opens
+                                                another (views.show_panel_tab),
+                                                and play_base.jinja sends both
+                                                with every turn
     panel_sections  [{heading, empty_text, rows}] or, for a section whose
                     layout is "compass", [{heading, layout, exits}] (the
                     exits panel; see play_panel_compass.jinja), or, for
@@ -38,7 +43,7 @@
   genuinely changes the world — Use, Cast — and POSTs to panel-command/ with
   the turn_count guard, same as a story choice; anything else is read-only
   and GETs panel-action/, same as Examine. See engine_services.
-  game_panel_command / views.play_panel_command for what a "command" action
+  game_panel_command / panel_views.play_panel_command for what a "command" action
   actually runs against.
 
   Re-rendered on every turn via hx-swap-oob (views._render_play_content
@@ -47,7 +52,7 @@
   a full page load.
 #}
 {% set panel_target = panel_target|default('if-game-panel') %}
-<div id="{{ panel_target }}" class="if-game-panel" hx-swap-oob="true">
+<div id="{{ panel_target }}" class="if-game-panel" hx-swap-oob="true" data-open-tab="{{ panel_active_tab }}" data-game-tab="{{ panel_game_tab }}">
   {% if panel_tabs and panel_tabs|length > 1 %}
   <div class="if-panel-tabs">
     {% for tab in panel_tabs %}

@@ -38,7 +38,8 @@ from if_session.game_saves import (
 
 from interactive_fiction.game_saves_database import GameSavesDatabase
 from interactive_fiction.models import CurrentGame, Story
-from interactive_fiction.story_access import get_accessible_story
+from interactive_fiction.save_checks import damaged_save_reason
+from interactive_fiction.story_access import get_accessible_story, get_playable_story
 from interactive_fiction.views import (
     _load_game_state,
     _render_play_content,
@@ -103,8 +104,8 @@ def saves_save(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
         slot: The slot index (0..MAX_SAVE_SLOTS_PER_STORY-1).
 
     Returns:
-        A redirect back to the save-slot manager, or 400 if slot is out
-        of the configured range.
+        The "Saved to slot N" page, or 400 if slot is out of the
+        configured range.
 
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
@@ -118,7 +119,7 @@ def saves_save(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
             story.slug,
             slot,
             current_game.state,
-            str(request.POST.get("label", "")),
+            _posted_label(request),
             saves_in=_game_saves_database(request, story),
             maximum_gamesave_slots=settings.MAX_SAVE_SLOTS_PER_STORY,
             saved_at=timezone.now().isoformat(),
@@ -154,7 +155,7 @@ def saves_load(request: HtmxHttpRequest, slug: str, slot: int) -> HttpResponse:
     Raises:
         Http404: If no accessible Story exists, or the slot is empty.
     """
-    story = get_accessible_story(request, slug, defer_compiled=True)
+    story = get_playable_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
 
@@ -213,6 +214,11 @@ def saves_export(request: WSGIRequest, slug: str, slot: int) -> HttpResponse:
     return response
 
 
+def _posted_label(request: WSGIRequest) -> str:
+    """Return the "label" POST field without the NUL characters the database refuses."""
+    return str(request.POST.get("label", "")).replace("\0", "")
+
+
 def _parse_import_slot(request: WSGIRequest) -> int | None:
     """Parse the "slot" POST field for a save import.
 
@@ -240,10 +246,9 @@ def _parse_import_slot(request: WSGIRequest) -> int | None:
 def saves_import(request: WSGIRequest, slug: str) -> HttpResponse:
     """Upload and import a save file into a chosen slot.
 
-    Validates the envelope (matches saves_export()'s own shape:
-    "quickbbs_if_save_version" understood, "story_slug" matches the story
-    being loaded into) before writing anything, and rejects an oversized
-    upload before attempting json.loads at all.
+    Checks the envelope, and that the game in it can be loaded and drawn
+    (`save_checks.damaged_save_reason()`), before writing anything. An
+    oversized upload is refused before it is parsed.
 
     Args:
         request: The incoming request. POST body: "slot" (int),
@@ -251,8 +256,8 @@ def saves_import(request: WSGIRequest, slug: str) -> HttpResponse:
             given). FILES: "save_file" (the exported JSON envelope).
 
     Returns:
-        A redirect back to the save-slot manager, or 400 for a malformed
-        /oversized/mismatched-story upload.
+        The "Saved to slot N" page, or 400 for a malformed, oversized or
+        mismatched-story upload.
 
     Raises:
         Http404: If no accessible Story matches slug.
@@ -268,11 +273,14 @@ def saves_import(request: WSGIRequest, slug: str) -> HttpResponse:
 
     try:
         envelope = json.loads(upload_file.read())
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return HttpResponse(status=400)
 
     # A posted label overrides the file's own; None means "use the file's".
-    posted_label = str(request.POST["label"]) if request.POST.get("label") else None
+    posted_label = _posted_label(request) or None
+    reason = damaged_save_reason(request, story, envelope)
+    if reason:
+        return HttpResponse(reason, status=400, content_type="text/plain; charset=utf-8")
     try:
         import_game_save(
             story.slug,
@@ -380,7 +388,7 @@ def saves_quicksave(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = get_accessible_story(request, slug, defer_compiled=True)
+    story = get_playable_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     current_game = get_object_or_404(CurrentGame, user=request.user, story=story)
@@ -393,7 +401,10 @@ def saves_quicksave(request: WSGIRequest, slug: str) -> HttpResponse:
     # Re-renders the turn the player is already on rather than a
     # confirmation page: a quicksave must not interrupt play. The
     # re-render is what makes the sidebar's Quickload button appear.
-    state = _load_game_state(story, current_game, copy.deepcopy(current_game.state.get("engine_state", {})))
+    try:
+        state = _load_game_state(story, current_game, copy.deepcopy(current_game.state.get("engine_state", {})))
+    except session_state.SaveFormatError as error:
+        return _unreadable_save_response(request, story, error, is_current_game=True)
     return HttpResponse(_render_play_content(request, story, state, current_game.state))
 
 
@@ -413,7 +424,7 @@ def saves_quickload(request: HtmxHttpRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story exists, or there is no quicksave.
     """
-    story = get_accessible_story(request, slug, defer_compiled=True)
+    story = get_playable_story(request, slug, defer_compiled=True)
     if isinstance(story, HttpResponse):
         return story
     try:

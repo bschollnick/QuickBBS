@@ -69,9 +69,8 @@ class VideoBackend(AbstractBackend):
         if not Path(file_path).exists():
             raise FileNotFoundError(f"Video file not found: {file_path}")
         video_data = read_video_info(file_path)
-        height, width = video_data["height"], video_data["width"]
         capture_time = int(video_data["duration"] / 2)  # Capture at half the duration
-        thumbnail = _generate_thumbnail_to_pil(file_path, time_offset=capture_time, width=width, height=height)
+        thumbnail = _generate_thumbnail_to_pil(file_path, time_offset=capture_time)
         images = self._image_backend.render_sizes(thumbnail, sizes, output_format, quality)
         return ThumbnailResult(images, output_format, duration=video_data["duration"])
 
@@ -120,25 +119,16 @@ class VideoBackend(AbstractBackend):
         return ThumbnailResult(self._image_backend.render_sizes(img_copy, sizes, output_format, quality), output_format)
 
 
-def _generate_thumbnail_to_pil(
-    video_path: str | Path,
-    time_offset: str | int = "00:00:10",
-    width: int = 320,
-    height: int = 240,
-) -> Image.Image:
+def _generate_thumbnail_to_pil(video_path: str | Path, time_offset: str | int = "00:00:10") -> Image.Image:
     """
-    Generate a thumbnail from a video file and return it as a PIL Image.
+    Extract one frame from a video file as a PIL Image, at the video's own size.
 
-    Extracts a single MJPEG frame via FFmpeg at the requested time offset,
-    scaled to fit within width x height (aspect ratio preserved, padded
-    with black to the exact dimensions).
+    FFmpeg turns the frame upright when the video is stored rotated.
 
     Args:
         video_path: Path to the input video file.
-        time_offset: Time position to capture thumbnail (format: HH:MM:SS
-            string, or seconds as an int).
-        width: Thumbnail width in pixels.
-        height: Thumbnail height in pixels.
+        time_offset: Time position of the frame (HH:MM:SS string, or
+            seconds as an int).
 
     Returns:
         PIL Image object of the extracted video frame.
@@ -149,11 +139,8 @@ def _generate_thumbnail_to_pil(
             last frame).
     """
     try:
-        # Use ffmpeg with hardware-accelerated scaling to extract frame at target size
         process = (
             ffmpeg.input(str(video_path), ss=time_offset)
-            .filter("scale", width, height, force_original_aspect_ratio="decrease")
-            .filter("pad", width, height, -1, -1, "black")
             .output("pipe:", vframes=1, format="image2", vcodec="mjpeg", qscale=2)
             .run_async(pipe_stdout=True, pipe_stderr=True, quiet=True)
         )
@@ -184,52 +171,6 @@ def _generate_thumbnail_to_pil(
 
     except ffmpeg.Error as e:
         raise VideoProcessingError(f"FFmpeg error: {e}", file_path=str(video_path)) from e
-
-
-# def _generate_multiple_thumbnails_pil(video_path, count=5, width=320, height=240):
-#     """
-#     Generate multiple thumbnails at different time intervals as PIL Images.
-
-#     Args:
-#         video_path (str): Path to the input video file
-#         count (int): Number of thumbnails to generate
-#         width (int): Thumbnail width
-#         height (int): Thumbnail height
-
-#     Returns:
-#         list: List of tuples (time_offset, PIL.Image)
-#     """
-#     video_path = Path(video_path)
-
-#     if not video_path.exists():
-#         raise FileNotFoundError(f"Video file not found: {video_path}")
-
-#     # Get video duration
-#     try:
-#         probe = ffmpeg.probe(str(video_path))
-#         duration = float(probe["streams"][0]["duration"])
-#     except (ffmpeg.Error, KeyError):
-#         duration = 300  # Fallback duration
-
-#     thumbnails = []
-
-#     for i in range(count):
-#         # Calculate time offset
-#         time_offset_seconds = (duration / (count + 1)) * (i + 1)
-#         time_str = f"{int(time_offset_seconds // 3600):02d}:"\
-#           f"{int((time_offset_seconds % 3600) // 60):02d}:{int(time_offset_seconds % 60):02d}"
-
-#         try:
-#             image = generate_thumbnail_to_pil(
-#                 video_path, time_offset=time_str, width=width, height=height
-#             )
-#             thumbnails.append((time_str, image))
-
-#         except Exception as e:
-#             print(f"Error generating thumbnail {i+1}: {e}")
-#             continue
-
-#     return thumbnails
 
 
 def read_video_info(video_path: str) -> dict[str, Any]:

@@ -319,7 +319,11 @@ def main(argv: list[str] | None = None) -> int:
     if args is None:
         return 1
 
-    index = TreeIndex.build(args.target_path, IGNORED_PARTITIONS, source_root=args.source_path)
+    try:
+        index = TreeIndex.build(args.target_path, IGNORED_PARTITIONS, source_root=args.source_path)
+    except core.AliasesNotSupportedError as error:
+        print(error, file=sys.stderr)
+        return 1
     source_root = args.source_path
     sources, files = core.list_entries(source_root)
     stats = core.run(

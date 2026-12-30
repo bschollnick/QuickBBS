@@ -26,9 +26,9 @@ This README covers the essentials — installation, running it, and a feature ov
 
 Gallery cells are color-coded by filetype — blue for directories, pink for
 images, yellow for PDFs/links, gray for movies/audio — so you can tell what
-you're looking at before a thumbnail even loads. These colors are just
-defaults seeded by `refresh_filetypes` and can be freely redefined per
-extension (via the Django admin or the seed command) to match your taste.
+you're looking at before a thumbnail even loads. The colors are set
+in `quickbbs_settings.py`, per category or per extension, and applied by
+`refresh_filetypes`.
 
 <table>
 <tr>
@@ -45,13 +45,16 @@ More screenshots — PDF viewing, thumbnails, and video playback — are in [`do
 
 ## Quick Start
 
-Requires Python 3.12–3.14, Django 6.1+, and PostgreSQL. Django 6.1 is a hard minimum — `FileIndex`/`DirectoryIndex` use the `DB_CASCADE`/`DB_SET_NULL` on_delete options (DB-enforced `ON DELETE` constraints), which don't exist before 6.1.
+Requires Python 3.12–3.15, Django 6.1+, and PostgreSQL. Django 6.1 is a hard minimum — `FileIndex`/`DirectoryIndex` use the `DB_CASCADE`/`DB_SET_NULL` on_delete options (DB-enforced `ON DELETE` constraints), which don't exist before 6.1.
 
 ```bash
 git clone https://github.com/bschollnick/quickbbs.git
+git clone https://github.com/bschollnick/ink_engine.git interactive_fiction
 cd quickbbs
 poetry install
 ```
+
+The second repository is the Interactive Fiction engine. Poetry installs it from a folder named `interactive_fiction` beside `quickbbs`, so both clones go in the same parent folder.
 
 `gunicorn`, `uvicorn`, `hypercorn`, and `granian` are optional Poetry extras — `poetry install` alone installs none of them. Add the one you plan to deploy with, e.g. `poetry install --extras granian` (or `--extras all-servers` for all four). See [`docs/Web Servers.md`](docs/Web%20Servers.md#installing-a-web-server) for details.
 

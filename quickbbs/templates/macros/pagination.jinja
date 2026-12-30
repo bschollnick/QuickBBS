@@ -5,159 +5,8 @@
   gallery listings and item views.
 
   Usage:
-      {% from 'macros/pagination.jinja' import show_pagination_controls %}
+      {% from 'macros/pagination.jinja' import show_first_page_button, show_page_selector_standalone %}
 #}
-
-{#
-  Unified Pagination Controls Macro
-
-  Creates a complete pagination navigation with prev/next buttons, first/last buttons,
-  and an optional page selector dropdown.
-
-  Args:
-      prev_url (str): URL for previous page/item (None if on first page)
-      next_url (str): URL for next page/item (None if on last page)
-      first_url (str): URL for first page/item
-      last_url (str): URL for last page/item
-      current_page (int): Current page number (optional, for page selector)
-      total_pages (int): Total number of pages (optional, for page selector)
-      page_selector (bool): Whether to show page dropdown (default: True)
-      sort (int): Sort parameter to preserve in URLs (default: 0)
-
-  Usage (Gallery pagination with page selector):
-      show_pagination_controls(
-          prev_url="?page=1&sort=0",
-          next_url="?page=3&sort=0",
-          first_url="?page=1&sort=0",
-          last_url="?page=10&sort=0",
-          current_page=2,
-          total_pages=10,
-          sort=0
-      )
-
-  Usage (Item pagination without page selector):
-      show_pagination_controls(
-          prev_url="/view_item/abc123?sort=0",
-          next_url="/view_item/def456?sort=0",
-          first_url="/view_item/first?sort=0",
-          last_url="/view_item/last?sort=0",
-          page_selector=False
-      )
-#}
-{% macro show_pagination_controls(prev_url=None, next_url=None, first_url=None, last_url=None,
-                                  current_page=None, total_pages=None, page_selector=True, sort=0, webpath=None) %}
-<nav class="pagination is-small is-centered" role="navigation" aria-label="pagination">
-    <!-- Previous Button -->
-    <a class="pagination-previous{% if not prev_url %} is-disabled{% endif %}"
-       {% if prev_url %}
-       href="{{ prev_url }}"
-       hx-get="{{ prev_url }}"
-       hx-target="body"
-       hx-swap="innerHTML show:window:top"
-       hx-push-url="true"
-       {% else %}
-       disabled aria-disabled="true"
-       {% endif %}
-       title="Previous">
-      {{ icon("angle-left") }}
-    </a>
-
-    <!-- Next Button -->
-    <a class="pagination-next{% if not next_url %} is-disabled{% endif %}"
-       {% if next_url %}
-       href="{{ next_url }}"
-       hx-target="body"
-       hx-swap="innerHTML show:window:top"
-       hx-push-url="true"
-       {% else %}
-       disabled aria-disabled="true"
-       {% endif %}
-       title="Next">
-      {{ icon("angle-right") }}
-    </a>
-
-    <!-- Page List -->
-    <ul class="pagination-list">
-      <li>
-        <a href="{{ first_url }}"
-           hx-get="{{ first_url }}"
-           hx-target="body"
-           hx-swap="innerHTML show:window:top"
-           hx-push-url="true"
-           class="pagination-link{% if not prev_url %} is-disabled{% endif %}"
-           {% if not prev_url %}aria-disabled="true"{% endif %}
-           title="First Page">
-          {{ icon("angle-double-left") }}
-        </a>
-      </li>
-
-      {% if page_selector and current_page and total_pages %}
-        {{ show_page_selector_widget(current_page, total_pages, sort, webpath) }}
-      {% endif %}
-
-      <li>
-        <a href="{{ last_url }}"
-           hx-get="{{ last_url }}"
-           hx-target="body"
-           hx-swap="innerHTML show:window:top"
-           hx-push-url="true"
-           class="pagination-link{% if not next_url %} is-disabled{% endif %}"
-           {% if not next_url %}aria-disabled="true"{% endif %}
-           title="Last Page">
-          {{ icon("angle-double-right") }}
-        </a>
-      </li>
-    </ul>
-</nav>
-{% endmacro %}
-
-{#
-  Page Selector Dropdown Widget Macro
-
-  Creates a dropdown for selecting pages. Shows all pages for small galleries,
-  or a smart subset for large galleries (shows pages around current page).
-
-  Args:
-      current_page (int): Current page number
-      total_pages (int): Total number of pages
-      sort (int): Sort parameter to preserve (default: 0)
-
-  Usage:
-      {{ show_page_selector_widget(5, 100, 0) }}
-#}
-{% macro show_page_selector_widget(current_page, total_pages, sort=0, webpath=None) %}
-<li class="pagination-page-selector">
-    <div class="field">
-      <label class="label is-small has-text-centered">Page</label>
-      <form action="?" method="GET" class="page-form">
-        <input type="hidden" name="sort" value="{{ sort }}">
-        <div class="select is-small">
-          <select name="page"
-                  hx-get="{{ webpath or '.' }}"
-                  hx-target="body"
-                  hx-swap="innerHTML show:window:top transition:true"
-                  hx-push-url="true"
-                  hx-sync="body:abort"
-                  hx-trigger="change"
-                  hx-include="[name='sort']">
-            {% if total_pages <= 20 %}
-              {# Show all pages for small directories #}
-              {% for pagecnt in range(1, total_pages + 1) %}
-                <option value="{{ pagecnt }}" {% if pagecnt == current_page %}selected{% endif %}>
-                  {{ pagecnt }}
-                </option>
-              {% endfor %}
-            {% else %}
-              {# Smart pagination for large directories #}
-              {{ show_smart_page_options(current_page, total_pages) }}
-            {% endif %}
-          </select>
-        </div>
-        <p class="help has-text-centered">of {{ total_pages }}</p>
-      </form>
-    </div>
-</li>
-{% endmacro %}
 
 {#
   Smart Page Options Macro
@@ -322,9 +171,11 @@
       current_page (int): Current page number
       total_pages (int): Total number of pages
       sort (int): Sort parameter (default: 0)
+      webpath (str or None): Address the dropdown requests, without its page
+          and sort parameters. None requests the current folder address.
 
   Usage:
-      show_page_selector_standalone(5, 100, 0)
+      show_page_selector_standalone(5, 100, 0, "/albums/photos/")
 #}
 {% macro show_page_selector_standalone(current_page, total_pages, sort=0, webpath=None) %}
 <div class="page-selector">
@@ -340,7 +191,7 @@
                 hx-push-url="true"
                 hx-sync="body:abort"
                 hx-trigger="change"
-                hx-include="[name='sort']">
+                hx-include="closest form">
           {% if total_pages <= 20 %}
             {# Show all pages for small directories #}
             {% for pagecnt in range(1, total_pages + 1) %}

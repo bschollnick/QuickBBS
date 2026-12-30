@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 
 import pytest
+
+if platform.system() != "Darwin":
+    pytest.skip("The file mover needs macOS", allow_module_level=True)
+
 import xattr
 
 from frontend import file_mover_colors3 as mover
@@ -123,3 +128,29 @@ def test_an_excluded_unreadable_folder_does_not_cancel_the_cleanup(mirrored):
     finally:
         path.chmod(0o755)
     assert target_files(mirrored) == {"First/photo.jpg", "Second/photo.jpg"}
+
+
+@pytest.mark.parametrize("target_spelling", ["source", "SOURCE", "link", "target/../source"])
+@pytest.mark.parametrize(("operation", "mirror"), [("copy", False), ("copy", True), ("move", False), ("move", True)])
+def test_the_same_source_and_target_folder_is_refused(trees, capsys, target_spelling, operation, mirror):
+    """The run stops with every file in place, however the folder is written."""
+    source = trees[0]
+    write_labelled(source / "labelled photo.jpg", b"labelled", 1_000_000)
+    (source / "unlabelled.jpg").write_bytes(b"unlabelled")
+    (source.parent / "link").symlink_to(source)
+    target = source.parent / target_spelling
+    if not target.exists():
+        pytest.skip("this file system is case-sensitive")
+    with pytest.raises(SystemExit) as stopped:
+        run((source, target), operation, mirror=mirror)
+    assert stopped.value.code == 1
+    assert "are the same folder" in capsys.readouterr().out
+    assert {path.name for path in source.iterdir()} == {"labelled photo.jpg", "unlabelled.jpg"}
+
+
+def test_a_target_that_does_not_exist_yet_is_created(trees):
+    """A first run into a new folder is allowed."""
+    write_labelled(trees[0] / "photo.jpg", b"photo", 1_000_000)
+    new_target = trees[1] / "new"
+    run((trees[0], new_target))
+    assert (new_target / "photo.jpg").read_bytes() == b"photo"

@@ -1,7 +1,7 @@
 # thumbnails — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-13  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-25
 
 **Companion to:** [`thumbnails_design.md`](thumbnails_design.md)
@@ -131,35 +131,29 @@ lookup.
 
 **`get_video_info`** (`thumbnails/engine/engine.py`) catches `MediaProcessingError` from
 the AVFoundation probe and retries with the ffmpeg probe, which reads formats macOS has
-no decoder for (WMV, FLV, MPEG-1). When the resolved probe already is the ffmpeg one, it
+no decoder for (WMV, FLV, MKV). When the resolved probe already is the ffmpeg one, it
 re-raises.
+
+**`FastImageProcessor.process_image_file`** (`thumbnails/engine/engine.py`) catches
+`MediaProcessingError` from the AVFoundation backend and gives the file to the ffmpeg
+backend, whose own error propagates. For any other backend it re-raises.
 
 **View-layer terminal handling**, in
 [`thumbnails/views.py`](thumbnails_design.md#411-viewspy):
 
 - [`thumbnail_dir`](thumbnails_design.md#thumbnail_dirrequest-dir_sha256) catches
-  `(OSError, ValueError, AttributeError, ThumbnailGenerationError)` around both of its
-  `send_thumbnail()` calls, printing the error to standard output rather than logging
-  it. The first catch, on the cached-cover fast path, falls through to cover-image
-  selection. The second, after a cover image has been selected and a `ThumbnailFiles`
-  record ensured, marks the directory `is_generic_icon=True` and returns the filetype's
-  generic icon.
-- `thumbnail_dir` also catches `FileIndex.DoesNotExist` when the directory's cached
-  thumbnail foreign key points to a deleted `FileIndex` row. It clears the stale
-  reference with `directory.invalidate_thumb()` and falls through to cover-image
-  selection.
-- `_serve_existing_thumbnail`, the read-only fast path of `thumbnail_file`, catches the
-  same four-exception tuple around its `send_thumbnail()` call. It marks **every**
-  `FileIndex` row sharing that SHA256 as generic (via `FileIndex.set_generic_icon_for_sha`)
-  and returns the generic icon.
-- [`thumbnail_file`](thumbnails_design.md#thumbnail_filerequest-sha256) catches the same
-  tuple around its own `send_thumbnail()` call, with the same handling as
-  `_serve_existing_thumbnail`. The generic flag is set for the whole SHA256, not one
-  row, because a file's generic-icon state is tracked per content hash, while
-  `thumbnail_dir`'s flag is per directory.
-- `thumbnail_file` also catches `(AttributeError, IndexError)` around its `.first()`
-  lookup of the associated `FileIndex` row and the `FileIndex.get_by_sha256` fallback,
-  returning `HttpResponseBadRequest("Error accessing file data.")`.
+  `FileIndex.DoesNotExist` when the directory's cached thumbnail foreign key points to a
+  deleted `FileIndex` row. It logs at WARNING, clears the stale reference with
+  `directory.invalidate_thumb()` and falls through to cover-image selection. It checks for
+  a missing thumbnail before sending, so it does not catch `ThumbnailGenerationError`.
+- `_serve_existing_thumbnail`, the read-only fast path of `thumbnail_file`, catches
+  `(OSError, ValueError, AttributeError, ThumbnailGenerationError)` around its
+  `_send_stored_thumbnail()` call. It marks **every** `FileIndex` row sharing that SHA256
+  as generic (via `FileIndex.set_generic_icon_for_sha`), because a file's generic-icon
+  state is tracked per content hash, and returns the generic icon.
+- [`thumbnail_file`](thumbnails_design.md#thumbnail_filerequest-sha256) calls
+  `_serve_existing_thumbnail` again after generating a thumbnail, so the same catch
+  covers both.
 
 **`OrphanedThumbnail` / `OrphanedFileIndex`** are caught independently in both
 `thumbnail_dir` and `thumbnail_file` around their calls to
@@ -198,14 +192,13 @@ catches `(OSError, AttributeError)` from loading Metal through `ctypes` and retu
   when the SHA256 does not resolve to a `DirectoryIndex` record, before any thumbnail
   logic runs.
 - **`HttpResponseBadRequest`** — returned (not raised) by `thumbnail_file` at its
-  `OrphanedThumbnail`/`OrphanedFileIndex` catch, at its `(AttributeError, IndexError)`
-  catch, and when no `FileIndex` row is found at all ("No associated file data found.").
+  `OrphanedThumbnail`/`OrphanedFileIndex` catch, and when no `FileIndex` row is found at all ("No associated file data found.").
 - **`ImportError`** — used as an availability probe, not error recovery:
   `except ImportError` guards the optional native-framework imports at module level in
   `core_image_thumbnails.py`, `pdfkit_thumbnails.py` and
   `avfoundation_video_thumbnails.py`, and inside `hide_dock_icon`. In `engine.py`,
   `_check_core_image_available`, `_check_avfoundation_available`,
-  `_check_pdfkit_available`, `_resolve_video_info_impl` and `_peak_rss_kb` catch it,
+  `_check_pdfkit_available` and `_resolve_video_info_impl` catch it,
   and `_require_core_image` raises it ("Core Image backend not available on this
   system") when `"coreimage"` is requested explicitly. The backend constructors raise it
   when their framework is missing.

@@ -6,8 +6,9 @@ dict (get_ftype_dict / load_filetypes) and all lookups are served from
 memory. Seed/refresh the table with `manage.py refresh_filetypes`.
 """
 
-# from asgiref.sync import async_to_sync
 import io
+import logging
+from mimetypes import guess_type
 from typing import TYPE_CHECKING
 
 from django.db import models
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     from django.db.models.fields.related_descriptors import RelatedManager
 
     from quickbbs.models import DirectoryIndex, FileIndex
+
+logger = logging.getLogger(__name__)
 
 # Single in-memory cache for the full filetypes table dict (loaded once at startup)
 _filetypes_dict: dict[str, "filetypes"] | None = None
@@ -76,21 +79,23 @@ class filetypes(models.Model):
 
     def send_thumbnail(self):
         """
-        Send the generic icon thumbnail for this file type.
+        Send the icon for this file type.
+
+        A type with no stored icon (images and PDFs) is sent the ".none" icon.
 
         Returns:
-            FileResponse containing the generic icon image bytes stored in
-            the `thumbnail` field.
+            FileResponse containing the icon's image bytes, with the content
+            type of the icon.
         """
         # Create a fresh BytesIO object each time - FileResponse will close it after sending
         # Cannot use cached_property because Django closes the file handle after response
         from frontend.serve_up import send_file_response
 
-        thumbnail_stream = io.BytesIO(self.thumbnail)
+        icon_type = self if self.thumbnail else filetypes.return_filetype(".none")
         return send_file_response(
-            filename=self.icon_filename,
-            content_to_send=thumbnail_stream,
-            mtype=self.mimetype or "image/jpeg",
+            filename=icon_type.icon_filename,
+            content_to_send=io.BytesIO(icon_type.thumbnail or b""),
+            mtype=guess_type(icon_type.icon_filename)[0] or "image/jpeg",
             attachment=False,
             expiration=300,
         )
@@ -127,10 +132,10 @@ class filetypes(models.Model):
 
         Returns:
             Normalized extension (lowercase, stripped, with dot prefix).
-            Empty/None/"unknown" values normalize to ".none".
+            Empty and "unknown" values normalize to ".none".
         """
         fileext = fileext.lower().strip()
-        if fileext in ["", None, "unknown"]:
+        if fileext in ("", "unknown"):
             fileext = ".none"
         if not fileext.startswith("."):
             fileext = "." + fileext
@@ -214,19 +219,20 @@ def get_ftype_dict() -> dict[str, "filetypes"]:
         (fileext string, e.g. ".jpg").
     """
     global _filetypes_dict  # pylint: disable=global-statement
-    if _filetypes_dict is None:
-        _filetypes_dict = filetypes.objects.all().in_bulk()
-    return _filetypes_dict
+    # The local name keeps the result valid if another thread clears the global.
+    loaded_filetypes = _filetypes_dict
+    if loaded_filetypes is None:
+        loaded_filetypes = _filetypes_dict = filetypes.objects.in_bulk()
+    return loaded_filetypes
 
 
 def load_filetypes(force: bool = False) -> dict[str, "filetypes"]:
     """
     Load file type data from the database into the module-level cache.
 
-    A failed reload is not recoverable and is not swallowed: it propagates
-    so the caller (worker startup, request middleware, or the post_save/
-    post_delete signal handler) fails loudly instead of continuing to run
-    against stale or invalid filetype data.
+    Other threads keep reading the previous copy until the new one is ready.
+    A failed reload clears the cache and propagates, so no caller continues
+    with outdated filetype data.
 
     Args:
         force: If True, reload from the database even if already cached.
@@ -241,8 +247,15 @@ def load_filetypes(force: bool = False) -> dict[str, "filetypes"]:
         DatabaseError: If the reload query fails.
     """
     global _filetypes_dict  # pylint: disable=global-statement
-    if not _filetypes_dict or force:
+    loaded_filetypes = _filetypes_dict
+    if loaded_filetypes and not force:
+        return loaded_filetypes
+
+    logger.info("Loading FileType data from database...")
+    try:
+        loaded_filetypes = filetypes.objects.in_bulk()
+    except Exception:
         _filetypes_dict = None
-        print("Loading FileType data from database...")
-        return get_ftype_dict()
-    return _filetypes_dict
+        raise
+    _filetypes_dict = loaded_filetypes
+    return loaded_filetypes

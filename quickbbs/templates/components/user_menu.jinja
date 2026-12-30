@@ -1,4 +1,4 @@
-<!-- User Menu Component -->
+{# User Menu Component #}
 {% if user.is_authenticated %}
   <div class="navbar-item has-dropdown" id="user-menu-dropdown">
     <a class="navbar-link" id="user-menu-trigger" role="button" aria-haspopup="true" aria-expanded="false">
@@ -47,7 +47,7 @@
           <span class="icon">
             <i class="fas fa-star"></i>
           </span>
-          <span>My Favorites</span>
+          <span>All Favorites</span>
         </span>
       </a>
       <hr class="navbar-divider">
@@ -84,7 +84,7 @@
 {% else %}
   <div class="navbar-item">
     <div class="buttons">
-      <a class="button is-primary" href="{{ url('account_login') }}" hx-boost="false">
+      <a class="button is-primary" href="{{ url('account_login') }}?next={{ request.get_full_path()|urlencode }}" hx-boost="false">
         <strong>Login</strong>
       </a>
     </div>

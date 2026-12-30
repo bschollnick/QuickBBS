@@ -2,7 +2,7 @@ Screenshots
 ===========
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-27  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 A tour of QuickBBS's gallery UI, PDF handling, and video playback.
@@ -15,14 +15,11 @@ matching `filetypes` row: `color` in light mode and `dark_bg_color` in dark mode
 Each is applied as a CSS custom property per cell — `--item-bg-color` and
 `--item-dark-bg-color` in `templates/macros/gallery.jinja`.
 
-These colors are **not hardcoded** — they're just the defaults seeded by
-`python manage.py refresh_filetypes` (see `filetypes/management/commands/refresh_filetypes.py`).
-Every extension's colors are editable per-row in the Django admin (`filetypes`
-app) or by adjusting the seed values and re-running `refresh_filetypes`, so
-you can freely reassign or add colors to match your own taste or highlight
-categories that matter to you. See [`QuickBBS.md`](QuickBBS.md#filetypes)
-for full instructions on editing colors, adding new extensions, and where
-the configuration lives.
+The colors are set in `quickbbs/quickbbs_settings.py`: `FILETYPE_COLORS` for each
+category, and `FILETYPE_COLOR_OVERRIDES` for a single extension. Run
+`python manage.py refresh_filetypes` to apply a change. See
+[`QuickBBS.md`](QuickBBS.md#filetypes) for full instructions. These are the default
+colors:
 
 | Color | Light mode | Dark mode | Applies to |
 |---|---|---|---|

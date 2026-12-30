@@ -108,6 +108,16 @@ class TestLayoutManager(SyncTestBase):
         assert layout["page_items"]["file_count"] == 1
 
     @override_settings(GALLERY_ITEMS_PER_PAGE=4)
+    def test_out_of_range_page_gives_nearest_page(self):
+        """A page past the end gives the last page, and one below 1 gives the first."""
+        for requested, expected in ((9999, 2), (3, 2), (0, 1), (-5, 1)):
+            with self.subTest(requested=requested):
+                layout = layout_manager(page_number=requested, directory=self.dir_obj, sort_ordering=0, show_duplicates=False)
+                nearest = layout_manager(page_number=expected, directory=self.dir_obj, sort_ordering=0, show_duplicates=False)
+                assert layout["page_number"] == expected
+                assert layout["page_items"] == nearest["page_items"]
+
+    @override_settings(GALLERY_ITEMS_PER_PAGE=4)
     def test_pages_partition_items_without_overlap(self):
         """Every item appears exactly once across all pages."""
         seen_dirs: list[str] = []

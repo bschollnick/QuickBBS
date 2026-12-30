@@ -294,7 +294,7 @@ p:has(> .turn-portrait) {
 
 /* --- A game's own right-hand panel -------------------------------------
    Mirrors the left sidebar's own fixed-column treatment (7.5%, see
-   components/sidebar_base.jinja) on the opposite edge, reproducing the
+   quickbbs-sidebar.css) on the opposite edge, reproducing the
    three-column layout: controls left, story centre, a game's own panel
    right. Only a story whose game asks for the three-column layout gets the
    reserved margin — .if-three-column is absent otherwise, so every other
@@ -489,6 +489,9 @@ summary.if-panel-heading {
 }
 
 .if-compass-centre { min-height: 3.2em; }
+
+/* Why a request failed (play_base.jinja), over the story wherever the reader has scrolled. */
+.if-request-error { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 50; max-width: min(40rem, 90vw); }
 
 /* The map section (play_panel_map.jinja): one scaling SVG. */
 .if-map-svg { width: 100%; height: auto; display: block; background: hsl(48, 30%, 92%); }

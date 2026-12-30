@@ -20,6 +20,7 @@ try:
         CIContext,
         CIFilter,
         CIImage,
+        kCGImagePropertyOrientation,
         kCIContextCacheIntermediates,
         kCIContextUseSoftwareRenderer,
         kCIContextWorkingColorSpace,
@@ -114,6 +115,12 @@ def hide_dock_icon() -> None:
     except ImportError:
         return
     appkit.NSApplication.sharedApplication().setActivationPolicy_(appkit.NSApplicationActivationPolicyProhibited)
+
+
+def _upright(ci_image: "CIImage") -> "CIImage":
+    """Return `ci_image` turned upright per its EXIF orientation, which Core Image does not apply on loading."""
+    orientation = (ci_image.properties() or {}).get(kCGImagePropertyOrientation, 1)
+    return ci_image.imageByApplyingOrientation_(orientation) if orientation in range(2, 9) else ci_image
 
 
 class CoreImageBackend(AbstractBackend):
@@ -219,7 +226,7 @@ class CoreImageBackend(AbstractBackend):
             if ci_image is None:
                 raise MediaProcessingError(f"Could not load image from {file_path}", file_path=file_path)
 
-            return ThumbnailResult(self.render_sizes(ci_image, sizes, output_format, quality), output_format)
+            return ThumbnailResult(self.render_sizes(_upright(ci_image), sizes, output_format, quality), output_format)
 
     def process_from_memory(
         self,
@@ -253,7 +260,7 @@ class CoreImageBackend(AbstractBackend):
             if ci_image is None:
                 raise MediaProcessingError("Could not create CIImage from bytes")
 
-            return ThumbnailResult(self.render_sizes(ci_image, sizes, output_format, quality), output_format)
+            return ThumbnailResult(self.render_sizes(_upright(ci_image), sizes, output_format, quality), output_format)
 
     def process_data(
         self,

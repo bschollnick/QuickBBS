@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-08  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-25
 
 **See also:** [`cache_watcher_erd.md`](cache_watcher_erd.md) for the entity-relationship
@@ -91,7 +91,7 @@ responsibility, triggered the next time the directory is visited or explicitly s
 ```
 Django app startup                               apps.py: CacheWatcherConfig.ready()
   │                      quickbbs.server_role.server_role() decides; production workers
-  │                                             elect one watcher with an fcntl lock
+  │                                             elect one watcher with a file lock
   ▼
 WatchdogManager.start()                                        models.py
   │                                    creates CacheFileMonitorEventHandler
@@ -102,7 +102,7 @@ WatchdogMonitor.startup()                                   watchdogmon.py
   ▼
 CacheFileMonitorEventHandler                                        models.py
   on_created / on_deleted / on_modified / on_moved
-  │                                     → _buffer_event()  → LockFreeEventBuffer
+  │                                     → _buffer_event()  → ChangedDirectoryBuffer
   │                              → threading.Timer(EVENT_PROCESSING_DELAY)
   ▼
 _process_buffered_events()                                          models.py
@@ -149,7 +149,7 @@ repeating the same work.
 |---|---|---|
 | `dev_server`: the development server's reloader child | `manage.py runserver`/`runserver_plus` with `RUN_MAIN` or `WERKZEUG_RUN_MAIN` set to `"true"` | Start the watchdog directly, with no lock |
 | `not_a_server`: any other `manage.py` command, or the development server's reloader parent | `argv[0]` ends with `manage.py` and the row above does not match | Skip |
-| `production_server`: an ASGI server worker | `QUICKBBS_SERVER=1` in the environment; every `start_*.sh` server script exports it | `WatcherStartup` starts the watchdog only in the worker that wins the `fcntl` lock |
+| `production_server`: an ASGI server worker | `QUICKBBS_SERVER=1` in the environment; every `start_*.sh` server script exports it | `WatcherStartup` starts the watchdog only in the worker that wins the file lock |
 | `not_a_server`: everything else — pytest, scripts that call `django.setup()`, the `django-ai-boost` MCP server | none of the above | Skip |
 
 A server started by hand, without a start script, needs `QUICKBBS_SERVER=1` set, or it
@@ -162,9 +162,12 @@ production server started at the same time each run a watchdog.
 Each production worker calls `run()`, which tries once and returns; retries happen on a
 background thread, so the server serves pages meanwhile.
 
-1. Take a non-blocking `fcntl` lock on `WATCHDOG_LOCK_PATH`
-   (`/tmp/quickbbs_watchdog.lock`). The winner records its own PID and its server's PID,
-   then starts the watchdog.
+1. Take a non-blocking lock on `WATCHDOG_LOCK_PATH` (`/tmp/quickbbs_watchdog.lock`, or
+   the same name in the user's temporary folder on Windows) with
+   `django.core.files.locks`, which works on macOS, Linux and Windows. The winner records
+   its own PID and its server's PID in `quickbbs_watchdog.lock.holder`, then starts the
+   watchdog. The record is a separate file because Windows lets no other process read a
+   locked one.
 2. A worker that is refused compares the recorded server PID with its own server's. If
    they match, another worker of this server has the watcher, and nothing more is done.
 3. Otherwise another server has the lock. The worker tries again every
@@ -178,7 +181,7 @@ background thread, so the server serves pages meanwhile.
 Hypercorn and Uvicorn, the parent process for Gunicorn, and the process itself for a
 server without separate workers.
 
-The operating system releases the lock when its holder exits. The file stays: deleting it
+The operating system releases the lock when its holder exits. The lock file stays: deleting it
 would let one process lock the deleted file while another locks its replacement.
 
 ---
@@ -190,13 +193,12 @@ watching on and off, instead of every caller needing to know how the underlying
 watchdog library actually works.
 
 **What is its purpose?** Defines `WatchdogMonitor`, a thin wrapper around the
-third-party `watchdog` library's `Observer`, exposing `startup`, `stop_observer` and
-`shutdown` instead of the `Observer` API directly. It also defines an `on_event()`
-method that does nothing and has no caller.
+third-party `watchdog` library's `Observer`, exposing `startup` and
+`stop_observer` instead of the `Observer` API directly.
 
-A module-level singleton `watchdog = WatchdogMonitor()` is exported. `__init__.py` wires
-`signal.SIGINT` to `watchdog.shutdown` when the `cache_watcher` package is imported,
-which happens in every process that loads Django.
+A module-level singleton `watchdog = WatchdogMonitor()` is exported.
+The app installs no signal handlers: the watchdog's threads are daemon threads, so they
+end with the process.
 
 ---
 
@@ -215,24 +217,12 @@ otherwise any handler already scheduled on the existing `Observer` is unschedule
 #### `stop_observer()`
 
 **What does this do?** Turns off filesystem watching cleanly, without killing the
-process — the operation used for restarts and ordinary shutdown alike.
+process, so that a periodic restart can turn it on again.
 
 **What is its purpose?** Unschedules the current watch, stops the observer threads with
 a 5-second join timeout (logging a warning if they are still alive), then clears all
 references so they can be garbage collected. The references are cleared even when
 stopping raises.
-
----
-
-#### `shutdown(*args)`
-
-**What does this do?** The last thing that runs when the whole server process is told
-to stop — makes sure the filesystem watcher doesn't keep running past the server it
-belongs to.
-
-**What is its purpose?** Bound to `SIGINT`. Calls `stop_observer()` only when `RUN_MAIN`
-is `"true"` (the development server's reloader child), then calls `sys.exit(0)` in every
-case.
 
 ---
 
@@ -242,10 +232,10 @@ case.
 filesystem activity — like copying in a whole folder of files — into one pending list,
 instead of reacting separately to every single file that changed.
 
-**What is its purpose?** Defines `LockFreeEventBuffer`, the deduplicating buffer for
+**What is its purpose?** Defines `ChangedDirectoryBuffer`, the deduplicating buffer for
 pending directory paths that implements Section 1.3's bundling.
 
-Despite its name, every method takes a `threading.RLock`. It is a `threading` lock, not
+Every method takes a `threading.RLock`. It is a `threading` lock, not
 an `asyncio.Lock`, because watchdog delivers events from OS threads outside any asyncio
 event loop, and an `asyncio.Lock` would not exclude those threads at all.
 
@@ -345,7 +335,7 @@ batched `DirectoryIndex` invalidations — the concrete implementation of Sectio
 
 ```
 event arrives (on_created / on_deleted / on_modified / on_moved)
-    → _buffer_event(): reduce to a directory path, add to LockFreeEventBuffer
+    → _buffer_event(): reduce to a directory path, add to ChangedDirectoryBuffer
     → if no debounce timer is currently running, start one (EVENT_PROCESSING_DELAY)
       (further events during that window just add to the buffer; no new timer)
 timer fires
@@ -361,7 +351,7 @@ anything expensive right away — the actual work waits until a short quiet peri
 passed.
 
 **What is its purpose?** Reduces the event to a directory path, adds it to the shared
-`LockFreeEventBuffer`, and, if no debounce timer is currently running for this handler,
+`ChangedDirectoryBuffer`, and, if no debounce timer is currently running for this handler,
 starts one for `EVENT_PROCESSING_DELAY` seconds. Any exception is logged and swallowed,
 because one escaping would stop event delivery on the observer thread.
 
@@ -370,6 +360,12 @@ contributes the file's parent directory. A move uses `src_path` only, so `on_mov
 never adds the destination directory. On macOS the destination directory receives its
 own directory-modified event, which invalidates it; other platforms have not been
 checked.
+
+**Losing the watched folder.** When the watched folder, or a folder above it, is renamed
+or deleted, watchdog's macOS emitter sends one deletion event for the watched path and
+stops. `on_deleted` logs that event at ERROR. Changes go unnoticed until the next
+periodic restart (Section 4.4) or a server restart. Disconnecting the volume does not
+stop the emitter.
 
 **Debounce, not per-event dispatch.** A timer is created only if none is already
 running for this handler — subsequent events during the window are folded into the same
@@ -381,7 +377,7 @@ pass instead of one per file — see Section 1.3.
 `timer_generation`. When a timer fires, it first checks that its generation still
 matches the handler's current one; a mismatch means `cleanup()` ran on this handler
 after the timer was created, and the callback exits without doing anything.
-`WatchdogManager.stop()` and `shutdown()` call `cleanup()`, which cancels a pending timer
+`WatchdogManager.stop()` calls `cleanup()`, which cancels a pending timer
 and bumps the generation, so no timer from a replaced handler processes events.
 
 ---
@@ -507,8 +503,7 @@ rescan, for the cases the filesystem watcher itself cannot cover — most notabl
 made while no server was running. It only flags them: each is rescanned when next viewed,
 or by `scan --add_files`. `scan --verify_files` rescans every directory at once.
 
-**What is its purpose?** Calls `DirectoryIndex.invalidate_all_caches()` directly. It
-also accepts a `--clear_cache` flag, which changes nothing: every run invalidates. This
+**What is its purpose?** Calls `DirectoryIndex.invalidate_all_caches()` directly. This
 is a full, unconditional invalidation of every `DirectoryIndex` row, not a
 `cache_watcher`-specific operation; the command lives in this app only because it is the
 operational entry point for "force everything to rescan."
@@ -528,7 +523,7 @@ directly from that:
 
 **The rule.** Every in-process lock in this app is a `threading` primitive (`Lock`,
 `RLock`, `Semaphore`), never `asyncio.Lock`; the only other lock is the cross-process
-`fcntl` file lock that elects the production watcher (Section 4.1). Watchdog's OS threads and `threading.Timer` callbacks
+file lock that elects the production watcher (Section 4.1). Watchdog's OS threads and `threading.Timer` callbacks
 have no relation to any asyncio event loop; an `asyncio.Lock` would simply not
 synchronize against them, and would silently reintroduce the races the locks exist to
 prevent.
@@ -550,6 +545,14 @@ All five are Django settings; all but `ALBUMS_PATH` are defined in
 
 ---
 
+### Log files
+
+The `cache_watcher` logger does not propagate to the root logger. It writes INFO and
+above to `logs/quickbbs.log`, ERROR and above to `logs/error.log`, and, when
+`CACHE_MONITORING` is on, everything to `logs/cache_logging.log`.
+
+---
+
 ## 7. Known Behaviors
 
 ### macOS duplicate events
@@ -561,7 +564,7 @@ idempotent, and it is OS-level behavior rather than a bug in this app.
 
 ### Event buffer overflow
 
-`LockFreeEventBuffer` caps at 500 unique pending directories; beyond that, arbitrary
+`ChangedDirectoryBuffer` caps at 500 unique pending directories; beyond that, arbitrary
 entries are dropped until 250 remain, with a logged warning (Section 4.3). Ordinary
 gallery use does not approach this limit; only a burst spanning more than 500 distinct
 directories at once reaches it.
@@ -579,26 +582,25 @@ own database connections afterward with `close_old_connections()`.
 
 ```
 cache_watcher/
-├── __init__.py              # Version metadata; wires SIGINT to watchdog.shutdown
+├── __init__.py              # Version metadata
 ├── apps.py                  # Django AppConfig; starts the watchdog according to the process role
 ├── startup.py               # WatcherStartup: one watcher per server, retries, stop on timeout
 ├── exceptions.py            # WatcherTimeout
 ├── models.py                # WatchdogManager, CacheFileMonitorEventHandler,
-│                            #   LockFreeEventBuffer, CacheStatisticsTracking
+│                            #   ChangedDirectoryBuffer, CacheStatisticsTracking
 ├── watchdogmon.py           # WatchdogMonitor: thin watchdog.Observer wrapper + singleton
 ├── admin.py                 # Django administration registration for CacheStatisticsTracking
 ├── management/
 │   └── commands/
 │       └── clear_cache.py   # "python manage.py clear_cache" — full invalidation
 ├── migrations/               # Schema history: CacheStatisticsTracking and the removed fs_Cache_Tracking model
-├── tests/
-│   ├── test_apps.py              # Which process roles start the watchdog
-│   ├── test_startup.py           # Watcher lock, retries and server stop
-│   ├── test_cache_statistics.py  # CacheStatisticsTracking
-│   ├── test_event_handling.py    # Event buffer and event handler
-│   └── test_watchdog_manager.py  # WatchdogManager lifecycle (mocked)
-├── prototypes/               # Holds no source files, only a stale __pycache__/
-└── depreciated/              # Holds no source files, only a stale __pycache__/
+└── tests/
+    ├── test_apps.py              # Which process roles start the watchdog
+    ├── test_startup.py           # Watcher lock, retries and server stop
+    ├── test_cache_statistics.py  # CacheStatisticsTracking
+    ├── test_event_handling.py    # Event buffer and event handler
+    ├── test_logging.py           # Which log files receive the app's messages
+    └── test_watchdog_manager.py  # WatchdogManager lifecycle (mocked)
 ```
 
 ---

@@ -23,6 +23,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class LinkTypeNotSupportedError(ValueError):
+    """Raised when this system lacks the library that reads a type of shortcut file."""
+
+
+def disk_path_to_web_path(path: str) -> str:
+    """Return a disk path with the "/" separators of a web address, whatever separator this system uses."""
+    return path.replace(os.sep, "/")
+
+
 def require_login_if_configured(view_func: Callable) -> Callable:
     """Gate a view behind login when settings.QUICKBBS_REQUIRE_LOGIN is enabled.
 
@@ -71,31 +80,25 @@ normalized_paths_cache = create_cache(settings.NORMALIZED_PATHS_CACHE_SIZE, "nor
 
 # Sort matrix for file/directory listings
 # Defines ordering for different sort modes:
-#   0: Name (default) - favorited first, directories first, then by name with modification time tiebreaker
-#   1: Date - favorited first, directories first, then by modification time with name tiebreaker
-#   2: Name only - favorited first, directories first, then by name (no secondary sort)
-# -is_favorited leads every mode: same leading-key precedent as
-# -filetype__is_dir/-filetype__is_link below. Callers that don't annotate
-# is_favorited onto the queryset (no user, or anonymous) get it as a
-# Value(False, ...) constant column instead — see dirs_in_dir()/
-# files_in_dir()/_distinct_file_pks() in DirectoryIndex.py — so this key is
-# always a no-op tiebreaker rather than requiring per-call conditional
-# sort lists.
+#   0: Name (default) - directories first, then by name with modification time tiebreaker
+#   1: Date - directories first, then by modification time with name tiebreaker
+#   2: Name only - directories first, then by name
+# pk ends every mode, so rows with equal names and dates keep one order and a
+# page boundary cannot repeat or skip one.
 SORT_MATRIX = {
-    0: ["-is_favorited", "-filetype__is_dir", "-filetype__is_link", "name_sort", "lastmod"],
-    1: ["-is_favorited", "-filetype__is_dir", "-filetype__is_link", "lastmod", "name_sort"],
-    2: ["-is_favorited", "-filetype__is_dir", "-filetype__is_link", "name_sort"],
+    0: ["-filetype__is_dir", "-filetype__is_link", "name_sort", "lastmod", "pk"],
+    1: ["-filetype__is_dir", "-filetype__is_link", "lastmod", "name_sort", "pk"],
+    2: ["-filetype__is_dir", "-filetype__is_link", "name_sort", "pk"],
 }
 
 # Sort matrix for directory-only queries (used by dirs_in_dir).
 # Omits -filetype__is_dir and -filetype__is_link since all directories have
 # filetype=".dir", making those sort fields constant. This avoids an
-# unnecessary JOIN to the filetypes table. See SORT_MATRIX above for the
-# -is_favorited leading-key rationale.
+# unnecessary JOIN to the filetypes table.
 DIR_SORT_MATRIX = {
-    0: ["-is_favorited", "name_sort", "lastmod"],
-    1: ["-is_favorited", "lastmod", "name_sort"],
-    2: ["-is_favorited", "name_sort"],
+    0: ["name_sort", "lastmod", "pk"],
+    1: ["lastmod", "name_sort", "pk"],
+    2: ["name_sort", "pk"],
 }
 
 
@@ -134,7 +137,7 @@ def normalize_sha_input(sha_value: str) -> str:
     SHA256 values are stored lowercase-only (hashlib hexdigests); this
     normalizes untrusted request input (e.g. a query-string SHA parameter)
     to match, so lookups can use plain equality instead of a case-insensitive
-    query.
+    query. Null characters, which PostgreSQL rejects, are removed.
 
     Args:
         sha_value: Raw SHA256 hex string from user input.
@@ -142,7 +145,7 @@ def normalize_sha_input(sha_value: str) -> str:
     Returns:
         Stripped, lowercased SHA256 hex string.
     """
-    return sha_value.strip().lower()
+    return sha_value.replace("\0", "").strip().lower()
 
 
 @cached(directory_sha_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
@@ -231,8 +234,8 @@ def get_file_sha(fqfn: str) -> tuple[str | None, str | None]:
 # Using a persistent pool avoids the overhead of spawning new threads on every call.
 # ThreadPoolExecutor (not ProcessPoolExecutor) is used because:
 #   - get_file_sha() does not touch Django ORM, so thread-safety is not a concern
-#   - ThreadPoolExecutor works from daemon threads (ASGI sync_to_async context)
-#   - ProcessPoolExecutor cannot spawn child processes from daemon threads
+#   - Hypercorn runs its workers as daemon processes, which cannot start the
+#     child processes that ProcessPoolExecutor needs
 class _ShaExecutor:
     """The thread pool for SHA256 hashing: created on first use, shut down at interpreter exit."""
 

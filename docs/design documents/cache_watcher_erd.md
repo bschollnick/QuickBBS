@@ -1,7 +1,7 @@
 # cache_watcher — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-28  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`cache_watcher_design.md`](cache_watcher_design.md)
@@ -53,5 +53,5 @@ in [`cache_watcher_design.md` Section 4](cache_watcher_design.md#4-component-ref
 operates entirely on
 [`DirectoryIndex`](quickbbs_app_design.md#42-directoryindexpy--directoryindex) rows it
 doesn't own (see [`high_level_dependency_diagram.md`](high_level_dependency_diagram.md))
-and on in-memory state (`LockFreeEventBuffer`, `WatchdogManager`) that never reaches a
+and on in-memory state (`ChangedDirectoryBuffer`, `WatchdogManager`) that never reaches a
 table.

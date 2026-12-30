@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 
 from django.core.management.base import BaseCommand
@@ -61,8 +62,8 @@ class Command(BaseCommand):
         prefix_counts: Counter[str] = Counter()
         for _, fqpn in dir_rows:
             # Group by the first two path components (e.g. /volumes/f-16tb/)
-            parts = fqpn.split("/")
-            prefix_counts["/".join(parts[:3]) + "/"] += 1
+            parts = fqpn.split(os.sep)
+            prefix_counts[os.sep.join(parts[:3]) + os.sep] += 1
 
         self.stdout.write("=" * 70)
         self.stdout.write(f"Albums root: {DirectoryIndex.get_albums_root()}")

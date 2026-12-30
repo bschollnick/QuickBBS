@@ -1,13 +1,7 @@
 {#
-  Breadcrumb Navigation Component with Fragment Caching
-
-  Cached for 5 minutes (300 seconds) per directory path and item name.
-  Cache key includes webpath and gallery_name to ensure unique cache per item.
-
-  ASGI/WSGI Compatible: Django cache framework handles both contexts.
+  Breadcrumb Navigation Component
 #}
 {% from 'macros/breadcrumb.jinja' import show_breadcrumb_nav %}
-{# TEMP: {% cache %} wrapper disabled for breadcrumb/title layout work. #}
 {# gallery_dir_sha256/gallery_is_favorited are only set by view_gallery() —
    absent (None/undefined) in item view and search, where no star renders
    here (item view shows its own star on the item title instead). #}

@@ -37,13 +37,16 @@
                     {% if save.used %}
                     {# These are plain forms, not HTMX, so the sidebar's
                        hx-confirm does not apply. Both discard something
-                       the player cannot get back. #}
+                       the player cannot get back. The question is an attribute, so
+                       a label's quotes never reach the script. #}
                     <form method="post" action="/if/{{ story.slug }}/saves/{{ slot_number }}/load/" id="if-load-slot-form-{{ slot_number }}"
-                          onsubmit="return confirm('Load slot {{ slot_number + 1 }}? Your current progress in this playthrough will be lost.');">
+                          data-question="Load slot {{ slot_number + 1 }}? Your current progress in this playthrough will be lost."
+                          onsubmit="return confirm(this.dataset.question);">
                         {% csrf_token %}
                     </form>
                     <form method="post" action="/if/{{ story.slug }}/saves/{{ slot_number }}/delete/" id="if-delete-slot-form-{{ slot_number }}"
-                          onsubmit="return confirm('Delete slot {{ slot_number + 1 }}{% if save.label %} ({{ save.label }}){% endif %}? This cannot be undone.');">
+                          data-question="Delete slot {{ slot_number + 1 }}{% if save.label %} ({{ save.label }}){% endif %}? This cannot be undone."
+                          onsubmit="return confirm(this.dataset.question);">
                         {% csrf_token %}
                     </form>
                     {% endif %}

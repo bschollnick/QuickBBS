@@ -1,7 +1,7 @@
-<!-- Undo/Quicksave/Quickload/Restart sidebar actions — re-rendered via
+{# Undo/Quicksave/Quickload/Restart sidebar actions — re-rendered via
      hx-swap-oob from play_content.jinja on every turn so
      can_undo/has_quicksave stay in sync with the story state without a
-     full sidebar re-render. -->
+     full sidebar re-render. #}
 {% if can_undo %}
 <button type="button" class="button is-ghost is-fullwidth" title="Undo" hx-post="/if/{{ story.slug }}/undo/" hx-target="#if-play-content" hx-swap="outerHTML" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
   {{ icon("undo fa-2x") }}

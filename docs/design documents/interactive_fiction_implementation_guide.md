@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-09-09  
-**Last Updated:** 2026-12-27  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`interactive_fiction_and_quickbbs.md`](interactive_fiction_and_quickbbs.md)
@@ -97,12 +97,15 @@ the compiled `.inkj`; QuickBBS validates it (Section 2.4) and creates a `Story` 
 
 1. `ingestion.verify_stories()`, which marks a story unavailable when its source file is
    gone.
-2. `ingestion.ingest_stories()`, which creates or refreshes the `Story` of every bundle.
+2. `ingestion.ingest_stories()`, which checks every bundle and creates or refreshes its
+   `Story`. The compiled story is read and stored again only when the bundle changed or its
+   story is unavailable.
 3. `models.sync_engine_apis()`, which registers any new plugin as an `EngineAPI` row,
    disabled by default.
 
 A game folder with no bundle is not ingested, and browsing a directory in the gallery
-ingests nothing.
+ingests nothing. The command also reports how many games declare plugins and still wait for
+an administrator's approval to run them.
 
 The resulting `Story` is owned by the account named in
 `IF_SCAN_DEFAULT_OWNER` (`quickbbs_settings.py`; currently `if_librarian`), not by
@@ -145,6 +148,13 @@ Both ingestion paths run the same checks before a `Story` row is created or upda
 - For a bundle that was ingested before: if its contents changed, `GAME_VERSION` changed
   too. A bundle with new contents and the old version is refused as modified
   (`ingestion.check_bundle_integrity()`), so raise `GAME_VERSION` for every release.
+  An administrator can accept the new contents with the story list's admin action
+  "Approve the new contents of the selected bundles"
+  (`ingestion.approve_changed_bundle()`).
+
+A bundle whose contents are new, whether by a new `GAME_VERSION` or by that action, loses
+`is_engine_trusted`: an administrator gives permission to run code again after reviewing
+the new contents. A scan leaves a story alone that an administrator made unavailable.
 
 A file that fails validation is never stored as a `Story` — for scanner ingestion,
 the failure is recorded on the row via `Story.game_ingestion_error` and surfaced in
@@ -365,14 +375,21 @@ tag into a URL, and these views in `story_views.py` answer it:
 
 | URL under `/if/` | View | Response |
 |---|---|---|
-| `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle |
+| `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle in 64 KB pieces under ASGI and WSGI |
 | `<slug>/video/<tag>/` | `story_video()` | The same, with Range requests so a player can seek |
 | `<slug>/cover/` | `story_cover()` | The stored cover thumbnail, as JPEG |
 
 Each view makes the same access check as playing the story (Section 6.3), so an image URL
-does not expose a private story's art. `bundle_media._CONTENT_TYPES` lists the file types
-sent with their own content type; any other file is sent as `application/octet-stream`.
-SVG is not in the list. No setting limits the size of a story image.
+does not expose a private story's art, and each requires sign-in when
+`QUICKBBS_REQUIRE_LOGIN` is on. The image and video addresses serve only the picture and
+video types in `bundle_media._CONTENT_TYPES`; SVG is not one. Any other file in the bundle,
+such as the compiled story or the game's Python, answers 404. No setting limits the size of
+a story image.
+
+Each response carries an `ETag` and `Cache-Control: no-cache`: the browser keeps its copy
+and asks before each use whether it is current. An unchanged file answers 304 without its
+contents, and an updated bundle's files show at once. Only the visitor's own browser may keep a copy when the story is private or
+sign-in is required.
 
 Up to 8 bundles stay open per server process (`bundle_media.MAX_OPEN_BUNDLES`). A bundle
 replaced on disk is reopened at its next use. If its `image_resolver.py` changed, restart
@@ -487,7 +504,9 @@ turn as it was shown, its options as plain text.
    story action from a panel action section (`panel_views.play_take_action`,
    POST `/if/<slug>/take-action/`) also use, in one transaction:
    - Locks the player's `CurrentGame` row (`select_for_update`) and compares the
-     submitted `turn_count` with `CurrentGame.turn_count`. A stale submission (a
+     submitted `turn_count` and `turn_token` with the row's own. The token
+     (`views.turn_token()`) tells apart two turns that share a count, which happens
+     after an undo. A stale submission (a
      second browser tab that fell behind) is refused with a "story has moved on —
      refresh to continue" response before anything is rebuilt (Section 6.5).
    - Rehydrates an `InkRuntimeState` from `CurrentGame.state`, resolving this
@@ -497,11 +516,15 @@ turn as it was shown, its options as plain text.
    - Calls the interpreter to follow the chosen option and advance to the next
      stopping point (`choose()` then `continue_story()`).
    - Serializes the new state back into `CurrentGame.state`, keeping the state it
-     replaced as the undo target.
+     replaced as the undo target. A save holds the transcript once: an undo step
+     records only how it differs (`session_state.undo_target()` puts it back).
    A panel draws the active tab's sections, then the sections a game returns in
    `panel_slots`, whichever tab is showing (`play_panel.jinja`, each section drawn
-   by `play_panel_section.jinja`). An action section (`layout: "actions"`) names a
-   menu knot; `views._game_panel_context()` lists its choices with
+   by `play_panel_section.jinja`). GET `/if/<slug>/panel/<tab>/`
+   (`panel_views.play_panel_tab`) redraws the panel on another tab. A tab the reader
+   opened stays open on later turns until the game selects a different one or the page
+   is reloaded (`views._reader_tab()`). An action section (`layout: "actions"`) names a
+   menu knot; `views.filled_game_panel()` lists its choices with
    `ink_engine.game_panel.fill_action_sections()`, one row per `# group:` tag with
    the group's `# image:` picture (`play_panel_actions.jinja`). Picking an action
    posts its group and label; the view looks it up again in a freshly listed panel
@@ -515,6 +538,9 @@ turn as it was shown, its options as plain text.
    transcript under the answer's label. Choices are not refreshed after a
    command; a reaction that should leave the player in place ends by showing the
    location again.
+   A turn the story stops with an Ink runtime error, a stale tab and an unreadable save
+   each replace the story with their own message. Any other failed request leaves the
+   page as it is and shows its reason in a notice over the story (`play_base.jinja`).
 4. **POST `/if/<slug>/undo/`** restores that undo target, one turn at a time.
    **POST `/if/<slug>/restart/`** starts the story over. For a story with
    `NEW_GAME_FIELDS` it deletes the `CurrentGame` row and shows the
@@ -543,10 +569,10 @@ The compiled story plus ownership/visibility/trust/game-manifest metadata.
 | `compiled_json` | `JSONField` | The compiled `.ink.json` content |
 | `ink_version` | `CharField` | From the compiled JSON, for compatibility checks |
 | `is_public` | `BooleanField`, default `False` | Owner-only by default |
-| `is_engine_trusted` | `BooleanField`, default `False` | Admin-only decision gating real EXTERNAL/plugin dispatch (Section 1.8 of the main design document) — never exposed on any user-facing form |
+| `is_engine_trusted` | `BooleanField`, default `False` | Admin-only decision gating real EXTERNAL/plugin dispatch (Section 1.8 of the main design document) — never exposed on any user-facing form. Cleared when a bundle's contents are new (Section 2.4) |
 | `source_fqfn` | `CharField`, blank default | Path of the bundle; `""` for upload-form stories |
 | `source_sha256` | `CharField`, blank default | `""` for a bundle, which is checked by the three hashes below |
-| `is_available` | `BooleanField`, default `True` | `False` when the scanner-ingested source file has vanished (tombstoned, content cleared) |
+| `is_available` | `BooleanField`, default `True` | `False` when the source file has vanished (tombstoned, content cleared), when ingestion refused the bundle, or when an administrator cleared it; a scan does not undo the last |
 | `game_author` | `CharField`, blank default | From the manifest |
 | `game_required_plugins` | `JSONField`, default `list` | Plugin names the manifest declares — a declaration, not a grant of trust |
 | `game_new_game_fields` | `JSONField`, default `list` | Character-creation form field definitions from the manifest |
@@ -700,9 +726,10 @@ discoverable by defining a module-level `PLUGIN`, in the generic
 
 `discover_api_descriptors()` is this application's wrapper around the engine's
 `discover_plugins()`. It passes the generic plugin package plus every game
-that has at least one `Story` row with `is_engine_trusted=True`, and caches the
-result until `clear_api_descriptor_cache()` is called — a scan or a `Story` save
-both clear it. None of a game's `.py` files are imported until that trust check passes;
+that has a `Story` row with both `is_engine_trusted` and `is_available` set, so a refused
+bundle's code does not run. It caches the result with the list of those games, and one
+query per call checks that the list is still the same: a change made by a scan or by
+another server process takes effect without a restart. None of a game's `.py` files are imported until that trust check passes;
 `image_resolver.py` has the same check where a tag is resolved (Section 4). Two sources
 declaring the same plugin name raise `ValueError` rather than one silently winning.
 

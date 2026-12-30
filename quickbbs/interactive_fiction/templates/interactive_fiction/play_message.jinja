@@ -1,0 +1,18 @@
+{# A message shown in place of the story, as a whole page: `message_template` names the
+     partial (play_plugins_denied, play_unreadable_save, play_story_error, play_stale)
+     that an htmx request gets on its own. #}
+{% extends 'base.jinja' %}
+
+{% block title %}{{ story.title }}{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="/resources/css/interactive-fiction.css">
+{% endblock %}
+
+{% block content %}
+{% include 'components/navbar.jinja' %}
+<section class="section">
+    <h1 class="title">{{ story.title }}</h1>
+    {% include message_template %}
+</section>
+{% endblock %}

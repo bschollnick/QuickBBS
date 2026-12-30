@@ -1,3 +1,4 @@
 {# Gallery Listing - Images View #}
 {% set show_directory_nav = True %}
+{% set show_view_tabs = user.is_authenticated %}
 {% include 'components/gallery_grid.jinja' with context %}

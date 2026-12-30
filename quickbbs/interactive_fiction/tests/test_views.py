@@ -1037,7 +1037,7 @@ class PlayUndoRestartTranscriptTests(TestCase):
         current_game = CurrentGame.objects.get(user=self.user, story=self.story)
         self.client.post(f"/if/{self.story.slug}/play/", {"choice": 0, "turn_count": current_game.turn_count}, secure=True)
 
-        response = self.client.post(f"/if/{self.story.slug}/restart/", secure=True)
+        response = self.client.post(f"/if/{self.story.slug}/restart/", secure=True, headers={"HX-Request": "true"})
 
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Hello, traveler.", response.content)

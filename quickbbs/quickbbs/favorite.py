@@ -121,7 +121,6 @@ class Favorite(models.Model):
             cls.objects.create(user=user, **lookup)
             new_state = True
 
-        cls._invalidate_layout_cache_for_target(lookup)
         return new_state
 
     @classmethod
@@ -140,42 +139,6 @@ class Favorite(models.Model):
             old_favorites = cls.objects.filter(file_unique_sha256=old_sha)
             old_favorites.filter(user__in=cls.objects.filter(file_unique_sha256=new_shas[old_sha]).values("user")).delete()
             old_favorites.update(file_unique_sha256=new_shas[old_sha])
-
-    @staticmethod
-    def _invalidate_layout_cache_for_target(lookup: dict[str, str]) -> None:
-        """
-        Invalidate gallery listing caches for the directory a toggle affects.
-
-        A file favorite changes that file's home_directory's listing order
-        (favorite-first sort). A directory favorite changes the *parent*
-        directory's listing (the badge shown while browsing the parent) —
-        the favorited directory's own listing is unaffected, since favoriting
-        a directory does not cascade to the files inside it.
-
-        Args:
-            lookup: The single-key dict from _resolve_target().
-        """
-        # Deferred: avoids a module-load-time cycle — .directoryindex/.fileindex
-        # import back into this chain via quickbbs.models.
-        # pylint: disable-next=import-outside-toplevel
-        from quickbbs.cache_registry import clear_layout_cache_for_directories
-
-        if "file_unique_sha256" in lookup:
-            # pylint: disable-next=import-outside-toplevel
-            from .fileindex import FileIndex
-
-            home_directory_id = (
-                FileIndex.objects.filter(unique_sha256=lookup["file_unique_sha256"]).values_list("home_directory_id", flat=True).first()
-            )
-            clear_layout_cache_for_directories({home_directory_id})
-        else:
-            # pylint: disable-next=import-outside-toplevel
-            from .directoryindex import DirectoryIndex
-
-            parent_directory_id = (
-                DirectoryIndex.objects.filter(dir_fqpn_sha256=lookup["dir_fqpn_sha256"]).values_list("parent_directory_id", flat=True).first()
-            )
-            clear_layout_cache_for_directories({parent_directory_id})
 
     @classmethod
     def is_favorited(
@@ -216,7 +179,11 @@ class Favorite(models.Model):
         return cls.objects.filter(user=user, **lookup).exists()
 
     @classmethod
-    def for_user(cls, user: _AnyUser | None) -> tuple[QuerySet[DirectoryIndex], QuerySet[FileIndex]]:
+    def for_user(
+        cls,
+        user: _AnyUser | None,
+        directory: DirectoryIndex | None = None,
+    ) -> tuple[QuerySet[DirectoryIndex], QuerySet[FileIndex]]:
         """
         Return the directories and files favorited by the given user.
 
@@ -225,6 +192,7 @@ class Favorite(models.Model):
 
         Args:
             user: The user whose favorites to fetch.
+            directory: When given, return only the items directly inside it.
 
         Returns:
             Tuple of (favorited directories, favorited files).
@@ -257,6 +225,9 @@ class Favorite(models.Model):
             .alias(favorited_at=Subquery(favorites.filter(file_unique_sha256=OuterRef("unique_sha256")).values("created")))
             .order_by("-favorited_at")
         )
+        if directory is not None:
+            directories = directories.filter(parent_directory=directory)
+            files = files.filter(home_directory=directory)
         return directories, files
 
     @staticmethod
@@ -269,11 +240,8 @@ class Favorite(models.Model):
         """
         Annotate a DirectoryIndex/FileIndex queryset with `is_favorited`.
 
-        This is the single implementation of the favorite-first leading
-        sort key used by SORT_MATRIX/DIR_SORT_MATRIX (quickbbs/common.py):
-        every caller that orders by those matrices annotates `is_favorited`
-        onto its queryset via this method first, so `-is_favorited` in the
-        matrix resolves to a real column rather than an unrecognized field.
+        The gallery cards read it to fill the star. It does not affect the
+        order of a listing.
 
         For an authenticated user, `is_favorited` is a correlated
         `Exists` subquery matching the target's SHA256 — one index probe per
@@ -281,9 +249,7 @@ class Favorite(models.Model):
         not a join or a separate round trip.
 
         For an anonymous/None user, `is_favorited` is a constant
-        `Value(False, ...)` column instead — no Favorite table access at
-        all, and the resulting query (modulo one constant SELECT column) is
-        the same one that ran before this feature existed.
+        `Value(False, ...)` column instead — no Favorite table access at all.
 
         Args:
             queryset: A DirectoryIndex or FileIndex queryset to annotate.

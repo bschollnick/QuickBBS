@@ -1,10 +1,10 @@
 # quickbbs — Application Design Document
 
-**Version:** 4.12
+**Version:** 4.13
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`quickbbs_erd.md`](quickbbs_erd.md) for the entity-relationship diagram;
@@ -385,7 +385,7 @@ the leaf.
 
 | Method | Type | Description |
 |---|---|---|
-| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; row creation goes through this method and `add_subdirectories()` (Section 1.4) |
+| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; returns `(False, None)` for a path that is missing or is not a directory; row creation goes through this method and `add_subdirectories()` (Section 1.4) |
 | `add_subdirectories(parent_path, subdirectory_paths)` | `@staticmethod` | `add_directory()` for several subdirectories of one directory, written with one INSERT |
 | `search_for_directory_by_sha(sha)` | `@staticmethod` `@cached` | Primary lookup, cached; never caches a miss (Section 1.2) |
 | `search_for_directory(fqpn)` | `@staticmethod` | Delegates to the SHA lookup — not independently cached, to avoid duplicate entries |
@@ -396,7 +396,7 @@ the leaf.
 | `files_in_dir(sort, distinct, ...)` | instance | File queryset; `distinct=True` deduplicates by `file_sha256` — see below |
 | `get_distinct_file_shas(sort)` | instance `@cached` | Deduplicated `unique_sha256` list |
 | `get_all_file_shas(sort)` | instance `@cached` | Non-deduplicated `unique_sha256` list, for the show-duplicates view |
-| `get_cover_image()` | instance | Priority-based cover selection: explicit flag, then filename match, then any thumbnailable file |
+| `get_cover_image()` | instance | Priority-based cover selection: explicit flag, then filename match, then any thumbnailable file; a file whose thumbnail could not be made is never chosen |
 | `get_prev_next_siblings(sort_order)` | instance | Prev/next sibling links for navigation, via the module-level `get_ordered_sibling_dirs(parent_pk, sort)` (cached in `sibling_dirs_cache`) |
 | `get_view_url()` | instance `@cached` | URL-encoded gallery browse URL |
 | `handle_missing()` | instance | Directory vanished from disk: delete the row, invalidate the parent |
@@ -518,7 +518,7 @@ file changes) and `_alias_cache` (caches resolved macOS `.alias` targets).
 | `from_filesystem(fs_entry, directory_id, precomputed_sha)` | `@classmethod` | Factory: filesystem entry → metadata dict for `bulk_create`; handles links, animated-GIF detection, video duration |
 | `bulk_sync(to_update, to_create, to_delete, bulk_size)` | `@classmethod` | Batched delete → update → create in transactions; clears layout caches for every affected directory |
 | `check_for_updates(fs_entry, home_directory, ...)` | instance | Applies detected filesystem drift onto an in-memory record — see the note on its detection limits below |
-| `process_link_file(fs_entry, filetype, filename)` | `@staticmethod` | Parses `.link` filename encoding or resolves a macOS `.alias`; finds or creates the target directory |
+| `process_link_file(fs_entry, filetype, filename)` | `@staticmethod` | Parses `.link` filename encoding or resolves a macOS `.alias` or Windows `.lnk`; finds or creates the target directory |
 | `is_animated_gif(fs_entry)` | `@staticmethod` | PIL-based animated GIF detection |
 | `link_to_thumbnail(file_sha256, thumbnail)` | `@classmethod` | Links every unlinked `FileIndex` row sharing a SHA to a generated thumbnail record |
 | `set_generic_icon_for_sha(sha, is_generic)` | `@classmethod` | Shared setter for `is_generic_icon` across every copy of a file |
@@ -528,9 +528,15 @@ written to validate identity/duplicate-detection approaches during development, 
 for a possible future use, with no current production caller. Same status as
 `get_file_counts()`/`get_count_breakdown()` on `DirectoryIndex` (Section 4.2).
 
-**Link file format (`.link`).** The filename itself encodes the target:
-`<display_name>*<path_with_slashes_as_underscores>.link` — e.g.
-`Paris Trip*albums__2024__paris.link` resolves to `/albums/2024/paris/`.
+**Link file format (`.link`).** The filename itself encodes the target, with `__` between
+folder names. `<display_name>=<folders>.link` accepts a path from `albums`, a full disk
+path, or the last two or more folder names, which `DirectoryIndex.find_by_last_folders()`
+matches against the stored directories: `Paris Trip=2024__paris.link` resolves to
+`/albums/2024/paris/`. `<display_name>*<folders>.link` accepts only the first two.
+
+**Windows shortcuts (`.lnk`).** `windows_shortcuts.py` asks Windows, through `pywin32`,
+for the target's present location and the path stored in the file. Both go through
+`find_by_physical_path()`, as an alias target does.
 
 ---
 
@@ -548,6 +554,9 @@ A link file whose modification time or size changed has its target resolved agai
 replacing an alias on disk repoints `virtual_directory` at the next rescan. If the
 replacement cannot be resolved, the record keeps its old `lastmod` and `size`, and the
 following rescan tries again.
+
+An `.alias` file can be resolved only on macOS, and a `.lnk` file only on Windows.
+Elsewhere a new one is recorded without a target, and a known one keeps its target.
 
 A file whose modification time or size changed is hashed again. When its content is
 the same, only `lastmod` and `size` are updated. When the content differs, the record
@@ -575,8 +584,8 @@ would mean hashing every file on every sync.
 | Method | Type | Description |
 |---|---|---|
 | `inline_sendfile(request, ranged=False)` | instance | Streaming file response (sync); ranged variant for video seeking |
-| `async_inline_sendfile(request, ranged=False)` | async instance | ASGI streaming response via `aiofiles`, always range-aware |
-| `get_content_html(webpath)` | instance | Renders text/Markdown/HTML file content for inline display |
+| `async_inline_sendfile(request, ranged=False)` | async instance | Streaming response for asynchronous views, under ASGI or WSGI, always range-aware |
+| `get_content_html(webpath)` | instance | Renders text/Markdown/HTML file content for inline display. Text is shown as written, HTML inside Markdown is shown as text, and an HTML file goes in a sandboxed frame where its scripts and forms do not run and its links open in a new tab |
 | `get_text_encoding()` / `get_text_encoding_cached()` | instance | Encoding detection over the first 4KB via `charset_normalizer`, with ASCII reported as UTF-8; the cached variant is backed by `_encoding_cache` |
 | `resolve_macos_alias(alias_path)` | `@classmethod` `@cached` | Resolves a macOS `.alias` bookmark to its target path, via `_alias_cache`; a replaced alias file is resolved again |
 
@@ -613,13 +622,12 @@ that changes what a directory contains (the watchdog, `bulk_sync()`, thumbnail
 generation) reaches this one function rather than clearing caches individually, so
 there is exactly one place that can get the invalidation set wrong.
 
-Two of the five caches it clears use different key-construction strategies, driven by
-what each cache actually needs to invalidate by:
+Three of the caches it clears are scanned, because their keys cannot be built from the
+directory's primary key alone:
 
 - **`distinct_files_cache` and `all_files_shas_cache`** are keyed by
-  `hashkey(directory_instance, sort)`. Django model instances hash by primary key, so a
-  bare `DirectoryIndex(pk=pk)` stub — no fields loaded — matches the cached entry for
-  the real object, avoiding a full object load just to construct an invalidation key.
+  `hashkey(directory_instance, sort)`. Invalidation scans the keys and compares each
+  directory's primary key, so no directory object is loaded.
 - **`layout_manager_cache`** is keyed by `hashkey(page_number, directory_pk, sort,
   show_duplicates)`. Page number is unbounded, so no fixed set of keys could ever be
   constructed for a directory; invalidation instead scans every live key and removes
@@ -734,13 +742,16 @@ directory-and-file queries and joins to `filetypes` so directories consistently 
 first. `DIR_SORT_MATRIX`, used by `dirs_in_dir()`, omits that join entirely — every row
 it queries already has `filetype=".dir"`, so a `filetype__is_dir` field would be
 constant across the whole result set, and joining to test a constant wastes a join.
+Every mode of both ends with `pk`, so rows with equal names and dates keep one order and
+a page boundary cannot repeat or skip one. Neither depends on the user: favorites have
+their own tab and do not change the order.
 
 **Parallel SHA256 hashing uses a thread pool, not a process pool, deliberately.**
 `get_file_sha()` never touches the Django ORM, so the usual thread-safety concern
 around parallelizing database work doesn't apply here. The choice is forced the other
-way: `_batch_compute_file_shas()` runs from daemon threads in the ASGI `sync_to_async`
-context, and `ProcessPoolExecutor` cannot spawn child processes from a daemon thread —
-`ThreadPoolExecutor` is the only one of the two that works in that context at all. The
+way: Hypercorn runs its workers as daemon processes, and Python does not let a daemon
+process start the child processes `ProcessPoolExecutor` needs — `ThreadPoolExecutor` is
+the only one of the two that works in a web request. The
 pool is a lazily-initialized module-level singleton so repeated calls reuse warm
 threads instead of paying spawn overhead each time, and it registers its own `atexit`
 shutdown.
@@ -917,6 +928,7 @@ quickbbs/
 ├── directoryindex.py      # DirectoryIndex model + sync + cache invalidation
 ├── fileindex.py           # FileIndex model + rendering + link resolution + bulk ops
 │
+├── file_streaming.py      # file_chunks(): a file sent in 64 KB pieces, under ASGI or WSGI
 ├── tasks.py               # Background tasks: thumbnails, vacuum, SSL check, cache stats
 │
 ├── middleware/            # NOT imported by app models — request/response middleware

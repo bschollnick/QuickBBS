@@ -1,7 +1,7 @@
 # quickbbs — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -44,6 +44,10 @@ runtime-data problem, and nothing in the codebase catches it:
 - `FileIndex._resolve_alias_uncached` — raises `ValueError` when macOS bookmark data
   can't be encoded or decoded (`fileindex.py:1334, 1340`). `error` is a PyObjC
   out-parameter rather than a caught exception, so neither raise chains with `from`.
+  Without Apple's Foundation framework it raises `LinkTypeNotSupportedError`
+  (`common.py`), a `ValueError` subclass. `windows_shortcut_targets()` raises the same
+  error without `pywin32`, and `ValueError` for a `.lnk` file Windows cannot read. `_find_alias_directory` catches that, logs one warning per
+  process and type of shortcut and leaves the link without a new target, so the folder is still scanned.
 
 ## `Http404`: converting a filesystem miss into a proper 404
 

@@ -44,6 +44,7 @@ from .exceptions import (
     UnsupportedFormatError,
     VideoProcessingError,
 )
+from .pil_thumbnails import has_rotation
 
 __all__ = [
     "BackendType",
@@ -62,6 +63,7 @@ __all__ = [
     "create_thumbnails_from_pil",
     "get_cache_stats",
     "get_video_info",
+    "has_rotation",
     "is_all_white_thumbnail",
     "resolve_backend_name",
 ]

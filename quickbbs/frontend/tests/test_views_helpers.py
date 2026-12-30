@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from django.test import RequestFactory, SimpleTestCase, TestCase
 
@@ -66,8 +68,19 @@ class TestCreateSearchRegexPattern(SimpleTestCase):
 
     def test_separators_become_flexible(self):
         """Spaces, underscores, and dashes become a flexible separator class."""
-        pattern = create_search_regex_pattern("my photo_album-2024")
-        assert r"[\s_-]+" in pattern
+        names = ("my photo album 2024", "my_photo_album_2024", "my-photo-album-2024", "my - photo__album -2024")
+        for searched in names:
+            pattern = create_search_regex_pattern(searched)
+            for name in names:
+                with self.subTest(searched=searched, name=name):
+                    assert re.fullmatch(pattern, name)
+            assert not re.search(pattern, "myphotoalbum2024")
+
+    def test_regex_characters_match_literally(self):
+        """Characters with a meaning in a regex match only themselves."""
+        pattern = create_search_regex_pattern("a.b_(c)")
+        assert re.fullmatch(pattern, "a.b (c)")
+        assert not re.search(pattern, "axb (c)")
 
     def test_overlong_pattern_returns_empty(self):
         """A pattern exceeding 500 chars after escaping is rejected."""

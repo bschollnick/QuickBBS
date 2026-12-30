@@ -8,10 +8,7 @@
 
     // Configuration
     const CONFIG = {
-        SPINNER_DELAY: 100,
-        LAZY_LOAD_THRESHOLD: '10px',
-        CACHE_DURATION: 300000, // 5 minutes
-        LAZY_LOAD_TIMEOUT: 10000 // 10 seconds - force load all images after this delay
+        SPINNER_DELAY: 100
     };
 
     // Spinner Management with HTMX Content Replacement Handling
@@ -113,103 +110,6 @@
         }
     }
 
-    // Lazy Loading Manager
-    class LazyLoadManager {
-        constructor() {
-            this.observer = null;
-            this.forceLoadTimeout = null;
-            this.init();
-        }
-
-        init() {
-            if ('IntersectionObserver' in window) {
-                this.observer = new IntersectionObserver(
-                    this.handleIntersection.bind(this),
-                    {
-                        rootMargin: CONFIG.LAZY_LOAD_THRESHOLD,
-                        threshold: 0.1
-                    }
-                );
-                this.observeImages();
-                this.startForceLoadTimer();
-            } else {
-                // Fallback for older browsers
-                this.loadAllImages();
-            }
-        }
-
-        handleIntersection(entries) {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    const img = entry.target;
-                    this.loadImage(img);
-                    this.observer.unobserve(img);
-                }
-            });
-        }
-
-        loadImage(img) {
-            if (img.dataset.src && img.dataset.loaded !== 'true') {
-                img.src = img.dataset.src;
-                img.dataset.loaded = 'true';
-                img.removeAttribute('data-src');
-            }
-        }
-
-        loadAllImages() {
-            document.querySelectorAll('img[data-src]').forEach(img => {
-                this.loadImage(img);
-            });
-        }
-
-        observeImages() {
-            document.querySelectorAll('img[data-src]').forEach(img => {
-                this.observer.observe(img);
-            });
-        }
-
-        startForceLoadTimer() {
-            // Clear any existing timer
-            this.clearForceLoadTimer();
-
-            // Set timeout to force load all remaining lazy images
-            this.forceLoadTimeout = setTimeout(() => {
-                const unloadedImages = document.querySelectorAll('img[data-src]');
-                if (unloadedImages.length > 0) {
-                    console.log(`Force loading ${unloadedImages.length} lazy images after timeout`);
-                    this.loadAllImages();
-                }
-            }, CONFIG.LAZY_LOAD_TIMEOUT);
-        }
-
-        clearForceLoadTimer() {
-            if (this.forceLoadTimeout) {
-                clearTimeout(this.forceLoadTimeout);
-                this.forceLoadTimeout = null;
-            }
-        }
-
-        refresh() {
-            if (this.observer) {
-                this.observeImages();
-                this.startForceLoadTimer();
-            }
-        }
-
-        handleBFCache() {
-            // Handle browser back/forward cache restoration
-            const unloadedImages = document.querySelectorAll('img[data-loaded="false"][data-src]');
-            if (unloadedImages.length > 0) {
-                console.log(`BFCache restore: loading ${unloadedImages.length} lazy images`);
-                unloadedImages.forEach(img => this.loadImage(img));
-            }
-        }
-
-        cleanup() {
-            this.clearForceLoadTimer();
-        }
-    }
-
     // Browser Native Lazy Loading Manager with Timeout
     class NativeLazyLoadManager {
         constructor() {
@@ -263,33 +163,6 @@
         }
     }
 
-    // Cache Manager for HTMX Requests
-    class CacheManager {
-        constructor() {
-            this.cache = new Map();
-        }
-
-        get(key) {
-            const entry = this.cache.get(key);
-            if (entry && Date.now() - entry.timestamp < CONFIG.CACHE_DURATION) {
-                return entry.data;
-            }
-            this.cache.delete(key);
-            return null;
-        }
-
-        set(key, data) {
-            this.cache.set(key, {
-                data: data,
-                timestamp: Date.now()
-            });
-        }
-
-        clear() {
-            this.cache.clear();
-        }
-    }
-
     // Performance Monitor
     class PerformanceMonitor {
         constructor() {
@@ -325,17 +198,16 @@
     class QuickBBSApp {
         constructor() {
             this.spinner = new SpinnerManager();
-            this.lazyLoader = new LazyLoadManager();
             this.nativeLazyLoader = new NativeLazyLoadManager();
-            this.cache = new CacheManager();
             this.performance = new PerformanceMonitor();
+            // A body swap removes the modal; showErrorModal() puts this element back.
+            this.errorModal = document.getElementById('error-modal');
             this.init();
         }
 
         init() {
             this.setupEventListeners();
             this.setupHTMXOptimizations();
-            this.setupTitleUpdates();
         }
 
         setupEventListeners() {
@@ -365,14 +237,12 @@
             });
 
             document.addEventListener("htmx:afterSettle", () => {
-                this.lazyLoader.refresh();
                 this.nativeLazyLoader.refresh();
                 this.reloadVideos();
             });
 
             document.addEventListener("htmx:beforeSwap", (evt) => {
                 // Clean up timers before content swap
-                this.lazyLoader.cleanup();
                 this.nativeLazyLoader.cleanup();
                 this.teardownVideos(evt.detail.target);
             });
@@ -405,12 +275,8 @@
             });
 
             // Browser navigation events (back/forward button)
-            window.addEventListener("pageshow", (evt) => {
+            window.addEventListener("pageshow", () => {
                 this.spinner.forceHide();
-                // If page was restored from bfcache, reload lazy images
-                if (evt.persisted) {
-                    this.lazyLoader.handleBFCache();
-                }
             });
 
             window.addEventListener("pagehide", () => {
@@ -420,8 +286,6 @@
             // HTMX history events
             document.addEventListener("htmx:historyRestore", () => {
                 this.spinner.forceHide();
-                // Reload lazy images when HTMX restores from history
-                this.lazyLoader.handleBFCache();
                 // History snapshots contain stale <video> markup; re-kick playback
                 this.reloadVideos();
             });
@@ -471,20 +335,8 @@
             });
 
             // Error modal event listeners
-            document.addEventListener('DOMContentLoaded', () => {
-                const modal = document.getElementById('error-modal');
-                if (modal) {
-                    const modalBackground = modal.querySelector('.modal-background');
-                    const modalClose = modal.querySelector('.modal-close');
-
-                    if (modalBackground) {
-                        modalBackground.addEventListener('click', () => this.hideErrorModal());
-                    }
-
-                    if (modalClose) {
-                        modalClose.addEventListener('click', () => this.hideErrorModal());
-                    }
-                }
+            this.errorModal?.querySelectorAll('.modal-background, .modal-close').forEach((control) => {
+                control.addEventListener('click', () => this.hideErrorModal());
             });
 
             // Close modal on ESC key
@@ -507,20 +359,6 @@
                 // Add fade transition for better UX
                 if (evt.detail.target) {
                     evt.detail.target.style.transition = 'opacity 0.2s ease-in-out';
-                }
-            });
-        }
-
-        setupTitleUpdates() {
-            // Enhanced title update logic for HTMX requests
-            document.addEventListener("htmx:afterSettle", (evt) => {
-                const titleScript = evt.detail.target.querySelector('script[data-title-update]');
-                if (titleScript) {
-                    try {
-                        eval(titleScript.textContent);
-                    } catch (e) {
-                        console.warn('Title update script error:', e);
-                    }
                 }
             });
         }
@@ -559,12 +397,18 @@
         }
 
         showErrorModal(detail) {
-            const modal = document.getElementById('error-modal');
-            const content = document.getElementById('error-message-content');
+            const modal = this.errorModal;
+            const content = modal?.querySelector('#error-message-content');
 
             if (!modal || !content) {
                 console.error('Error modal elements not found');
                 return;
+            }
+
+            if (!modal.isConnected) {
+                // A page restored from history can hold a copy without the click listeners.
+                document.getElementById('error-modal')?.remove();
+                document.body.appendChild(modal);
             }
 
             let message = 'An unexpected error occurred.';
@@ -595,20 +439,13 @@
         }
 
         hideErrorModal() {
-            const modal = document.getElementById('error-modal');
-            if (modal) {
-                modal.classList.remove('is-active');
-                document.documentElement.classList.remove('is-clipped');
-            }
+            this.errorModal?.classList.remove('is-active');
+            document.documentElement.classList.remove('is-clipped');
         }
 
         // Public API
         getPerformanceMetrics() {
             return this.performance.getMetrics();
-        }
-
-        clearCache() {
-            this.cache.clear();
         }
     }
 

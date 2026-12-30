@@ -3,44 +3,39 @@ Serve Resources, and Static documents from Django
 """
 
 import logging
+import ntpath
 import os
 import os.path
+from typing import IO
 
-import aiofiles
 from django.conf import settings
 from django.http import FileResponse, Http404, StreamingHttpResponse
-from django.utils.http import http_date
+from django.utils.http import content_disposition_header, http_date
 
 # TODO: Examine django-sage-streaming as a replacement for RangedFileResponse
 # https://github.com/sageteamorg/django-sage-streaming
 from ranged_fileresponse import RangedFileResponse
 
+from quickbbs.file_streaming import file_chunks
+
 logger = logging.getLogger()
 
-RANGE_CHUNK_SIZE = 65536  # 64 KB per async read
 
-
-async def _async_file_range_iterator(path: str, start: int, stop: int):
+def gallery_cache_control(max_age: int) -> str:
     """
-    Async generator that yields chunks of a file between byte positions.
+    Return the Cache-Control value for gallery content: files, thumbnails and icons.
+
+    With QUICKBBS_REQUIRE_LOGIN on, only the visitor's own browser may keep a
+    copy. Otherwise a shared cache, such as a proxy, may keep one too.
 
     Args:
-        path: Absolute path to the file.
-        start: First byte to send (inclusive).
-        stop: Last byte to send (exclusive).
+        max_age: Seconds a copy may be used before it is checked again.
 
-    Yields:
-        bytes chunks of up to RANGE_CHUNK_SIZE each.
+    Returns:
+        The header value, starting with "private" or "public".
     """
-    async with aiofiles.open(path, "rb") as f:
-        await f.seek(start)
-        remaining = stop - start
-        while remaining > 0:
-            chunk = await f.read(min(RANGE_CHUNK_SIZE, remaining))
-            if not chunk:
-                break
-            yield chunk
-            remaining -= len(chunk)
+    scope = "private" if settings.QUICKBBS_REQUIRE_LOGIN else "public"
+    return f"{scope}, max-age={max_age}"
 
 
 def _parse_range_header(header: str, file_size: int) -> tuple[int, int] | None:
@@ -79,7 +74,7 @@ def _parse_range_header(header: str, file_size: int) -> tuple[int, int] | None:
     return start, stop
 
 
-def build_async_ranged_response(
+def build_ranged_response(
     request,
     path: str,
     file_stat: os.stat_result,
@@ -88,11 +83,10 @@ def build_async_ranged_response(
     expiration: int,
 ) -> StreamingHttpResponse:
     """
-    Build a memory-efficient async streaming response for ranged video requests.
+    Build a memory-efficient streaming response for a whole file or a byte range.
 
-    Uses an async generator (aiofiles) so Django's ASGI handler can consume it
-    chunk-by-chunk without ever loading the full file into memory.  Handles
-    both initial full-file requests (no Range header) and byte-range requests
+    file_chunks() reads the file in pieces under both ASGI and WSGI, so the
+    full file is never loaded into memory.  Handles both initial full-file requests (no Range header) and byte-range requests
     (Range header present, responds 206 Partial Content).
 
     Last-Modified lets ConditionalGetMiddleware answer 304 when the browser's
@@ -110,7 +104,6 @@ def build_async_ranged_response(
     Returns:
         StreamingHttpResponse with appropriate status (200 or 206) and headers.
     """
-    safe_filename = sanitize_filename_for_http(filename)
     file_size = file_stat.st_size
     last_modified = http_date(file_stat.st_mtime)
     range_header = request.META.get("HTTP_RANGE", "")
@@ -121,24 +114,28 @@ def build_async_ranged_response(
     if parsed is None:
         # No valid Range header — serve the full file as a streaming 200
         start, stop = 0, file_size
-        status = 200
     else:
         start, stop = parsed
-        status = 206
+
+    def open_at_start() -> IO[bytes]:
+        """Open the file at the first byte to send."""
+        handle = open(path, "rb")  # pylint: disable=consider-using-with
+        handle.seek(start)
+        return handle
 
     response = StreamingHttpResponse(
-        _async_file_range_iterator(path, start, stop),
-        status=status,
+        file_chunks(request, open_at_start, stop - start),
+        status=200 if parsed is None else 206,
         content_type=content_type,
     )
     response["Accept-Ranges"] = "bytes"
     response["Content-Length"] = stop - start
     response["Last-Modified"] = last_modified
-    response["Cache-Control"] = f"public, max-age={expiration}"
-    if status == 206:
+    response["Cache-Control"] = gallery_cache_control(expiration)
+    if parsed is not None:
         response["Content-Range"] = f"bytes {start}-{stop - 1}/{file_size}"
-    if safe_filename:
-        response["Content-Disposition"] = f'inline; filename="{safe_filename}"'
+    if disposition := content_disposition_header(as_attachment=False, filename=sanitize_filename_for_http(filename)):
+        response["Content-Disposition"] = disposition
     return response
 
 
@@ -250,7 +247,10 @@ def _safe_join(base: str, pathstr: str) -> str | None:
 
     Resolves symlinks and ".." segments in the candidate path and confirms the
     result still lives under ``base``. Returns None if the path would escape the
-    base directory, preventing path-traversal / arbitrary-file-read attacks.
+    base directory, preventing path-traversal / arbitrary-file-read attacks,
+    or contains a null character. A path that starts with "/", "\\" or a drive
+    letter is refused before the disk is touched: on Windows, looking up
+    "//server/share" contacts that server.
 
     ASYNC-SAFE: Pure function with filesystem checks only (realpath stats only).
 
@@ -259,10 +259,15 @@ def _safe_join(base: str, pathstr: str) -> str | None:
         pathstr: Untrusted relative path from the request URL.
 
     Returns:
-        Absolute path within ``base`` if safe, None if it would escape.
+        Absolute path within ``base`` if safe, None otherwise.
     """
+    if pathstr.startswith(("/", "\\")) or ntpath.splitdrive(pathstr)[0]:
+        return None
     base_real = os.path.realpath(base)
-    candidate = os.path.realpath(os.path.join(base_real, pathstr))
+    try:
+        candidate = os.path.realpath(os.path.join(base_real, pathstr))
+    except ValueError:
+        return None
     if candidate != base_real and not candidate.startswith(base_real + os.sep):
         return None
     return candidate
@@ -322,10 +327,10 @@ def static_or_resources(request, pathstr: str | None = None):
         request: Django request object
         pathstr: Path to the static or resource file
 
-    Sets a Cache-Control max-age (STATIC_ASSET_CACHE_MAX_AGE) and a
-    Last-Modified header so ConditionalGetMiddleware can answer repeat
-    requests (e.g. from an "open in new window" navigation) with a 304
-    instead of retransmitting the file.
+    Browsers keep a copy but check it before each use ("no-cache"), so a
+    changed file shows at once. ConditionalGetMiddleware answers the check
+    with a 304 while the ETag, made from the file's size and modification
+    time, still matches.
 
     Returns:
         FileResponse containing the requested file
@@ -340,8 +345,10 @@ def static_or_resources(request, pathstr: str | None = None):
     file_path = _locate_static_or_resource_file(pathstr)
     if file_path:
         response = FileResponse(open(file_path, "rb"))  # pylint: disable=consider-using-with
-        response["Cache-Control"] = f"public, max-age={settings.STATIC_ASSET_CACHE_MAX_AGE}"
-        response["Last-Modified"] = http_date(os.path.getmtime(file_path))
+        file_status = os.stat(file_path)
+        response["Cache-Control"] = "public, no-cache"
+        response["ETag"] = f'"{file_status.st_size:x}-{file_status.st_mtime_ns:x}"'
+        response["Last-Modified"] = http_date(file_status.st_mtime)
         return response
 
     raise Http404(f"File {pathstr} not found in resources or static files")
@@ -382,7 +389,7 @@ def _build_file_response(content_to_send, filename: str, mtype: str, attachment:
             as_attachment=attachment,
             filename=safe_filename,
         )
-    response["Cache-Control"] = f"public, max-age={expiration}"
+    response["Cache-Control"] = gallery_cache_control(expiration)
 
     # Skip ETag generation to avoid ConditionalGetMiddleware overhead
     # ETags for large files require reading content, which is expensive

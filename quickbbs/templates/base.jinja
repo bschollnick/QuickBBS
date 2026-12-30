@@ -1,38 +1,32 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge"/>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="shortcut icon" type="image/png" href="/resources/images/open_folder_yellow.png">
 
-    <!-- Sets the light/dark theme before the page is drawn -->
-    <script src="/resources/javascript/quickbbs-theme.js?v=3"></script>
+    {# Sets the light/dark theme before the page is drawn #}
+    <script src="/resources/javascript/quickbbs-theme.js"></script>
 
-    <!-- Preload critical resources -->
-    <link rel="preload" href="/resources/css/bulma.min.css" as="style">
-    <link rel="preload" href="/resources/css/all.min.css" as="style">
-    <link rel="preload" href="/resources/css/quickbbs-optimized.css?v=4" as="style">
-    <link rel="preload" href="/resources/css/filetype-layout.css?v=3" as="style">
-    <link rel="preload" href="/resources/css/gallery-grid.css?v=13" as="style">
-
-    <!-- Stylesheets -->
+    {# Stylesheets #}
     <link rel="stylesheet" href="/resources/css/bulma.min.css">
     <link rel="stylesheet" href="/resources/css/all.min.css">
-    <link rel="stylesheet" href="/resources/css/quickbbs-optimized.css?v=4">
-    <link rel="stylesheet" href="/resources/css/filetype-layout.css?v=3">
-    <link rel="stylesheet" href="/resources/css/gallery-grid.css?v=13">
-    <link rel="stylesheet" href="/resources/css/quickbbs-navbar.css?v=4">
+    <link rel="stylesheet" href="/resources/css/quickbbs-optimized.css">
+    <link rel="stylesheet" href="/resources/css/filetype-layout.css">
+    <link rel="stylesheet" href="/resources/css/gallery-grid.css">
+    <link rel="stylesheet" href="/resources/css/quickbbs-navbar.css">
+    <link rel="stylesheet" href="/resources/css/quickbbs-sidebar.css">
 
-    <!-- HTMX -->
+    {# HTMX #}
     {{ htmx_script()}}
     {{ django_htmx_script() }}
 
-    <!-- HTMX Configuration -->
+    {# HTMX Configuration #}
     <meta name="htmx-config" content='{"historyCacheSize": 20, "defaultSwapStyle": "outerHTML", "timeout": 10000}'>
 
-    <!-- Custom JavaScript -->
-    <script src="/resources/javascript/quickbbs-optimized.js?v=5" defer></script>
+    {# Custom JavaScript #}
+    <script src="/resources/javascript/quickbbs-optimized.js" defer></script>
 
     <title>{% block title %}{{ gallery_name }}{% endblock %}</title>
 

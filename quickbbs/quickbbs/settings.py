@@ -652,7 +652,7 @@ LOGGING = {
             "propagate": False,
         },
         "cache_watcher": {
-            "handlers": _cache_monitor_handlers,
+            "handlers": ["rotating_file", "error_file", *_cache_monitor_handlers],
             "level": "DEBUG",
             "propagate": False,
         },

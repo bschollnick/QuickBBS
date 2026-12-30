@@ -245,6 +245,54 @@ class TestProcessLinkFileAlias(AliasResolutionTestBase):
 
 
 # ===========================================================================
+# process_link_file — .link names
+# ===========================================================================
+
+
+@pytest.mark.django_db
+class TestLinkFileNames(AliasResolutionTestBase):
+    """The target written in a .link file's name."""
+
+    def target_of(self, filename: str) -> str | None:
+        """Return the gallery directory a .link name opens, relative to the test folder."""
+        with override_settings(ALBUMS_PATH=self.temp_dir):
+            found = FileIndex.process_link_file(Path("/fake") / filename, SimpleNamespace(fileext=".link"), filename)
+        return os.path.relpath(found.fqpndirectory, normalize_fqpn(self.temp_dir)) if found else None
+
+    def test_last_folder_names_are_enough(self) -> None:
+        """Two folder names find the one directory that ends with them, in any letter case."""
+        for name in ("Diana=d__diana.link", "Diana=people__d__diana.link", "Diana=People__D__Diana.Link"):
+            assert self.target_of(name) == "albums/hentai_idea/test/people/d/diana"
+        assert self.target_of("Alison=testgame 1.0__images__people__alison.link") == "albums/hentai_idea/hyp/games/testgame_1.0/images/people/alison"
+
+    def test_path_from_albums(self) -> None:
+        """Both separators accept the whole path from the albums folder."""
+        for name in ("d=albums__hentai_idea__test__videos__diana.link", "d*'albums__hentai_idea__test__videos__diana'.link"):
+            assert self.target_of(name) == "albums/hentai_idea/test/videos/diana"
+
+    def test_full_path(self) -> None:
+        """A full disk path opens its directory, though the albums path has capital letters."""
+        path = os.path.join(os.path.realpath(self.temp_dir), "albums", "hentai_idea", "test", "videos", "diana")
+        encoded = path.strip(os.sep).replace(os.sep, "__")
+        if "__" in path:
+            self.skipTest("The temporary folder's own name contains the separator")
+        for separator in "=*":
+            assert self.target_of(f"d{separator}{encoded}.link") == "albums/hentai_idea/test/videos/diana"
+
+    def test_two_matches_open_neither_and_are_listed(self) -> None:
+        """The log names both directories."""
+        with self.assertLogs("quickbbs.directoryindex", level="WARNING") as logs:
+            assert self.target_of("dup=videos__dup.link") is None
+        assert "site_a" in logs.output[0]
+        assert "site_b" in logs.output[0]
+
+    def test_names_without_a_usable_target(self) -> None:
+        """No separator, one folder name, an unknown folder and a path outside the albums open nothing."""
+        for name in ("plain.link", "d=diana.link", "d=.link", "d=nobody__here.link", "d=..__..__etc.link", "d*people__d__diana.link"):
+            assert self.target_of(name) is None, name
+
+
+# ===========================================================================
 # resolve_macos_alias — cache
 # ===========================================================================
 

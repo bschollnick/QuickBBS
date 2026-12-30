@@ -35,13 +35,14 @@
            with the same turn_count guard token a story choice form
            carries, and re-swaps this whole panel (hx-swap-oob="true" in
            the response) alongside the detail message — see
-           views.play_panel_command. #}
+           panel_views.play_panel_command. #}
         <form style="display:inline"
               hx-post="/if/{{ story.slug }}/panel-command/{{ action.id }}/{{ action.item }}/"
               hx-target="this"
               hx-swap="none"
               hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
           <input type="hidden" name="turn_count" value="{{ turn_count }}">
+          <input type="hidden" name="turn_token" value="{{ turn_token }}">
           <button type="submit" class="if-panel-action-button" title="{{ action.title|default(action.id) }}"{% if done %} disabled{% endif %}>{{ icon(action.icon|default('circle')) }}</button>
         </form>
         {% else %}

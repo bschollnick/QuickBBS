@@ -16,7 +16,7 @@ from cachetools.keys import hashkey
 from django.conf import settings
 
 # First-party imports
-from quickbbs.common import SORT_MATRIX
+from quickbbs.common import SORT_MATRIX, disk_path_to_web_path
 from quickbbs.MonitoredCache import create_cache
 
 if TYPE_CHECKING:
@@ -96,7 +96,7 @@ def convert_to_webpath(full_path: str, directory: str | None = None) -> str:
             Must be non-empty if provided — pass None to strip only the base ALBUMS_PATH.
 
     Returns:
-        Web-relative path with the albums prefix removed.
+        Web-relative path with the albums prefix removed and "/" separators.
 
     Raises:
         ValueError: If full_path does not start with the expected prefix, or if
@@ -113,7 +113,7 @@ def convert_to_webpath(full_path: str, directory: str | None = None) -> str:
         logger.warning("convert_to_webpath: prefix %r not found in path %r", prefix, full_path)
         raise ValueError(f"Path {full_path!r} does not start with expected prefix {prefix!r}")
 
-    return result
+    return disk_path_to_web_path(result)
 
 
 @cached(breadcrumbs_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import Client
 
@@ -92,10 +93,7 @@ class TestDuplicateFilesReportView(DuplicateReportTestBase):
     def setUp(self) -> None:
         super().setUp()
         self.client = Client()
-        # duplicate_files_report is @require_login_if_configured; log in so
-        # these assertions target the report itself. The gate is covered by
-        # frontend.tests.test_views.TestAnonymousAccessIsGated.
-        self.user = get_user_model().objects.create_user(username="reportuser", password="pw")
+        self.user = get_user_model().objects.create_user(username="reportadmin", password="pw", is_staff=True)
         self.client.force_login(self.user)
 
     def _get_report(self):
@@ -113,11 +111,26 @@ class TestDuplicateFilesReportView(DuplicateReportTestBase):
         return response
 
     def test_report_returns_200(self):
-        """The report page renders successfully."""
+        """The report page renders for an administrator, and no cache may keep it."""
         response = self._get_report()
         assert response.status_code == 200
+        assert "no-store" in response["Cache-Control"]
 
     def test_report_shows_duplicate_sha(self):
         """The rendered report includes the duplicated SHA256."""
         response = self._get_report()
         assert self.dup_sha.encode() in response.content
+
+    def test_anonymous_visitor_is_sent_to_login(self):
+        """A visitor who is not logged in is redirected to the login page."""
+        self.client.logout()
+        response = self.client.get(self.REPORT_URL, secure=True)
+        assert response.status_code == 302
+        assert response["Location"].startswith(settings.LOGIN_URL)
+
+    def test_ordinary_user_is_refused(self):
+        """A logged-in user who is not an administrator gets 403 and none of the report."""
+        self.client.force_login(get_user_model().objects.create_user(username="ordinary", password="pw"))
+        response = self.client.get(self.REPORT_URL, secure=True)
+        assert response.status_code == 403
+        assert self.dup_sha.encode() not in response.content

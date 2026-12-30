@@ -12,8 +12,9 @@ import os
 import pathlib
 import re
 import time
-import urllib.parse
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -36,6 +37,7 @@ from frontend.managers import (
     build_context_info,
     calculate_page_bounds,
     layout_manager,
+    page_in_parent,
 )
 from frontend.utilities import (
     ensures_endswith,
@@ -70,19 +72,8 @@ from quickbbs.request_types import HtmxHttpRequest
 from quickbbs.tasks import generate_missing_thumbnails, snapshot_cache_statistics
 from user_preferences.models import UserPreferences
 
-# =============================================================================
-# SEARCH PREFETCH_RELATED CONSTANTS
-# Colocated with search functions
-# See related_fetches.md for usage details
-# NOTE: Using tuples (not lists) so they can be used as cache keys (hashable)
-# =============================================================================
-
-# Directory search results
-SEARCH_PR_FILETYPE = ("filetype",)
-
-# File search results
-SEARCH_PR_FILETYPE_HOME = ("filetype", "home_directory")
-
+if TYPE_CHECKING:
+    from django.contrib.auth.models import AnonymousUser, _AnyUser
 
 # =============================================================================
 # Custom Exceptions for Directory Operations
@@ -127,24 +118,16 @@ def _create_base_context(request: WSGIRequest) -> dict:
     Returns:
         Base context dictionary
     """
-    small_size = settings.IMAGE_SIZE["small"]
-    small_width, small_height = small_size
+    small_width, small_height = settings.IMAGE_SIZE["small"]
 
     return {
-        "debug": settings.DEBUG,
-        "small": request.GET.get("size", small_size),
         "small_width": small_width,
         "small_height": small_height,
         "user": request.user,
         "sort": get_sort_param(request),
         "fromtimestamp": datetime.datetime.fromtimestamp,
         "current_page": get_page_param(request),
-        "missing": [],
         "items_to_display": [],
-        "files_needing_thumbnails": [],
-        "page_range": [],
-        "has_previous": False,
-        "has_next": False,
     }
 
 
@@ -239,9 +222,21 @@ def toggle_favorite(request: WSGIRequest) -> HttpResponse:
     return render(request, "components/favorite_star.jinja", context, using="Jinja2")
 
 
+# A run of spaces, underscores and dashes, in the search text and in the names it matches.
+SEARCH_SEPARATOR_PATTERN = r"[\s_-]+"
+
+# Follows a search pattern so that it matches only in the last component of a
+# stored directory path, which always ends with a separator.
+_SEPARATOR = re.escape(os.sep)
+LAST_PATH_COMPONENT_PATTERN = f"[^{_SEPARATOR}]*{_SEPARATOR}$"
+
+# The ?view= value that opens the favorites tab of a gallery page.
+FAVORITES_TAB = "favorites"
+
+
 def create_search_regex_pattern(text: str) -> str:
     """
-    Create a regex pattern for separator-agnostic search.
+    Create a regex pattern that treats any run of spaces, underscores and dashes as equal.
 
     Args:
         text: The search text to create regex pattern for
@@ -251,20 +246,11 @@ def create_search_regex_pattern(text: str) -> str:
     """
     if not text or not text.strip():
         return ""
-
-    cleaned_text = text.strip()
-
-    try:
-        escaped = re.escape(cleaned_text)
-    except (TypeError, ValueError):
+    if os.sep in text:
+        # No name contains a separator, and the directory search would match it in the path.
         return ""
 
-    # Replace escaped separators with flexible pattern
-    pattern = (
-        escaped.replace(r"\ ", r"[\s_-]+")  # spaces to flexible separator
-        .replace(r"\_", r"[\s_-]+")  # underscores to flexible separator
-        .replace(r"\-", r"[\s_-]+")
-    )  # dashes to flexible separator
+    pattern = SEARCH_SEPARATOR_PATTERN.join(re.escape(word) for word in re.split(SEARCH_SEPARATOR_PATTERN, text.strip()))
 
     if len(pattern) > 500:
         return ""
@@ -272,7 +258,7 @@ def create_search_regex_pattern(text: str) -> str:
     # Defense-in-depth: cap adjacent separator-class groups. PostgreSQL's
     # regex engine isn't vulnerable to catastrophic backtracking on this
     # shape, but bound it anyway rather than trust that indefinitely.
-    if pattern.count(r"[\s_-]+") > 20:
+    if pattern.count(SEARCH_SEPARATOR_PATTERN) > 20:
         return ""
 
     return pattern
@@ -297,19 +283,16 @@ def _regex_search(
             escapes the search text, so PostgreSQL accepts every pattern it builds.
         order_by: Field names for ordering
         **filter_kwargs: Additional filter arguments, plus the optional
-            `prefetch_fields` and `annotate_kwargs` applied to the queryset
+            `prefetch_fields` applied to the queryset
 
     Returns:
         QuerySet with results
     """
     prefetch_fields = filter_kwargs.pop("prefetch_fields", [])
-    annotate_kwargs = filter_kwargs.pop("annotate_kwargs", {})
 
     qs = model.objects.filter(**{f"{field_name}__iregex": regex_pattern}, **filter_kwargs)
     if prefetch_fields:
         qs = qs.prefetch_related(*prefetch_fields)
-    if annotate_kwargs:
-        qs = qs.annotate(**annotate_kwargs)
     return qs.order_by(*order_by)
 
 
@@ -321,6 +304,9 @@ def get_search_results(
 ) -> tuple:
     """
     Get both directory and file search results with optimized queries.
+
+    A directory matches by its own name, whatever the names of the
+    directories above it.
 
     ASYNC-SAFE: Uses _regex_search which is async-safe
 
@@ -343,20 +329,13 @@ def get_search_results(
     base_filters = {"delete_pending": False}
     order_by = SORT_MATRIX[sort_order_value]
 
-    # SORT_MATRIX's leading -is_favorited key (favorites feature) requires
-    # an is_favorited annotation on any queryset ordered by it. Search
-    # results are NOT favorite-aware: this is always the
-    # Value(False, ...) no-op constant, never a user-correlated Exists.
-    favorite_annotation = {"is_favorited": Value(False, output_field=BooleanField())}
-
     # Directory search with optimized prefetching
     dirs = _regex_search(
         DirectoryIndex,
         "fqpndirectory",
-        search_regex_pattern,
+        search_regex_pattern + LAST_PATH_COMPONENT_PATTERN,
         order_by,
         prefetch_fields=prefetch_dirs,
-        annotate_kwargs=favorite_annotation,
         **base_filters,
     )
 
@@ -367,7 +346,6 @@ def get_search_results(
         search_regex_pattern,
         order_by,
         prefetch_fields=prefetch_files,
-        annotate_kwargs=favorite_annotation,
         **base_filters,
     )
 
@@ -459,7 +437,8 @@ def search_viewresults(request: HtmxHttpRequest):
     template_name = _determine_template(request, "search")
 
     # Get search parameters (support both POST and GET)
-    searchtext = request.POST.get("searchtext") or request.GET.get("searchtext", "")
+    # PostgreSQL text cannot hold a null character.
+    searchtext = (request.POST.get("searchtext") or request.GET.get("searchtext", "")).replace("\0", "")
     current_page = get_page_param(request)
 
     # Build base context using shared function
@@ -469,12 +448,8 @@ def search_viewresults(request: HtmxHttpRequest):
     # Add search-specific context
     context.update(
         {
-            "medium": request.GET.get("size", settings.IMAGE_SIZE["medium"]),
-            "large": request.GET.get("size", settings.IMAGE_SIZE["large"]),
             "searchtext": searchtext,
-            "originator": request.headers.get("referer"),
             "gallery_name": f"Searching for {searchtext}",
-            "search": True,
             "prev_uri": "",
             "next_uri": "",
             "breadcrumbs": [{"name": "Search Results", "url": request.path}],
@@ -501,13 +476,25 @@ def search_viewresults(request: HtmxHttpRequest):
 
     # Hydrate full objects for this page only — same pattern as view_gallery()
     dirs_to_display = (
-        list(DirectoryIndex.objects.filter(dir_fqpn_sha256__in=dir_shas, delete_pending=False).prefetch_related(*SEARCH_PR_FILETYPE))
+        list(
+            Favorite.annotate_is_favorited(
+                DirectoryIndex.objects.filter(dir_fqpn_sha256__in=dir_shas, delete_pending=False).select_related(*DIRECTORYINDEX_SR_FILETYPE_THUMB),
+                request.user,
+                target_field="directory",
+            )
+        )
         if dir_shas
         else []
     )
 
     files_to_display = (
-        list(FileIndex.objects.filter(unique_sha256__in=file_shas, delete_pending=False).prefetch_related(*SEARCH_PR_FILETYPE_HOME))
+        list(
+            Favorite.annotate_is_favorited(
+                FileIndex.objects.filter(unique_sha256__in=file_shas, delete_pending=False).select_related(*FILEINDEX_SR_FILETYPE_HOME_VIRTUAL),
+                request.user,
+                target_field="file",
+            )
+        )
         if file_shas
         else []
     )
@@ -524,35 +511,20 @@ def search_viewresults(request: HtmxHttpRequest):
     # Update context with pagination data (consistent with gallery view)
     context.update(
         {
-            "page_range": list(range(1, total_pages + 1)),
             "total_pages": total_pages,
             "total_items": total_items,
             "current_page": current_page,
-            "has_previous": current_page > 1,
-            "has_next": current_page < total_pages,
             "items_to_display": dirs_to_display + files_to_display,
         }
     )
 
-    # Handle originator URL
-    if "/search/" in str(context["originator"]) or context["originator"] is None:
-        context["originator"] = request.GET.get("originator", "/albums")
-
-    # Check for missing thumbnails (FileIndex only, using FK ID to avoid query)
-    # Creating missing thumbnails during search would result in searching the entire database,
-    # instead of being a focused creation in a particular directory.
-    # Use an empty queryset to maintain consistent type (QuerySet) with gallery view.
-    context["files_needing_thumbnails"] = FileIndex.objects.none()
-
+    # Search queues no missing thumbnails; the matches can come from the whole database.
     response = render(request, template_name, context, using="Jinja2")
 
-    # Prevent HTMX history caching AND browser caching for search results
-    # This fixes the issue where subsequent searches show cached results from the first search
+    # Browsers keep no copy of search results.
     response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response["Pragma"] = "no-cache"
     response["Expires"] = "0"
-    # Tell HTMX not to add this page to history cache
-    response["HX-Replace-Url"] = "false"
 
     print("search View, processing time: ", time.perf_counter() - start_time)
     # ASGI: close_old_connections() commented out for ASGI compatibility
@@ -561,20 +533,43 @@ def search_viewresults(request: HtmxHttpRequest):
     return response
 
 
+def _favorites_page(user: _AnyUser, sort: int, page_number: int, directory: DirectoryIndex | None = None) -> dict[str, Any]:
+    """Return the template context for one page of a user's favorites, limited to one directory when given."""
+    dirs_qs, files_qs = Favorite.for_user(user, directory)
+    # Every row is a favorite; the cards read is_favorited to fill the star.
+    favorited = Value(True, output_field=BooleanField())
+    dirs_qs = dirs_qs.select_related(*DIRECTORYINDEX_SR_FILETYPE_THUMB).annotate(is_favorited=favorited).order_by(*DIR_SORT_MATRIX[sort])
+    files_qs = files_qs.select_related(*FILEINDEX_SR_FILETYPE_HOME_VIRTUAL).annotate(is_favorited=favorited).order_by(*SORT_MATRIX[sort])
+
+    items_per_page = settings.GALLERY_ITEMS_PER_PAGE
+    dirs_count = dirs_qs.count()
+    total_items = dirs_count + files_qs.count()
+    total_pages = max(1, math.ceil(total_items / items_per_page))
+    current_page = max(1, min(page_number, total_pages))
+    bounds = calculate_page_bounds(current_page, items_per_page, dirs_count)
+
+    dirs_to_display = list(dirs_qs[slice(*bounds["dirs_slice"])]) if bounds["dirs_slice"] else []
+    files_to_display = list(files_qs[slice(*bounds["files_slice"])]) if bounds["files_slice"] else []
+    # The cards read cached counts, which another process's scan may have outdated.
+    drop_outdated_caches(dirs_to_display)
+
+    return {
+        "total_pages": total_pages,
+        "total_items": total_items,
+        "current_page": current_page,
+        "items_to_display": dirs_to_display + files_to_display,
+    }
+
+
 @login_required
 @vary_on_headers("HX-Request")
-def favorites_view(request: HtmxHttpRequest) -> HttpResponse:  # pylint: disable=too-many-locals
+def favorites_view(request: HtmxHttpRequest) -> HttpResponse:
     """
     View the requesting user's favorited directories and files.
 
     Lists every directory/file the user has favorited, regardless of which
-    directory it lives in — not routed through DirectoryIndex.dirs_in_dir()/
-    files_in_dir()'s per-directory is_favorited annotation (see
-    Favorite.for_user()). Ordered the same way any other gallery listing is
-    (SORT_MATRIX/DIR_SORT_MATRIX, respecting ?sort=): directories then
-    files, name/date order — every item is favorited, so the
-    -is_favorited leading key is a no-op tiebreaker here, matching the
-    precedent SORT_MATRIX already establishes for alias/link files.
+    directory it lives in, in the same order as any other gallery listing.
+    The favorites of one directory are on its own page: see view_gallery().
 
     Args:
         request: Django Request object
@@ -592,67 +587,16 @@ def favorites_view(request: HtmxHttpRequest) -> HttpResponse:  # pylint: disable
     context["show_duplicates"] = show_duplicates
     context.update(
         {
-            "gallery_name": "Favorites",
-            "search": False,
+            "gallery_name": "All Favorites",
             "prev_uri": "",
             "next_uri": "",
-            "breadcrumbs": [{"name": "Favorites", "url": request.path}],
+            "breadcrumbs": [{"name": "All Favorites", "url": request.path}],
             "webpath": "/favorites/",
             "up_uri": "/albums/",
         }
     )
 
-    dirs_qs, files_qs = Favorite.for_user(request.user)
-    # Every row here is already known to be favorited (that's what
-    # Favorite.for_user() selects), so is_favorited is a constant True —
-    # not a correlated Exists lookup — just enough to satisfy
-    # SORT_MATRIX/DIR_SORT_MATRIX's leading -is_favorited sort key.
-    dirs_qs = (
-        dirs_qs.select_related(*DIRECTORYINDEX_SR_FILETYPE_THUMB)
-        .annotate(
-            is_favorited=Value(True, output_field=BooleanField()),
-        )
-        .order_by(*DIR_SORT_MATRIX[context["sort"]])
-    )
-    files_qs = (
-        files_qs.select_related(*FILEINDEX_SR_FILETYPE_HOME_VIRTUAL)
-        .annotate(is_favorited=Value(True, output_field=BooleanField()))
-        .order_by(*SORT_MATRIX[context["sort"]])
-    )
-
-    items_per_page = settings.GALLERY_ITEMS_PER_PAGE
-    dirs_count = dirs_qs.count()
-    files_count = files_qs.count()
-    total_items = dirs_count + files_count
-    total_pages = max(1, math.ceil(total_items / items_per_page))
-    current_page = max(1, min(current_page, total_pages))
-
-    bounds = calculate_page_bounds(current_page, items_per_page, dirs_count)
-
-    dirs_to_display = []
-    if bounds["dirs_slice"]:
-        start, end = bounds["dirs_slice"]
-        dirs_to_display = list(dirs_qs[start:end])
-        # The cards read cached counts, which another process's scan may have outdated.
-        drop_outdated_caches(dirs_to_display)
-
-    files_to_display = []
-    if bounds["files_slice"]:
-        start, end = bounds["files_slice"]
-        files_to_display = list(files_qs[start:end])
-
-    context.update(
-        {
-            "page_range": list(range(1, total_pages + 1)),
-            "total_pages": total_pages,
-            "total_items": total_items,
-            "current_page": current_page,
-            "has_previous": current_page > 1,
-            "has_next": current_page < total_pages,
-            "items_to_display": dirs_to_display + files_to_display,
-            "files_needing_thumbnails": FileIndex.objects.none(),
-        }
-    )
+    context.update(_favorites_page(request.user, context["sort"], current_page))
 
     response = render(request, template_name, context, using="Jinja2")
 
@@ -716,6 +660,7 @@ def _find_directory(paths: dict) -> DirectoryIndex:
     Raises:
         DirectoryNotFoundError: If directory doesn't exist physically on filesystem
         DirectoryInvalidError: If path is invalid or other errors occur
+        DatabaseError: If the database fails
     """
     try:
         # Normalize path once and compute SHA (DirectoryIndex methods will do this again,
@@ -772,8 +717,9 @@ def _find_directory(paths: dict) -> DirectoryIndex:
                 raise DirectoryNotFoundError(f"Gallery sync failed: {dirpath}")
 
         # Validate physical directory still exists (race condition check)
-        # This handles the case where directory was in DB but deleted from disk
-        if not pathlib.Path(dirpath).exists():
+        # This handles the case where directory was in DB but was deleted from
+        # disk, or replaced by a file
+        if not pathlib.Path(dirpath).is_dir():
             logger.info("Directory exists in DB but not on filesystem: %s", dirpath)
             # Invalidate cache and mark as deleted
             if directory.parent_directory:
@@ -785,11 +731,11 @@ def _find_directory(paths: dict) -> DirectoryIndex:
         logger.info("Viewing: %s", dirpath)
         return directory
 
-    except (DirectoryNotFoundError, DirectoryInvalidError):
-        # Re-raise our custom exceptions
+    except (DirectoryNotFoundError, DirectoryInvalidError, DatabaseError):
+        # A database failure is the server's error (500), not an invalid path.
         raise
     except Exception as e:
-        logger.error("Error finding directory '%s': %s", paths["album_viewing"], e)
+        logger.exception("Error finding directory '%s'", paths["album_viewing"])
         raise DirectoryInvalidError(f"Invalid path specified: {paths['album_viewing']}") from e
 
 
@@ -828,11 +774,70 @@ def _check_and_enqueue_missing_thumbnails(directory: DirectoryIndex, sort_orderi
     return missing_count
 
 
+def _directory_page(directory: DirectoryIndex, user: _AnyUser | AnonymousUser, context: dict[str, Any]) -> dict[str, Any]:
+    """Return the template context for one page of everything in a directory."""
+    sort = context["sort"]
+    layout = layout_manager(
+        page_number=context["current_page"],
+        directory=directory,
+        sort_ordering=sort,
+        show_duplicates=context["show_duplicates"],
+    )
+
+    # Only fetch directories if there are any on this page
+    if layout["page_items"]["directory_shas"]:
+        # file_count/directory_count are intentionally NOT annotated here.
+        # metadata.jinja falls back to item.get_file_counts()/get_dir_counts()
+        # when the attributes are undefined — both are @cached per-pk
+        # (file_counts_cache/dir_counts_cache), invalidated via
+        # clear_layout_cache_for_directories() whenever directory membership
+        # changes. Warm page: 0 extra queries. Cold page: one cheap indexed
+        # COUNT per directory shown, cached thereafter.
+        dirs_to_display = list(
+            directory.dirs_in_dir(
+                sort=sort,
+                select_related=DIRECTORYINDEX_SR_FILETYPE_THUMB,
+                prefetch_related=(),
+                user=user,
+            ).filter(dir_fqpn_sha256__in=layout["page_items"]["directory_shas"])
+            # Thumbnails load on demand via thumbnail_dir(); selecting
+            # them here would pull 750KB binary blobs per row.
+        )
+        # The cards read cached counts, which another process's scan may have outdated.
+        drop_outdated_caches(dirs_to_display)
+    else:
+        dirs_to_display = []
+
+    # Only fetch files if there are any on this page
+    if layout["page_items"]["file_shas"]:
+        # Fetch and separate files and links in one pass
+        # Note: select_related already handled by files_in_dir() - no need to duplicate
+        all_items = list(
+            directory.files_in_dir(sort=sort, select_related=FILEINDEX_SR_FILETYPE_HOME_VIRTUAL, user=user).filter(
+                unique_sha256__in=layout["page_items"]["file_shas"]
+            )
+        )
+        files_list = [f for f in all_items if not f.filetype.is_link]
+        links_list = [f for f in all_items if f.filetype.is_link]
+    else:
+        files_list = []
+        links_list = []
+
+    return {
+        "current_page": layout["page_number"],
+        "total_pages": layout["total_pages"],
+        "items_to_display": list(dirs_to_display) + links_list + files_list,
+    }
+
+
 @require_login_if_configured
 @vary_on_headers("HX-Request")
 def view_gallery(request: HtmxHttpRequest):
     """
     View the requested Gallery page using optimized helper functions.
+
+    The page has two tabs for a logged-in user: everything in the directory,
+    and with ?view=favorites only the user's favorites in it.
 
     Args:
         request: Django Request object
@@ -846,17 +851,17 @@ def view_gallery(request: HtmxHttpRequest):
     # Use standardized template selection
     template_name = _determine_template(request, "gallery")
 
-    # Process and normalize request path
-    try:
-        request.path = urllib.parse.unquote(request.path).lower().replace(os.sep, r"/")
-    except (ValueError, UnicodeDecodeError) as e:
-        logger.warning("Failed to decode URL path '%s': %s", request.path, e)
-        request.path = request.path.lower().replace(os.sep, r"/")
+    # request.path arrives already percent-decoded.
+    request.path = request.path.lower().replace(os.sep, r"/")
 
+    try:
+        album_viewing = normalize_fqpn(settings.ALBUMS_PATH + request.path)
+    except ValueError:
+        # The path contains a null character.
+        return HttpResponseBadRequest("<h1>Invalid path specified</h1>")
     paths = {
         "webpath": request.path,
-        "album_viewing": normalize_fqpn(settings.ALBUMS_PATH + request.path),
-        "thumbpath": ensures_endswith(request.path.replace(r"/albums/", r"/thumbnails/"), "/"),
+        "album_viewing": album_viewing,
     }
 
     # Assigning a session value saves the session, even when the value is the same.
@@ -880,83 +885,28 @@ def view_gallery(request: HtmxHttpRequest):
     # Add gallery-specific context
     context.update(
         {
-            "webpath": ensures_endswith(paths["webpath"], os.sep),
+            "webpath": ensures_endswith(paths["webpath"], "/"),
             "breadcrumbs": return_breadcrumbs(paths["webpath"])[:-1],
-            "thumbpath": paths["thumbpath"],
-            "gallery_name": pathlib.Path(paths["webpath"]).name,
+            "gallery_name": pathlib.PurePosixPath(paths["webpath"]).name,
             "gallery_dir_sha256": directory.dir_fqpn_sha256,
             "gallery_is_favorited": Favorite.is_favorited(request.user, dir_sha256=directory.dir_fqpn_sha256),
-            "up_uri": str(pathlib.Path(paths["webpath"]).parent),
-            "search": False,
+            "up_uri": str(pathlib.PurePosixPath(paths["webpath"]).parent),
             "prev_uri": None,
             "next_uri": None,
-            "pagelist": [],
         }
     )
 
-    # Get layout data and update context
-    layout = layout_manager(
-        page_number=context["current_page"],
-        directory=directory,
-        sort_ordering=context["sort"],
-        show_duplicates=show_duplicates,
-        user=request.user,
-    )
-
-    # Update context with layout data efficiently
-    context.update(
-        {
-            "total_pages": layout["total_pages"],
-            "page_range": list(range(1, layout["total_pages"] + 1)),
-            "page_locale": layout["page_locale"],
-        }
-    )
+    context["show_duplicates"] = show_duplicates
+    # The favorites tab lists only this user's favorites in this directory.
+    context["favorites_only"] = request.user.is_authenticated and request.GET.get("view") == FAVORITES_TAB
+    if context["favorites_only"]:
+        context.update(_favorites_page(request.user, context["sort"], context["current_page"], directory))
+    else:
+        context.update(_directory_page(directory, request.user, context))
 
     # Set navigation URIs
+    context["page_locale"] = page_in_parent(directory, context["sort"])
     context["prev_uri"], context["next_uri"] = directory.get_prev_next_siblings(sort_order=context["sort"])
-
-    # Only fetch directories if there are any on this page
-    if layout["page_items"]["directory_shas"]:
-        # file_count/directory_count are intentionally NOT annotated here.
-        # metadata.jinja falls back to item.get_file_counts()/get_dir_counts()
-        # when the attributes are undefined — both are @cached per-pk
-        # (file_counts_cache/dir_counts_cache), invalidated via
-        # clear_layout_cache_for_directories() whenever directory membership
-        # changes. Warm page: 0 extra queries. Cold page: one cheap indexed
-        # COUNT per directory shown, cached thereafter.
-        dirs_to_display = list(
-            directory.dirs_in_dir(
-                sort=context["sort"],
-                select_related=DIRECTORYINDEX_SR_FILETYPE_THUMB,
-                prefetch_related=(),
-                user=request.user,
-            ).filter(dir_fqpn_sha256__in=layout["page_items"]["directory_shas"])
-            # Thumbnails load on demand via thumbnail_dir(); selecting
-            # them here would pull 750KB binary blobs per row.
-        )
-        # The cards read cached counts, which another process's scan may have outdated.
-        drop_outdated_caches(dirs_to_display)
-    else:
-        dirs_to_display = []
-
-    # Only fetch files if there are any on this page
-    if layout["page_items"]["file_shas"]:
-        # Fetch and separate files and links in one pass
-        # Note: select_related already handled by files_in_dir() - no need to duplicate
-        all_items = list(
-            directory.files_in_dir(sort=context["sort"], select_related=FILEINDEX_SR_FILETYPE_HOME_VIRTUAL, user=request.user).filter(
-                unique_sha256__in=layout["page_items"]["file_shas"]
-            )
-        )
-        files_list = [f for f in all_items if not f.filetype.is_link]
-        links_list = [f for f in all_items if f.filetype.is_link]
-    else:
-        files_list = []
-        links_list = []
-
-    context["items_to_display"] = list(dirs_to_display) + links_list + files_list
-    context["show_duplicates"] = show_duplicates
-    # print("elapsed view gallery (pre-thumb) time - ", time.time() - start_time)
 
     # Check if thumbnails are needed (computed separately from cached layout
     # to avoid invalidating layout cache when thumbnails are generated)
@@ -993,7 +943,7 @@ def gallery_home(request: WSGIRequest) -> HttpResponse:
     Returns:
         Redirect response to the last-viewed gallery path or /albums/.
     """
-    return redirect(request.session.get("gallery_last_viewed") or "/albums/")
+    return redirect(quote(request.session.get("gallery_last_viewed") or "/albums/"))
 
 
 @require_login_if_configured
@@ -1014,7 +964,7 @@ def htmx_view_item(request: HtmxHttpRequest, sha256: str):
 
     # Use managers.py for context building.
     # Pass show_duplicates to ensure navigation uses same distinct mode as gallery
-    context = build_context_info(sha256, get_sort_param(request), show_duplicates, user=request.user)
+    context = build_context_info(sha256, get_sort_param(request), show_duplicates)
     if isinstance(context, HttpResponseBadRequest):
         return context
 

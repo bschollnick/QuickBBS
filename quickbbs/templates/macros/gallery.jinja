@@ -32,9 +32,9 @@
 
   Output:
       <div class="gallery-item" style="background-color: #...">
-          <!-- Item header with title and index -->
-          <!-- Thumbnail with link -->
-          <!-- Metadata section -->
+          [Item header with title and index]
+          [Thumbnail with link]
+          [Metadata section]
       </div>
 #}
 {% macro show_gallery_item_card(item, index, sort=0, fromtimestamp=None, csrf_token=None, user_authenticated=False) %}
@@ -45,7 +45,7 @@
 %}
 {# Using CSS custom property for dynamic filetype color - more performant than inline background-color #}
 <div class="gallery-item" style="--item-bg-color: #{{ item.filetype.color }}; --item-dark-bg-color: #{{ item.filetype.dark_bg_color }};">
-    <!-- Item Header -->
+    {# Item Header #}
     <div class="item-header">
         <span class="item-index-group">
             {% if item_sha256 %}
@@ -71,7 +71,7 @@
         </div>
     </div>
 
-    <!-- Thumbnail Container -->
+    {# Thumbnail Container #}
     <div class="thumbnail-container">
         <figure class="image">
             <a href="{{ item_url }}"
@@ -84,16 +84,17 @@
                      {% if index > 8 %}loading="lazy" decoding="async" data-lazy-timeout="5000"{% endif %}>
             </a>
         </figure>
-        <!-- External Link -->
+        {# External Link #}
         <a href="{{ item_url }}"
             target="_blank"
             class="external-link"
+            aria-label="Open {{ item.name }} in a new tab"
             hx-boost="false">
-            <i class="fas fa-external-link-alt"></i>
+            <i class="fas fa-external-link-alt" aria-hidden="true"></i>
         </a>
     </div>
 
-    <!-- Metadata -->
+    {# Metadata #}
     {{ show_item_metadata(item, fromtimestamp) }}
 </div>
 {% endwith %}

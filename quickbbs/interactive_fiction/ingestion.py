@@ -22,13 +22,7 @@ not contain, is a real, explicit ingestion failure for that one bundle
 (Story.game_ingestion_error set, surfaced in Django admin) — never a
 silent skip or a guessed fallback.
 
-**Folder ingestion is disabled.** A game folder sitting beside its own
-bundle was ingested a second time, producing two Story rows for one game,
-each with its own saves. `_ingest_one_game_folder()` and `game_folders()`
-remain here, called from nothing; the call sites are commented in
-`ingest_stories()`, `ingest_stories_in_directory()` and
-`verify_stories()`, and restoring the behaviour means restoring those
-three.
+**A game folder is never ingested.** Only the bundle beside it is.
 
 REQUIRED_PLUGINS is copied onto the Story row verbatim from the manifest
 (plain strings, read via `ink_engine.game_folder.read_manifest()` like
@@ -48,14 +42,13 @@ no Ink fallback, since its plugins bind them.
 from __future__ import annotations
 
 import logging
-
-# import os  # Unused while folder ingestion is disabled; restore with it.
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from ink_engine.binding import ManifestMismatchError, check_required_plugins
 from ink_engine.bundle_integrity import (
     recorded_hashes,
@@ -68,10 +61,10 @@ from ink_engine.game_folder import (
     check_manifest_supported,
     read_manifest,
 )
-from ink_engine.game_source import GameSourceError, open_game_source
+from ink_engine.game_source import GameSource, GameSourceError, open_game_source
 
 from interactive_fiction.bundle_media import build_cover_thumbnail
-from interactive_fiction.engine_api import discover_api_descriptors
+from interactive_fiction.engine_api import canonical_game_path, discover_api_descriptors
 from interactive_fiction.images import find_file_by_path
 from interactive_fiction.models import Story
 from interactive_fiction.story_creation import (
@@ -79,9 +72,8 @@ from interactive_fiction.story_creation import (
     unique_story_slug,
     validate_story_upload,
 )
-
-# from quickbbs.common import normalize_fqpn  # Unused while folder ingestion is disabled; restore with it.
 from quickbbs.models import DirectoryIndex, FileIndex
+from thumbnails.models import ThumbnailFiles
 
 logger = logging.getLogger(__name__)
 
@@ -92,35 +84,35 @@ class _GameManifestError(Exception):
     silently swallowed."""
 
 
-def _load_game_manifest(game_dir: Path) -> dict[str, Any]:
-    """Read one game folder's `manifest.yaml`.
+def _load_game_manifest(game: GameSource | Path) -> dict[str, Any]:
+    """Read one game's `manifest.yaml`.
 
     A thin wrapper over `ink_engine.game_folder.read_manifest()`, which
     owns the parse and its mtime-keyed cache. This function's own job is
-    QuickBBS ingestion policy: turning "this folder has no readable
+    QuickBBS ingestion policy: turning "this game has no readable
     manifest" into `_GameManifestError`, whose message is stored verbatim
     in `Story.game_ingestion_error`.
 
     Args:
-        game_dir: The game folder's real filesystem path.
+        game: The game's open source, or its folder or bundle path.
 
     Returns:
         The manifest as a dict. Absent fields are simply absent keys.
 
     Raises:
-        _GameManifestError: The folder has no readable manifest, or
+        _GameManifestError: The game has no readable manifest, or
             declares a manifest version or story format this engine
             cannot play.
     """
     try:
-        check_manifest_supported(game_dir)
-        return read_manifest(game_dir)
+        check_manifest_supported(game)
+        return read_manifest(game)
     except GameFolderError as error:
-        raise _GameManifestError(f"Game folder '{game_dir.name}': {error}") from error
+        raise _GameManifestError(f"Game '{game.name}': {error}") from error
 
 
-def read_manifest_value(game_dir: Path, field: str, default: Any = None) -> Any:
-    """Read one value from a game folder's manifest.
+def read_manifest_value(game: GameSource | Path, field: str, default: Any = None) -> Any:
+    """Read one value from a game's manifest.
 
     The manifest is the single source of truth for everything about a
     game, so anything a game declares about itself — which play layout it
@@ -128,65 +120,19 @@ def read_manifest_value(game_dir: Path, field: str, default: Any = None) -> Any:
     Story column where the two could drift apart.
 
     Args:
-        game_dir: The game folder's real filesystem path.
+        game: The game's open source, or its folder or bundle path. A
+            bundle path is opened and parsed at each call.
         field: The manifest key to read.
-        default: What to return when the folder has no readable manifest,
+        default: What to return when the game has no readable manifest,
             or the manifest does not carry this field.
 
     Returns:
         The value, or `default`.
     """
     try:
-        return _load_game_manifest(game_dir).get(field, default)
+        return _load_game_manifest(game).get(field, default)
     except _GameManifestError:
         return default
-
-
-def _resolve_main_story_path(game_dir: Path, manifest: Any) -> str:
-    """Resolve which real `.inkj` file in `game_dir` is this game's Story source.
-
-    Args:
-        game_dir: The game folder's real filesystem path.
-        manifest: The already-loaded manifest module (see _load_game_manifest).
-
-    Returns:
-        The main story file's full path, as a string.
-
-    Raises:
-        _GameManifestError: The manifest has no MAIN_STORY_FILE, or names
-            a file that doesn't exist in `game_dir` — any other .inkj
-            files present are not a valid fallback, per the plan's own
-            "ignore, don't guess" rule.
-    """
-    main_story_file = manifest.get("MAIN_STORY_FILE")
-    if not main_story_file:
-        raise _GameManifestError(f"Game folder '{game_dir.name}': manifest.yaml has no MAIN_STORY_FILE")
-    main_story_path = game_dir / main_story_file
-    if not main_story_path.is_file():
-        raise _GameManifestError(f"Game folder '{game_dir.name}': MAIN_STORY_FILE '{main_story_file}' does not exist in this folder")
-    return str(main_story_path)
-
-
-def game_folders() -> list[Path]:
-    """Return every real game folder directly under Albums/interactive_fiction/.
-
-    A "game folder" here means any directory at all under that path — a
-    missing `__init__.py` is a real ingestion failure for that folder
-    (see `_ingest_one_game_folder`), not grounds to exclude it from this
-    listing; distinguishing "not a game" from "a broken game" is exactly
-    the point of surfacing errors in admin rather than silently skipping.
-
-    Args:
-        None.
-
-    Returns:
-        Every direct subdirectory of Albums/interactive_fiction/, sorted
-        by name. Empty if that path doesn't exist at all yet.
-    """
-    games_root = Path(DirectoryIndex.get_albums_root()) / "interactive_fiction"
-    if not games_root.is_dir():
-        return []
-    return sorted((p for p in games_root.iterdir() if p.is_dir()), key=lambda p: p.name)
 
 
 def _get_scan_owner():
@@ -243,219 +189,50 @@ def find_game_file_by_path(full_filepathname: str) -> FileIndex | None:
     return find_file_by_path(full_filepathname)
 
 
-def _resolve_game_folder(owner, game_dir: Path) -> tuple[Any, str, FileIndex] | None:
-    """Resolve one game folder's manifest, main-story path, and tracked
-    gallery file — the shared validation prefix for both the create and
-    refresh paths in _ingest_one_game_folder.
-
-    Args:
-        owner: The scanner-ingestion owner account.
-        game_dir: The candidate game folder's real filesystem path.
-
-    Returns:
-        (manifest module, main story's full path, its FileIndex row), or
-        None if any real validation step failed — in which case a
-        matching Story row already has `game_ingestion_error` set (see
-        _record_game_ingestion_error) and the error is already logged.
-    """
-    try:
-        manifest = _load_game_manifest(game_dir)
-        main_story_fqfn = _resolve_main_story_path(game_dir, manifest)
-    except _GameManifestError as exc:
-        logger.error("Game folder ingestion failed: %s", exc)
-        _record_game_ingestion_error(owner, game_dir, str(exc))
-        return None
-
-    file_entry = find_inkj_file_by_path(main_story_fqfn)
-    if file_entry is None:
-        error = f"Game folder '{game_dir.name}': MAIN_STORY_FILE is not a tracked gallery file (run the gallery scanner first)"
-        logger.error("Game folder ingestion failed: %s", error)
-        _record_game_ingestion_error(owner, game_dir, error)
-        return None
-
-    return manifest, main_story_fqfn, file_entry
-
-
-def _ingest_one_game_folder(owner, game_dir: Path) -> bool:
-    """Create or refresh the one Story for one real game folder.
-
-    Shared by ingest_stories() (full batch pass over every game folder)
-    and ingest_stories_in_directory() (single-folder, called live from
-    the web view path when that exact folder's files changed) — both need
-    the same manifest-read/validate/create-or-refresh sequence per
-    candidate folder, just scoped to a different set of candidates.
-
-    A folder already backed by a Story row (matched by game_dir's own
-    resolved main-story path as `source_fqfn`) is refreshed via
-    _refresh_from_disk() instead of re-created — this keeps the same
-    Story.pk across a manifest/content update, so every player's
-    SaveState/CurrentGame reconnects without FK churn, matching
-    verify_stories()'s own existing "restored"/"refreshed" behavior.
-
-    Args:
-        owner: The scanner-ingestion owner account (see _get_scan_owner()).
-        game_dir: The candidate game folder's real filesystem path.
-
-    Returns:
-        True if a Story row was created or successfully refreshed; False
-        on any real ingestion failure (manifest error, unreadable/invalid
-        `.inkj`) — in every False case, a matching Story row (created if
-        none existed) has `game_ingestion_error` set and is left
-        unavailable, per the plan's own decided hard-failure + admin-
-        visible-flag behavior; nothing is ever silently dropped.
-    """
-    resolved = _resolve_game_folder(owner, game_dir)
-    if resolved is None:
-        return False
-    manifest, main_story_fqfn, file_entry = resolved
-
-    existing = Story.objects.filter(source_fqfn=main_story_fqfn).first()
-    if existing is not None:
-        # A refresh failure here (invalid replacement content) is
-        # _refresh_from_disk's own existing, correct "keep the working
-        # story as-is" behavior — NOT a real ingestion failure to record
-        # via game_ingestion_error/is_available=False, which would wrongly
-        # take down an otherwise-fine, already-ingested game over a bad
-        # in-progress file write. _refresh_from_disk already logs the
-        # real reason.
-        if _refresh_from_disk(existing, file_entry):
-            _apply_game_manifest_fields(existing, manifest)
-            return True
-        return False
-
-    data = _read_and_validate_main_story(owner, game_dir, main_story_fqfn)
-    if data is None:
-        return False
-
-    _create_or_repurpose_game_story(owner, game_dir, resolved=(manifest, main_story_fqfn, file_entry), data=data)
-    return True
-
-
-def _read_and_validate_main_story(owner, game_dir: Path, main_story_fqfn: str) -> dict[str, Any] | None:
-    """Read and validate a game folder's real main-story file's bytes.
-
-    Args:
-        owner: The scanner-ingestion owner account (for error recording).
-        game_dir: The candidate game folder's real filesystem path.
-        main_story_fqfn: The main story file's real, resolved full path.
-
-    Returns:
-        The validated compiled-Ink JSON dict, or None on any real failure
-        (unreadable file, invalid content) — in which case a matching
-        Story row already has `game_ingestion_error` set and the error is
-        already logged.
-    """
-    try:
-        with open(main_story_fqfn, "rb") as story_file:
-            raw_bytes = story_file.read()
-    except OSError as exc:
-        error = f"Game folder '{game_dir.name}': could not read MAIN_STORY_FILE: {exc}"
-        logger.error("Game folder ingestion failed: %s", error)
-        _record_game_ingestion_error(owner, game_dir, error)
-        return None
-
-    data, errors = validate_story_upload(raw_bytes)
-    if data is None:
-        error = f"Game folder '{game_dir.name}': MAIN_STORY_FILE is not valid compiled Ink JSON: {'; '.join(errors)}"
-        logger.error("Game folder ingestion failed: %s", error)
-        _record_game_ingestion_error(owner, game_dir, error)
-        return None
-
-    return data
-
-
-def _create_or_repurpose_game_story(owner, game_dir: Path, *, resolved: tuple[Any, str, FileIndex], data: dict[str, Any]) -> None:
-    """Create this game folder's first-ever Story row, or repurpose its
-    existing placeholder row (from a previously-failed ingestion) rather
-    than leaving that row behind as an orphaned duplicate.
-
-    Args:
-        owner: The scanner-ingestion owner account.
-        game_dir: The candidate game folder's real filesystem path.
-        resolved: (manifest module, main story's real full path, its
-            current FileIndex row) — the same tuple _resolve_game_folder
-            returns.
-        data: The already-validated compiled-Ink JSON dict.
-
-    Returns:
-        None.
-    """
-    manifest, main_story_fqfn, file_entry = resolved
-    title = str(manifest.get("GAME_TITLE") or game_dir.name)
-    placeholder = Story.objects.filter(source_fqfn=_placeholder_fqfn(game_dir)).first()
-    if placeholder is not None:
-        placeholder.title = title
-        placeholder.compiled_json = data
-        placeholder.ink_version = str(data.get("inkVersion", ""))
-        placeholder.source_fqfn = main_story_fqfn
-        placeholder.source_sha256 = file_entry.file_sha256 or ""
-        placeholder.is_available = True
-        placeholder.save(update_fields=["title", "compiled_json", "ink_version", "source_fqfn", "source_sha256", "is_available", "updated_at"])
-        _apply_game_manifest_fields(placeholder, manifest)
+def _apply_game_manifest_fields(story: Story, manifest: dict[str, Any], *, cover_thumbnail: ThumbnailFiles | None, default_title: str) -> None:
+    """Copy a game's manifest fields and cover onto its Story row, writing the columns that differ, and clear any prior ingestion error."""
+    values = {
+        "title": str(manifest.get("GAME_TITLE") or default_title),
+        "game_author": str(manifest.get("GAME_AUTHOR") or ""),
+        "game_required_plugins": list(manifest.get("REQUIRED_PLUGINS") or []),
+        "game_new_game_fields": list(manifest.get("NEW_GAME_FIELDS") or []),
+        "main_story_member": str(manifest["MAIN_STORY_FILE"]),
+        "cover_thumbnail": cover_thumbnail,
+        "game_ingestion_error": "",
+    }
+    changed = [field for field, value in values.items() if getattr(story, field) != value]
+    if not changed:
         return
+    for field in changed:
+        setattr(story, field, values[field])
+    story.save(update_fields=[*changed, "updated_at"])
 
-    story = create_story_from_compiled_json(owner, title, data, source_fqfn=main_story_fqfn, source_sha256=file_entry.file_sha256 or "")
-    _apply_game_manifest_fields(story, manifest)
 
+def _placeholder_fqfn(bundle_path: Path) -> str:
+    """Return the `source_fqfn` of the row that records why a never-ingested bundle was refused.
 
-def _apply_game_manifest_fields(story: Story, manifest: Any) -> None:
-    """Copy a game folder's manifest fields onto its Story row and clear
-    any prior ingestion error — this folder just ingested successfully.
-
-    Args:
-        story: The Story row to update (mutated and saved in place).
-        manifest: The already-loaded, already-validated manifest module.
-    Returns:
-        None.
+    It names no real file, and is the same at every scan, so one bundle has
+    one such row, and its first successful ingestion takes the row over.
     """
-    story.title = str(manifest.get("GAME_TITLE") or story.title)
-    story.game_author = str(manifest.get("GAME_AUTHOR") or "")
-    story.game_required_plugins = list(manifest.get("REQUIRED_PLUGINS") or [])
-    story.game_new_game_fields = list(manifest.get("NEW_GAME_FIELDS") or [])
-    story.game_ingestion_error = ""
-    story.save(update_fields=["title", "game_author", "game_required_plugins", "game_new_game_fields", "game_ingestion_error", "updated_at"])
+    return str(bundle_path / "__game_folder__")
 
 
-def _placeholder_fqfn(game_dir: Path) -> str:
-    """Return the stable, non-real `source_fqfn` used for a game folder's
-    Story row while its real main-story path can't be resolved (manifest
-    missing/invalid, MAIN_STORY_FILE not found).
+def _record_game_ingestion_error(owner, bundle_path: Path, error: str) -> None:
+    """Log why a bundle was refused, and record it on the bundle's Story row.
 
-    Args:
-        game_dir: The game folder's real filesystem path.
-
-    Returns:
-        A per-folder-stable placeholder path — never a real file — so
-        repeated ingestion attempts against the same broken folder update
-        the same Story row instead of creating a new one each time, and
-        so a later successful ingestion can find and repurpose that same
-        row (see `_ingest_one_game_folder`'s own placeholder-repurposing
-        step) rather than leaving it behind as an orphaned duplicate.
+    A bundle with no row gets a placeholder (`_placeholder_fqfn()`), so the
+    failure shows in Django admin. A bundle with a row is left unavailable:
+    its files on disk are no longer the ones that were ingested.
     """
-    return str(game_dir / "__game_folder__")
-
-
-def _record_game_ingestion_error(owner, game_dir: Path, error: str) -> None:
-    """Create (if needed) or update the Story row representing a game
-    folder that failed to ingest, so the failure is visible in Django
-    admin rather than log-only.
-
-    Args:
-        owner: The scanner-ingestion owner account.
-        game_dir: The failed game folder's real filesystem path.
-        error: The human-readable failure reason (stored verbatim).
-
-    Returns:
-        None.
-    """
-    story = Story.objects.filter(source_fqfn=_placeholder_fqfn(game_dir)).first()
+    logger.error("Game bundle ingestion refused: %s", error)
+    story = Story.objects.filter(source_fqfn__in=(str(bundle_path), _placeholder_fqfn(bundle_path))).order_by("source_fqfn").first()
     if story is None:
         story = Story.objects.create(
             owner=owner,
-            title=game_dir.name,
-            slug=unique_story_slug(game_dir.name),
+            title=bundle_path.name,
+            slug=unique_story_slug(bundle_path.name),
             compiled_json={},
-            source_fqfn=_placeholder_fqfn(game_dir),
+            source_fqfn=_placeholder_fqfn(bundle_path),
             is_available=False,
         )
     _set_game_ingestion_error(story, error)
@@ -545,7 +322,8 @@ def _compare_recorded_hashes(story: Story, hashes: dict[str, str], version: str)
         return INTEGRITY_NEW_VERSION, ""
     return INTEGRITY_TAMPERED, (
         f"bundle contents changed but GAME_VERSION is still '{version}' -- "
-        f"the game has been modified since it was ingested and will not run until an administrator re-approves it"
+        f"the game has been modified since it was ingested and will not run until an administrator approves the new contents "
+        f"(Django admin, Stories, action 'Approve the new contents of the selected bundles')"
     )
 
 
@@ -593,102 +371,150 @@ def game_bundles() -> list[Path]:
     return sorted(bundles, key=str)
 
 
-def canonical_game_path(path: Path) -> Path:
-    """Return `path` in the form every stored `source_fqfn` uses.
+def _is_disabled_by_hand(story: Story) -> bool:
+    """Return whether an administrator made this story unavailable.
 
-    `DirectoryIndex.get_albums_root()` is `normalize_fqpn()` output --
-    lowercased -- so a path discovered by walking it is already canonical
-    and one handed in by a caller may not be. Comparing the two forms
-    silently matches nothing.
-
-    Args:
-        path: A game folder or bundle path, in any case.
-
-    Returns:
-        The same path, lowercased to match the scan's own form.
+    A refused story has an ingestion error, and a story whose file vanished
+    has no compiled story; one with neither was switched off in admin.
     """
-    return Path(str(path).lower())
+    return not story.is_available and not story.game_ingestion_error and bool(story.compiled_json)
 
 
-def _ingest_one_bundle(owner, bundle_path: Path) -> bool:
+#: Manifest fields stored in a column of limited length, and that column.
+_LIMITED_MANIFEST_FIELDS = {
+    "GAME_TITLE": "title",
+    "GAME_AUTHOR": "game_author",
+    "GAME_VERSION": "game_version",
+    "MAIN_STORY_FILE": "main_story_member",
+}
+
+
+def _check_manifest_lengths(manifest: dict[str, Any]) -> None:
+    """Raise `_GameManifestError` when a manifest value does not fit its column."""
+    for field, column in _LIMITED_MANIFEST_FIELDS.items():
+        limit = getattr(Story._meta.get_field(column), "max_length", None)
+        if limit is not None and len(str(manifest.get(field) or "")) > limit:
+            raise _GameManifestError(f"{field} is longer than {limit} characters")
+
+
+def _read_bundle(bundle_path: Path, *, with_story: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return a bundle's manifest and its validated compiled story, which is empty without `with_story`.
+
+    Raises:
+        _GameManifestError: The manifest cannot be used, or the story it
+            names is missing or is not compiled Ink.
+        GameSourceError: The bundle cannot be read.
+    """
+    source = open_game_source(bundle_path)
+    try:
+        manifest = _load_game_manifest(source)
+        _check_manifest_lengths(manifest)
+        main_story_file = manifest.get("MAIN_STORY_FILE")
+        if not main_story_file or not source.exists(main_story_file):
+            raise _GameManifestError(f"MAIN_STORY_FILE '{main_story_file}' is not in the bundle")
+        if not with_story:
+            return manifest, {}
+        data, errors = validate_story_upload(source.read_bytes(main_story_file), require_fallbacks=False)
+    finally:
+        source.close()
+    if data is None:
+        raise _GameManifestError(f"MAIN_STORY_FILE is not valid compiled Ink JSON: {'; '.join(errors)}")
+    return manifest, data
+
+
+def _ingest_one_bundle(owner, bundle_path: Path, *, accept_changes: bool = False) -> bool:
     """Create or refresh the one Story for one `.zip` bundle.
-
-    A bundle is self-contained: its story and media are read through
-    `GameSource` rather than resolved against per-file gallery rows, so
-    none of the `FileIndex` machinery the folder path uses applies.
 
     Integrity is decided first and governs everything after it. A bundle
     that fails verification, or that changed without saying so, is left
-    unavailable with the reason on the row -- an administrator's problem,
-    never a silent downgrade to "plays anyway".
+    unavailable with the reason on the row. A bundle whose contents are new
+    loses its `is_engine_trusted` flag: that approval was for other code.
+    A playable story whose bundle is unchanged keeps its stored compiled
+    story; its manifest fields and cover are still checked.
 
     Args:
         owner: The scanner-ingestion owner account.
         bundle_path: The bundle's real filesystem path.
+        accept_changes: Ingest a bundle that changed under the same
+            `GAME_VERSION`, because an administrator approved it.
 
     Returns:
-        True if a Story row was created or refreshed; False on any
+        True if the bundle's Story row is up to date; False on any
         failure, in which case a row carries `game_ingestion_error` and
-        is unavailable.
+        is unavailable, and for a story an administrator disabled, which
+        is left as it is.
     """
     bundle_path = canonical_game_path(bundle_path)
-    existing = Story.objects.filter(source_fqfn=str(bundle_path)).first()
+    existing = Story.objects.defer("compiled_json").filter(source_fqfn=str(bundle_path)).first()
+    if existing is not None and _is_disabled_by_hand(existing):
+        return False
+
     decision, detail = check_bundle_integrity(existing or Story(), bundle_path)
-    if decision in (INTEGRITY_INVALID, INTEGRITY_TAMPERED):
-        error = f"Game bundle '{bundle_path.name}': {detail}"
-        logger.error("Game bundle ingestion refused: %s", error)
-        if existing is not None:
-            _set_game_ingestion_error(existing, error)
-        else:
-            _record_game_ingestion_error(owner, bundle_path, error)
+    if decision == INTEGRITY_INVALID or (decision == INTEGRITY_TAMPERED and not accept_changes):
+        _record_game_ingestion_error(owner, bundle_path, f"Game bundle '{bundle_path.name}': {detail}")
         return False
-
+    unchanged = existing if existing is not None and existing.is_available and decision == INTEGRITY_OK else None
     try:
-        manifest = _load_game_manifest(bundle_path)
-        source = open_game_source(bundle_path)
-    except (_GameManifestError, GameSourceError) as exc:
-        error = f"Game bundle '{bundle_path.name}': {exc}"
-        logger.error("Game bundle ingestion failed: %s", error)
-        _record_game_ingestion_error(owner, bundle_path, error)
+        manifest, data = _read_bundle(bundle_path, with_story=unchanged is None)
+    except (_GameManifestError, GameSourceError) as error:
+        _record_game_ingestion_error(owner, bundle_path, f"Game bundle '{bundle_path.name}': {error}")
         return False
+    cover_thumbnail = build_cover_thumbnail(bundle_path)
 
-    try:
-        main_story_file = manifest.get("MAIN_STORY_FILE")
-        if not main_story_file or not source.exists(main_story_file):
-            error = f"Game bundle '{bundle_path.name}': MAIN_STORY_FILE '{main_story_file}' is not in the bundle"
-            logger.error("Game bundle ingestion failed: %s", error)
-            _record_game_ingestion_error(owner, bundle_path, error)
-            return False
-
-        data, errors = validate_story_upload(source.read_bytes(main_story_file), require_fallbacks=False)
-        if data is None:
-            error = f"Game bundle '{bundle_path.name}': MAIN_STORY_FILE is not valid compiled Ink JSON: {'; '.join(errors)}"
-            logger.error("Game bundle ingestion failed: %s", error)
-            _record_game_ingestion_error(owner, bundle_path, error)
-            return False
-    finally:
-        source.close()
+    placeholders = Story.objects.filter(source_fqfn=_placeholder_fqfn(bundle_path))
+    if unchanged is not None:
+        with transaction.atomic():
+            _apply_game_manifest_fields(unchanged, manifest, cover_thumbnail=cover_thumbnail, default_title=bundle_path.stem)
+            placeholders.delete()
+        return _passes_manifest_plugin_check(unchanged, bundle_path)
 
     title = str(manifest.get("GAME_TITLE") or bundle_path.stem)
-    story = existing or Story.objects.filter(source_fqfn=_placeholder_fqfn(bundle_path)).first()
-    if story is None:
-        story = create_story_from_compiled_json(owner, title, data, source_fqfn=str(bundle_path), source_sha256="")
-    else:
-        story.title = title
-        story.compiled_json = data
-        story.ink_version = str(data.get("inkVersion", ""))
-        story.source_fqfn = str(bundle_path)
-        story.is_available = True
-        story.save(update_fields=["title", "compiled_json", "ink_version", "source_fqfn", "is_available", "updated_at"])
+    with transaction.atomic():
+        story = existing or placeholders.first()
+        if story is None:
+            story = create_story_from_compiled_json(owner, title, data, source_fqfn=str(bundle_path), source_sha256="")
+        else:
+            if story.is_engine_trusted and decision != INTEGRITY_OK:
+                logger.warning(
+                    "interactive_fiction.ingestion: '%s' has new contents; an administrator must approve its code again",
+                    bundle_path.name,
+                )
+                story.is_engine_trusted = False
+            story.title = title
+            story.compiled_json = data
+            story.ink_version = str(data.get("inkVersion", ""))
+            story.source_fqfn = str(bundle_path)
+            story.is_available = True
+            story.save(update_fields=["title", "compiled_json", "ink_version", "source_fqfn", "is_available", "is_engine_trusted", "updated_at"])
 
-    _apply_game_manifest_fields(story, manifest)
-    # Recorded once here so playing never re-reads the manifest to find
-    # the story, and the library grid never opens a bundle to draw a card.
-    story.main_story_member = str(main_story_file)
-    story.cover_thumbnail = build_cover_thumbnail(bundle_path)
-    story.save(update_fields=["main_story_member", "cover_thumbnail", "updated_at"])
-    record_bundle_hashes(story, bundle_path)
+        _apply_game_manifest_fields(story, manifest, cover_thumbnail=cover_thumbnail, default_title=bundle_path.stem)
+        record_bundle_hashes(story, bundle_path)
+        # A placeholder left from a failure recorded beside this row; nobody can have played it.
+        placeholders.exclude(pk=story.pk).delete()
     return _passes_manifest_plugin_check(story, bundle_path)
+
+
+def approve_changed_bundle(story: Story) -> str:
+    """Accept the bundle now on disk for a story refused because its contents changed.
+
+    The bundle must still match the hashes recorded inside it. The story's
+    permission to run code is not restored: `is_engine_trusted` is a
+    separate decision about the new contents.
+
+    Args:
+        story: The refused story.
+
+    Returns:
+        Why the bundle still cannot be used, or "" when the story is
+        available again.
+    """
+    bundle_path = story.bundle_path
+    if bundle_path is None:
+        return f"'{story}' is not played from a bundle"
+    if _ingest_one_bundle(story.owner, bundle_path, accept_changes=True):
+        return ""
+    story.refresh_from_db(fields=["game_ingestion_error"])
+    return story.game_ingestion_error or f"'{story}' was made unavailable by an administrator; make it available first"
 
 
 def _passes_manifest_plugin_check(story: Story, bundle_path: Path) -> bool:
@@ -738,8 +564,8 @@ def ingest_stories() -> int:
         None.
 
     Returns:
-        The number of bundles successfully ingested (created or
-        refreshed) this pass. A bundle that failed (see
+        The number of bundles whose Story row is up to date after this
+        pass, whether or not the row had to change. A bundle that failed (see
         _ingest_one_bundle) is not counted here, but is still recorded —
         via a Story row with game_ingestion_error set — so it remains
         visible in admin.
@@ -749,13 +575,6 @@ def ingest_stories() -> int:
         return 0
 
     ingested = 0
-    # Folder ingestion is disabled: a game enters the database as a
-    # bundle. Restoring it means restoring this loop, the live-web hook
-    # in ingest_stories_in_directory(), and the retry pass in
-    # verify_stories().
-    # for game_dir in game_folders():
-    #     if _ingest_one_game_folder(owner, game_dir):
-    #         ingested += 1
     # Every bundle is re-examined on every pass, not only new ones: a
     # bundle that changed underneath an ingested row is exactly what the
     # integrity check exists to catch.
@@ -764,54 +583,6 @@ def ingest_stories() -> int:
             ingested += 1
 
     return ingested
-
-
-# `directory` is unused while folder ingestion is disabled, but stays in
-# the signature because update_database_from_disk() passes it on every
-# directory sync. Removable once folder ingestion is either restored
-# (which uses it) or removed outright with its call site.
-# pylint: disable-next=unused-argument
-def ingest_stories_in_directory(directory: DirectoryIndex) -> int:
-    """Return 0: a directory is never ingested as a game.
-
-    Folder ingestion is disabled -- a game enters the database as a
-    bundle, and a bundle is one file, so viewing a directory has nothing
-    to ingest. The function stays because
-    `update_database_from_disk()` calls it on every directory sync;
-    restoring folder ingestion means restoring the body below.
-
-    Args:
-        directory: The DirectoryIndex just synced by update_database_from_disk().
-
-    Returns:
-        0, always.
-    """
-    return 0
-    # The live-web counterpart to ingest_stories(): called from
-    # update_database_from_disk() right after sync_files() so a game
-    # folder's content becomes playable the moment its directory is next
-    # viewed, matching how any other file type is picked up live —
-    # instead of requiring a separate `manage.py scan --add_files` batch
-    # run. Directories that are NOT themselves a direct child of
-    # Albums/interactive_fiction/ (an ordinary gallery directory, or a
-    # sub-directory nested inside a game folder) are correctly a no-op
-    # here — a live single-directory sync has no way to know a nested
-    # change should re-trigger its ENCLOSING game folder's own manifest
-    # read, and guessing at that relationship risks re-ingesting the
-    # wrong folder; `manage.py scan --verify_files`'s own batch
-    # verify_stories() pass remains the correct, complete way to pick up
-    # such a change.
-    # games_root = normalize_fqpn(str(Path(DirectoryIndex.get_albums_root()) / "interactive_fiction"))
-    # directory_path = normalize_fqpn(directory.fqpndirectory)
-    # parent_path = normalize_fqpn(os.path.dirname(directory_path.rstrip(os.sep)))
-    # if parent_path != games_root:
-    #     return 0
-    #
-    # owner = _get_scan_owner()
-    # if owner is None:
-    #     return 0
-    #
-    # return 1 if _ingest_one_game_folder(owner, Path(directory_path)) else 0
 
 
 def _tombstone(story: Story) -> None:
@@ -888,6 +659,9 @@ def verify_stories() -> tuple[int, int, int]:
                 tombstoned += 1
             continue
 
+        if _is_disabled_by_hand(story):
+            continue
+
         file_entry = find_inkj_file_by_path(story.source_fqfn)
         if file_entry is None:
             if story.is_available:
@@ -905,17 +679,5 @@ def verify_stories() -> tuple[int, int, int]:
                 restored += 1
             else:
                 refreshed += 1
-
-    # Folder ingestion is disabled; a game enters the database as a
-    # bundle, which ingest_stories() re-examines on every pass. Restoring
-    # folder ingestion means restoring this retry pass, which re-read a
-    # previously-broken folder (whose placeholder Story row has a
-    # non-real source_fqfn the loop above can never match) and refreshed
-    # game_required_plugins/game_new_game_fields from the manifest if
-    # either changed, even when the main .inkj's own content didn't.
-    # owner = _get_scan_owner()
-    # if owner is not None:
-    #     for game_dir in game_folders():
-    #         _ingest_one_game_folder(owner, game_dir)
 
     return tombstoned, restored, refreshed

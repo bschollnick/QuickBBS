@@ -11,7 +11,7 @@ import datetime
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from cachetools import cached
 from cachetools.keys import hashkey
@@ -30,18 +30,14 @@ from quickbbs.directoryindex import (
     get_ordered_sibling_dirs,
 )
 from quickbbs.fileindex import FILEINDEX_SR_FILETYPE_HOME_VIRTUAL
-from quickbbs.models import FileIndex
+from quickbbs.models import DirectoryIndex, FileIndex
 from thumbnails.models import ThumbnailFiles
-
-if TYPE_CHECKING:
-    from django.contrib.auth.models import _AnyUser
 
 
 def build_context_info(
     unique_file_sha256: str,
     sort_order_value: int = 0,
     show_duplicates: bool = False,
-    user: _AnyUser | None = None,
 ) -> dict | HttpResponseBadRequest:
     """
     Build context information for item view using optimized single-pass dictionary creation.
@@ -61,9 +57,6 @@ def build_context_info(
         unique_file_sha256: The unique SHA256 hash of the item
         sort_order_value: Sort order to apply (0=name, 1=date, 2=name only)
         show_duplicates: Whether to show duplicate files (affects navigation list)
-        user: Requesting user for favorite-first ordering (SORT_MATRIX's
-            leading -is_favorited key). None (default) omits favorites from
-            the ordering, matching layout_manager's anonymous-user behavior.
     Returns: Dictionary containing context data or HttpResponseBadRequest on error
     """
     if not unique_file_sha256:
@@ -91,16 +84,13 @@ def build_context_info(
     # page order agree even for rows with tied sort keys.
     if show_duplicates:
         # Include duplicates - cached full SHA list (all_files_shas_cache)
-        all_shas = directory_entry.get_all_file_shas(sort=sort_order_value, user=user)
+        all_shas = directory_entry.get_all_file_shas(sort=sort_order_value)
     else:
         # Deduplicate - cached distinct SHA list (distinct_files_cache)
-        all_shas = directory_entry.get_distinct_file_shas(sort=sort_order_value, user=user)
+        all_shas = directory_entry.get_distinct_file_shas(sort=sort_order_value)
 
     # Get pagination data inline
-    try:
-        current_page = all_shas.index(unique_file_sha256) + 1
-    except ValueError:
-        current_page = 1
+    current_page = _position_in_listing(entry, directory_entry, all_shas) + 1
 
     all_shas_count = len(all_shas)
     next_sha = all_shas[current_page] if current_page < all_shas_count else ""
@@ -116,9 +106,6 @@ def build_context_info(
     # Single comprehensive dictionary creation
     context = {
         # Core data
-        "unique_file_sha256": unique_file_sha256,
-        "file_sha256": entry.file_sha256,
-        "home_directory_id": directory_entry.pk,
         # Cached DirectoryIndex instance — used as a query anchor by htmx_view_item
         # for thumbnail enqueuing. Staleness is acceptable since files_in_dir()
         # issues a fresh query via the FK relationship.
@@ -135,9 +122,7 @@ def build_context_info(
         "filename": entry.name,
         "gallery_name": "",  # Don't show filename in breadcrumb (already shown in title)
         "filesize": entry.size,
-        "duration": entry.duration,
         "is_animated": entry.is_animated,
-        "lastmod": entry.lastmod,
         "lastmod_ds": datetime.datetime.fromtimestamp(entry.lastmod).strftime("%m/%d/%y %H:%M:%S"),
         "download_uri": entry.get_download_url(),
         "thumbnail_uri": entry.get_thumbnail_url(size="large"),
@@ -221,7 +206,38 @@ def calculate_page_bounds(page_number: int, chunk_size: int, dirs_count: int) ->
     }
 
 
-def _layout_manager_key(page_number: int, directory, sort_ordering: int, show_duplicates: bool, user=None):
+def _position_in_listing(entry: FileIndex, directory: DirectoryIndex, listed_shas: list[str]) -> int:
+    """Return the index of a file in its folder's listing, or of the listed copy when the file is a hidden duplicate."""
+    if entry.unique_sha256 in listed_shas:
+        return listed_shas.index(entry.unique_sha256)
+    copies = set(directory.FileIndex_entries.filter(file_sha256=entry.file_sha256, delete_pending=False).values_list("unique_sha256", flat=True))
+    return next((position for position, sha in enumerate(listed_shas) if sha in copies), 0)
+
+
+def page_in_parent(directory: DirectoryIndex, sort_ordering: int) -> int:
+    """
+    Return the page of the parent folder's listing that shows a directory.
+
+    The Go Up link opens this page. It reads the same sibling order as the
+    previous and next folder links.
+
+    Args:
+        directory: The directory being viewed.
+        sort_ordering: Sort order to apply (0-2).
+
+    Returns:
+        The page number, or 1 when the directory has no parent or is not
+        listed in it.
+    """
+    if directory.parent_directory_id is None:
+        return 1
+    sibling_shas = [sha for sha, _ in get_ordered_sibling_dirs(directory.parent_directory_id, sort_ordering)]
+    if directory.dir_fqpn_sha256 not in sibling_shas:
+        return 1
+    return sibling_shas.index(directory.dir_fqpn_sha256) // settings.GALLERY_ITEMS_PER_PAGE + 1
+
+
+def _layout_manager_key(page_number: int, directory, sort_ordering: int, show_duplicates: bool):
     """
     Build the cache key for layout_manager using directory.pk instead of the full model instance.
 
@@ -231,21 +247,14 @@ def _layout_manager_key(page_number: int, directory, sort_ordering: int, show_du
     - The key is stable across different query paths that load the same directory —
       no risk of identity vs. equality mismatches if Django's __hash__ behaviour changes.
 
-    user.pk is appended last (not inserted earlier in the tuple) so
-    key[1] (directory pk) stays at its existing position —
-    clear_layout_cache_for_directories() reads it by that fixed index.
-
     Args:
         page_number: Current page number (1-indexed)
         directory: DirectoryIndex object (only .pk is used in the key)
         sort_ordering: Sort order to apply (0-2)
         show_duplicates: Whether duplicate files are included
-        user: Requesting user for favorite-first ordering. None/anonymous
-            collapses to the same key as before this parameter existed.
     Returns: cachetools hashkey tuple
     """
-    user_pk = user.pk if user is not None and user.is_authenticated else None
-    return hashkey(page_number, directory.pk if directory is not None else None, sort_ordering, show_duplicates, user_pk)
+    return hashkey(page_number, directory.pk if directory is not None else None, sort_ordering, show_duplicates)
 
 
 @cached(layout_manager_cache, key=_layout_manager_key)
@@ -254,7 +263,6 @@ def layout_manager(  # pylint: disable=too-many-locals
     directory=None,
     sort_ordering: int = 0,
     show_duplicates: bool = False,
-    user: _AnyUser | None = None,
 ) -> dict:
     """
     Manage gallery layout with optimized database-level pagination.
@@ -267,16 +275,13 @@ def layout_manager(  # pylint: disable=too-many-locals
     comparison instead of scanning for model instances.
 
     Args:
-        page_number: Current page number (1-indexed)
+        page_number: Requested page number (1-indexed). A number below 1 gives
+            page 1, and one past the end gives the last page.
         directory: DirectoryIndex object representing the directory to layout
         sort_ordering: Sort order to apply (0-2), defaults to 0 (name)
         show_duplicates: Whether to show duplicate files
-        user: Requesting user for favorite-first ordering (threaded into
-            dirs_in_dir()/get_all_file_shas()/get_distinct_file_shas(), whose
-            SORT_MATRIX/DIR_SORT_MATRIX leading -is_favorited key needs it).
-            None (default) — byte-identical to the query before this
-            parameter existed.
-    Returns: Dictionary containing pagination data and current page items
+    Returns: Dictionary containing pagination data and current page items;
+        "page_number" is the page the items belong to.
     Raises:
         ValueError: If directory parameter is None
     """
@@ -287,7 +292,7 @@ def layout_manager(  # pylint: disable=too-many-locals
     items_per_page = settings.GALLERY_ITEMS_PER_PAGE
 
     # Get base querysets first
-    directories_qs = directory.dirs_in_dir(sort=sort_ordering, fields_only=("dir_fqpn_sha256",), select_related=(), prefetch_related=(), user=user)
+    directories_qs = directory.dirs_in_dir(sort=sort_ordering, fields_only=("dir_fqpn_sha256",), select_related=(), prefetch_related=())
     # Reads through dir_counts_cache (invalidated with the layout cache) —
     # directories_qs is still needed below for the page slice.
     dirs_count = directory.get_dir_counts()
@@ -295,18 +300,14 @@ def layout_manager(  # pylint: disable=too-many-locals
     # Both modes read the directory's cached ordered SHA list — the same lists
     # build_context_info navigates, so gallery page order and item-view
     # prev/next agree even for rows with tied sort keys.
-    if show_duplicates:
-        # Include duplicates - cached full SHA list (all_files_shas_cache)
-        all_shas = directory.get_all_file_shas(sort=sort_ordering, user=user)
-    else:
-        # Deduplicate - cached distinct SHA list (distinct_files_cache)
-        all_shas = directory.get_distinct_file_shas(sort=sort_ordering, user=user)
+    all_shas = directory.get_all_file_shas(sort=sort_ordering) if show_duplicates else directory.get_distinct_file_shas(sort=sort_ordering)
     files_count = len(all_shas)
 
     total_items = dirs_count + files_count
 
     # Calculate pagination
     total_pages = max(1, math.ceil(total_items / items_per_page))
+    page_number = max(1, min(page_number, total_pages))
     bounds = calculate_page_bounds(page_number, items_per_page, dirs_count)
 
     # Fetch ONLY current page data using database slicing
@@ -347,21 +348,6 @@ def layout_manager(  # pylint: disable=too-many-locals
     # It is computed separately by the caller to avoid invalidating the
     # cached layout data when thumbnails are generated. Thumbnail creation
     # does not change pagination boundaries or file lists.
-
-    # Calculate page_locale - which page this directory appears on in its parent.
-    # Attname check avoids lazy-loading the parent row; the ordered sibling list
-    # comes from sibling_dirs_cache (shared with get_prev_next_siblings).
-    if directory.parent_directory_id:
-        sibling_dir_shas = [sha for sha, _ in get_ordered_sibling_dirs(directory.parent_directory_id, sort_ordering)]
-        try:
-            position = sibling_dir_shas.index(directory.dir_fqpn_sha256)
-            page_locale = position // items_per_page + 1
-        except ValueError:
-            page_locale = 1
-    else:
-        page_locale = 1
-
-    output["page_locale"] = page_locale
 
     build_time = time.perf_counter() - start_time
     logging.debug("Optimized layout manager completed in %.4f seconds", build_time)

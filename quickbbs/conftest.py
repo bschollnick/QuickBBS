@@ -7,7 +7,6 @@ here are available to every test file in the project without importing.
 """
 
 import logging
-import signal
 import warnings
 from typing import Any
 
@@ -30,7 +29,7 @@ def _detach_log_files() -> None:
 
 
 def pytest_configure() -> None:
-    """Restore SIGINT handling, detach the log files, and guard against non-test database names.
+    """Detach the log files, and guard against non-test database names.
 
     Abort immediately if the configured database name does not look like a
     test database.  This is a hard safety guard — if the Django test runner
@@ -41,11 +40,6 @@ def pytest_configure() -> None:
     against every table it touches.  Running that against a production database
     is catastrophic and irreversible.
     """
-    # cache_watcher/__init__.py registers watchdog.shutdown as the SIGINT handler,
-    # which calls sys.exit(0). Restore the default handler so pytest's own Ctrl+C
-    # handling works correctly and doesn't abort mid-test-setup.
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-
     # pytest-django has already run django.setup(), which opens the log files.
     _detach_log_files()
 
@@ -105,10 +99,9 @@ def django_db_setup(django_db_setup, django_db_blocker):
     # pylint: disable=redefined-outer-name
     """Ensure the filetypes table is populated once per test session.
 
-    Also force-reloads the in-memory filetype cache. AppConfig.ready() calls
-    load_filetypes() at startup against an empty test DB, caching an empty dict.
-    After refresh_filetypes populates the table, load_filetypes(force=True) clears
-    that stale cache so subsequent callers see the real data.
+    Also force-reloads the in-memory filetype cache. A lookup made
+    before the table was seeded, or against another database, leaves a copy that
+    does not match it.
     """
     from filetypes.models import load_filetypes
 

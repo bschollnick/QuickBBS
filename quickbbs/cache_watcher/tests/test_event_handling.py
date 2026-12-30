@@ -1,4 +1,4 @@
-"""Filesystem event buffering and processing: LockFreeEventBuffer and CacheFileMonitorEventHandler."""
+"""Filesystem event buffering and processing: ChangedDirectoryBuffer and CacheFileMonitorEventHandler."""
 
 from __future__ import annotations
 
@@ -7,22 +7,22 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from django.test import TestCase
-from watchdog.events import DirModifiedEvent
+from watchdog.events import DirDeletedEvent, DirModifiedEvent
 
 from cache_watcher.models import (
     CacheFileMonitorEventHandler,
-    LockFreeEventBuffer,
-    optimized_event_buffer,
+    ChangedDirectoryBuffer,
+    changed_directory_buffer,
 )
 
 pytestmark = pytest.mark.api
 
 
-class TestLockFreeEventBuffer(TestCase):
-    """Unit tests for LockFreeEventBuffer — no DB access."""
+class TestChangedDirectoryBuffer(TestCase):
+    """Unit tests for ChangedDirectoryBuffer — no DB access."""
 
     def setUp(self):
-        self.buf = LockFreeEventBuffer(max_size=10)
+        self.buf = ChangedDirectoryBuffer(max_size=10)
 
     def test_initial_size_is_zero(self):
         """Initial size is zero."""
@@ -87,7 +87,7 @@ class TestLockFreeEventBuffer(TestCase):
 
     def test_overflow_trims_to_half_max(self):
         """Buffer trims to 50% of max_size when overflow occurs."""
-        buf = LockFreeEventBuffer(max_size=10)
+        buf = ChangedDirectoryBuffer(max_size=10)
         for i in range(12):  # Exceeds max_size=10
             buf.add_event(f"/path{i}")
         # After overflow, size should be trimmed to <= max_size
@@ -95,7 +95,7 @@ class TestLockFreeEventBuffer(TestCase):
 
     def test_thread_safety_concurrent_adds(self):
         """Concurrent adds from multiple threads do not corrupt the buffer."""
-        buf = LockFreeEventBuffer(max_size=1000)
+        buf = ChangedDirectoryBuffer(max_size=1000)
         errors = []
 
         def add_events():
@@ -121,13 +121,13 @@ class TestCacheFileMonitorEventHandler(TestCase):
 
     def setUp(self):
         # Clear global event buffer before each test
-        optimized_event_buffer.clear()
-        self.handler = CacheFileMonitorEventHandler()
+        changed_directory_buffer.clear()
+        self.handler = CacheFileMonitorEventHandler("/gallery/albums")
 
     def tearDown(self):
         # Cancel any pending timer to prevent test leakage
         self.handler.cleanup()
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
 
     def test_initial_state_no_timer(self):
         """Initial state no timer."""
@@ -166,15 +166,15 @@ class TestCacheFileMonitorEventHandler(TestCase):
         self.handler.cleanup()
 
     def test_a_directory_event_is_buffered(self):
-        """on_created adds the directory path to optimized_event_buffer."""
+        """on_created adds the directory path to changed_directory_buffer."""
         event = MagicMock()
         event.is_directory = True
         event.src_path = "/some/test/directory"
 
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
         self.handler.on_created(event)
 
-        result = optimized_event_buffer.get_events_to_process()
+        result = changed_directory_buffer.get_events_to_process()
         assert "/some/test/directory" in result
 
     def test_a_file_event_buffers_its_parent_directory(self):
@@ -183,10 +183,10 @@ class TestCacheFileMonitorEventHandler(TestCase):
         event.is_directory = False
         event.src_path = "/some/test/directory/file.jpg"
 
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
         self.handler.on_modified(event)
 
-        result = optimized_event_buffer.get_events_to_process()
+        result = changed_directory_buffer.get_events_to_process()
         assert "/some/test/directory" in result
 
     def test_an_event_starts_the_processing_timer(self):
@@ -213,6 +213,28 @@ class TestCacheFileMonitorEventHandler(TestCase):
         assert self.handler.event_timer is first_timer
 
 
+class TestLossOfTheWatchedFolder(TestCase):
+    """The error logged when the watcher stops because its folder was renamed or deleted."""
+
+    def setUp(self) -> None:
+        self.handler = CacheFileMonitorEventHandler("/gallery/albums")
+        self.addCleanup(changed_directory_buffer.clear)
+        self.addCleanup(self.handler.cleanup)
+
+    def test_losing_the_watched_folder_is_an_error(self) -> None:
+        """The error names the folder, because no event arrives after this one."""
+        with self.assertLogs("cache_watcher.models", level="ERROR") as captured:
+            self.handler.dispatch(DirDeletedEvent("/gallery/albums"))
+        assert len(captured.records) == 1
+        assert "/gallery/albums was renamed or deleted" in captured.output[0]
+
+    def test_deleting_a_folder_inside_it_is_not(self) -> None:
+        """An ordinary deletion is only buffered."""
+        with self.assertNoLogs("cache_watcher.models", level="ERROR"):
+            self.handler.dispatch(DirDeletedEvent("/gallery/albums/cats"))
+        assert changed_directory_buffer.get_events_to_process() == {"/gallery/albums/cats"}
+
+
 class TestProcessBufferedEventsCallsInvalidateCachesDirectly(TestCase):
     """_process_buffered_events calls DirectoryIndex.invalidate_caches() directly.
 
@@ -225,16 +247,16 @@ class TestProcessBufferedEventsCallsInvalidateCachesDirectly(TestCase):
     # pylint: disable=protected-access
 
     def setUp(self):
-        optimized_event_buffer.clear()
-        self.handler = CacheFileMonitorEventHandler()
+        changed_directory_buffer.clear()
+        self.handler = CacheFileMonitorEventHandler("/gallery/albums")
 
     def tearDown(self):
         self.handler.cleanup()
-        optimized_event_buffer.clear()
+        changed_directory_buffer.clear()
 
     def test_existing_directories_invalidated_via_direct_call(self):
         """Matched DirectoryIndex rows are invalidated with a plain direct call."""
-        optimized_event_buffer.add_event("/some/existing/dir")
+        changed_directory_buffer.add_event("/some/existing/dir")
         mock_dir = MagicMock()
         mock_dir.dir_fqpn_sha256 = "deadbeef"
         with (
@@ -249,7 +271,7 @@ class TestProcessBufferedEventsCallsInvalidateCachesDirectly(TestCase):
 
     def test_no_async_to_sync_in_call_stack(self):
         """async_to_sync/sync_to_async are never invoked for this path."""
-        optimized_event_buffer.add_event("/some/existing/dir")
+        changed_directory_buffer.add_event("/some/existing/dir")
         mock_dir = MagicMock()
         mock_dir.dir_fqpn_sha256 = "deadbeef"
         with (
@@ -272,15 +294,15 @@ class TestEventsArrivingDuringProcessing(TestCase):
     # pylint: disable=protected-access
 
     def setUp(self) -> None:
-        optimized_event_buffer.clear()
-        self.addCleanup(optimized_event_buffer.clear)
+        changed_directory_buffer.clear()
+        self.addCleanup(changed_directory_buffer.clear)
         timer_patch = patch("cache_watcher.models.threading.Timer")
         self.timer_class = timer_patch.start()
         self.addCleanup(timer_patch.stop)
         connections_patch = patch("cache_watcher.models.close_old_connections")
         connections_patch.start()
         self.addCleanup(connections_patch.stop)
-        self.handler = CacheFileMonitorEventHandler()
+        self.handler = CacheFileMonitorEventHandler("/gallery/albums")
 
     def buffer_event(self, directory: str) -> None:
         """Report a change in a directory."""
@@ -312,7 +334,7 @@ class TestEventsArrivingDuringProcessing(TestCase):
             semaphore.acquire.return_value = False
             self.handler._process_buffered_events(self.handler.timer_generation)
         assert self.timer_class.call_count == 2
-        assert optimized_event_buffer.size() == 1
+        assert changed_directory_buffer.size() == 1
 
     def test_a_replaced_handler_starts_no_timer(self) -> None:
         """cleanup() during a run stops that run from starting another timer."""

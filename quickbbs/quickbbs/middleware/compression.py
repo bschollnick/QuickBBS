@@ -29,7 +29,7 @@ def _is_compressible(content_type: str) -> bool:
 
 class AsyncSafeCompressionMiddleware(CompressionMiddleware):  # pylint: disable=too-few-public-methods
     """
-    CompressionMiddleware that compresses only text-like, non-async responses.
+    CompressionMiddleware that compresses only text-like responses that are neither async nor byte-range files.
 
     Images, video, archives and PDFs are sent as they are, which also keeps
     their Content-Length header.
@@ -37,8 +37,7 @@ class AsyncSafeCompressionMiddleware(CompressionMiddleware):  # pylint: disable=
     django-compression-middleware 0.5.0's stream compressors
     (zstd_compress_stream / brotli / gzip) are synchronous generators that
     iterate ``for item in sequence``. Wrapping an async iterator — e.g. the
-    aiofiles-backed file downloads built by
-    frontend.serve_up.build_async_ranged_response — raises
+    file downloads built by frontend.serve_up.build_ranged_response — raises
     ``TypeError: 'async_generator' object is not iterable`` when the ASGI
     handler consumes the response.
 
@@ -57,11 +56,13 @@ class AsyncSafeCompressionMiddleware(CompressionMiddleware):  # pylint: disable=
             response: The outgoing response, possibly streaming.
 
         Returns:
-            The response untouched when it is an async streaming response or
-            its content type does not shrink, otherwise whatever CompressionMiddleware.process_response returns
+            The response untouched when it is an async streaming response, offers
+            byte ranges, or its content type does not shrink, otherwise whatever CompressionMiddleware.process_response returns
             (the response, compressed when the client and content allow it).
         """
         if getattr(response, "streaming", False) and getattr(response, "is_async", False):
+            return response
+        if response.has_header("Accept-Ranges"):
             return response
         if not _is_compressible(response.get("Content-Type", "")):
             return response

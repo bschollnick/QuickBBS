@@ -30,10 +30,12 @@ Real files used (read-only):
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -765,10 +767,10 @@ class TestProcessTextContent(AlbumsRootTestCase):
         super().setUp()
         self.directory = self.add_directory()
 
-    def _text_file(self, name: str, content: bytes) -> FileIndex:
+    def _text_file(self, name: str, content: bytes, extension: str = ".txt") -> FileIndex:
         """Write a file and return an unsaved record for it."""
         Path(self.albums_dir, name).write_bytes(content)
-        return FileIndex(name=name, home_directory=self.directory, filetype=_get_ft(".txt"))
+        return FileIndex(name=name, home_directory=self.directory, filetype=_get_ft(extension))
 
     def test_non_ascii_text_after_the_detected_part(self) -> None:
         """A file whose first ENCODING_DETECT_READ_SIZE bytes are ASCII is read as UTF-8."""
@@ -778,10 +780,42 @@ class TestProcessTextContent(AlbumsRootTestCase):
     def test_encoding_is_detected_again_after_an_edit(self) -> None:
         """The cached encoding belongs to one version of the file."""
         record = self._text_file("edited.txt", b"plain")
-        assert record.process_text_content() == "plain"
+        assert record.process_text_content() == '<div class="item-plain-text">plain</div>'
         text = "\u041f\u0440\u0438\u0432\u0435\u0442, \u043a\u0430\u043a \u0434\u0435\u043b\u0430? " * 20
         self._text_file("edited.txt", text.encode("utf-16"))
-        assert record.process_text_content() == text
+        assert record.process_text_content() == f'<div class="item-plain-text">{text}</div>'
+
+    def test_a_text_file_is_shown_as_written(self) -> None:
+        """Markup and Markdown in a text file stay visible, and line breaks are kept."""
+        record = self._text_file("notes.txt", b"# not a heading\n<script>alert(1)</script> *stars*\n")
+        assert record.get_content_html("") == ('<div class="item-plain-text"># not a heading\n&lt;script&gt;alert(1)&lt;/script&gt; *stars*\n</div>')
+
+    def test_markdown_keeps_its_formatting_and_escapes_html(self) -> None:
+        """HTML is shown as text, and a javascript: link leads nowhere."""
+        content = b"# Title\n\n**bold** <script>alert(1)</script> [link](javascript:alert(1)) [site](https://example.com/)"
+        html = self._text_file("page.markdown", content, ".markdown").get_content_html("")
+        assert "<h1>Title</h1>" in html
+        assert "<strong>bold</strong>" in html
+        assert 'href="https://example.com/"' in html
+        assert "<script" not in html
+        assert "javascript:" not in html
+
+    def test_an_html_file_is_sealed_in_a_frame(self) -> None:
+        """The whole file is in one attribute of a frame that permits no scripts."""
+        content = "<style>b {color: red}</style>\n<b title=\"x\">'hi'</b><script>alert(1)</script></iframe>"
+        html = self._text_file("page.html", content.encode(), ".html").get_content_html("")
+        frame = re.fullmatch(
+            r'<iframe class="item-html-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" title="page.html" srcdoc="([^"<>]*)"></iframe>',
+            html,
+        )
+        assert frame is not None
+        assert unescape(frame.group(1)) == content
+
+    def test_links_in_an_html_file_open_in_a_new_tab(self) -> None:
+        """A link to a place in the same file stays in the frame."""
+        content = b'<a href="#part">1</a><A class="x" HREF=\'https://example.com/\'>2</A><a name="part">3</a><abbr>4</abbr>'
+        html = unescape(self._text_file("page.html", content, ".html").get_content_html(""))
+        assert '<a href="#part">1</a><a target="_blank" class="x" HREF=\'https://example.com/\'>2</A><a name="part">3</a><abbr>4</abbr>' in html
 
     def test_concurrent_rendering_does_not_mix_documents(self) -> None:
         """Threads rendering different Markdown files each get their own document."""
@@ -792,10 +826,12 @@ class TestProcessTextContent(AlbumsRootTestCase):
         records = []
         for number in range(4):
             paragraphs = "\n\n".join(f"Page {number} [link][target{number}] `code{number}`" for _ in range(40))
-            records.append(self._text_file(f"page{number}.md", f"{paragraphs}\n\n[target{number}]: http://example.com/{number}\n".encode()))
-        expected = [str(record.process_text_content(is_markdown=True)) for record in records]
+            records.append(
+                self._text_file(f"page{number}.md", f"{paragraphs}\n\n[target{number}]: http://example.com/{number}\n".encode(), ".markdown")
+            )
+        expected = [str(record.process_text_content()) for record in records]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            rendered = list(pool.map(lambda number: str(records[number % 4].process_text_content(is_markdown=True)), range(200)))
+            rendered = list(pool.map(lambda number: str(records[number % 4].process_text_content()), range(200)))
         wrong = sum(text != expected[number % 4] for number, text in enumerate(rendered))
         assert wrong == 0, f"{wrong} of {len(rendered)} pages were rendered wrongly"
 

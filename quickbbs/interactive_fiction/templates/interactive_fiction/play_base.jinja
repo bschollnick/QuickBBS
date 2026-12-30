@@ -16,7 +16,7 @@
 {% block title %}{{ story.title }}{% endblock %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="/resources/css/interactive-fiction.css?v=12">
+<link rel="stylesheet" href="/resources/css/interactive-fiction.css">
 {# The game's own stylesheet (its manifest's PROSE_STYLES), after the application's so it can style story text. #}
 {% if prose_styles_url %}<link rel="stylesheet" href="{{ prose_styles_url }}">{% endif %}
 {# A 409 answer (views._stale_turn_response, views._unreadable_save_response) is a partial that replaces
@@ -29,6 +29,26 @@ document.addEventListener("htmx:beforeSwap", (event) => {
   event.detail.isError = false;
   event.detail.target = playContent;
   event.detail.swapOverride = "outerHTML";
+});
+{# Any other failed request changes nothing on the page, so its reason is shown over the story until the next
+   request. A 400 carries a sentence for the reader (panel_views); other statuses may carry a whole error page. #}
+function showRequestError(message) {
+  document.getElementById("if-request-error-text").textContent = message;
+  document.getElementById("if-request-error").hidden = false;
+}
+document.addEventListener("htmx:responseError", (event) => {
+  const { status, responseText } = event.detail.xhr;
+  const reason = status === 400 && !responseText.trimStart().startsWith("<") ? responseText.trim() : "";
+  showRequestError(reason || "That did not work: the server answered with an error. Reload the page to see where your game is.");
+});
+document.addEventListener("htmx:sendError", () => showRequestError("The server could not be reached. Check your connection and try again."));
+document.addEventListener("htmx:beforeRequest", () => { document.getElementById("if-request-error").hidden = true; });
+{# A turn redraws the panel, so it says which tab the reader opened (views._reader_tab). #}
+document.addEventListener("htmx:configRequest", (event) => {
+  const panel = document.querySelector("[data-open-tab]");
+  if (event.detail.verb !== "post" || panel === null || panel.dataset.openTab === panel.dataset.gameTab) return;
+  event.detail.parameters["panel_tab"] = panel.dataset.openTab;
+  event.detail.parameters["panel_game_tab"] = panel.dataset.gameTab;
 });
 {# A collapsible panel section (`data-fold-key`, play_panel_section.jinja) starts folded; the panel is redrawn every
    turn, so the reader's open or closed choice is kept in localStorage and applied to each new panel. #}
@@ -52,5 +72,9 @@ document.addEventListener("htmx:load", (event) => {
 {% block content %}
 {% include 'components/navbar.jinja' %}
 {% include 'interactive_fiction/play_sidebar.jinja' %}
+<div id="if-request-error" class="notification is-danger if-request-error" role="alert" hidden>
+  <button type="button" class="delete" aria-label="Close" onclick="this.parentElement.hidden = true"></button>
+  <span id="if-request-error-text"></span>
+</div>
 {% block play_columns %}{% endblock %}
 {% endblock %}

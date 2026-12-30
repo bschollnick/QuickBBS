@@ -1,14 +1,15 @@
-<!-- Search Listings Partial - HTMX Content Only -->
-<title>Search: {{ searchtext }} — {{ gallery_name }}</title>
+{# Search Listings Partial - HTMX Content Only #}
+{% if request.htmx %}<title>{{ gallery_name }}</title>{% endif %}
 <div class="partial-container" hx-history="false">
 {% include 'components/navbar.jinja' %}
 
 {# Build pagination URLs with searchtext parameter #}
-{% set up_url = originator %}
-{% set first_url = "?searchtext=" ~ searchtext ~ "&page=1&sort=" ~ sort %}
-{% set prev_url = ("?searchtext=" ~ searchtext ~ "&page=" ~ (current_page - 1) ~ "&sort=" ~ sort) if current_page > 1 else None %}
-{% set next_url = ("?searchtext=" ~ searchtext ~ "&page=" ~ (current_page + 1) ~ "&sort=" ~ sort) if current_page < total_pages else None %}
-{% set last_url = "?searchtext=" ~ searchtext ~ "&page=" ~ total_pages ~ "&sort=" ~ sort %}
+{% set search_query = "?searchtext=" ~ searchtext|urlencode %}
+{% set page_url = webpath ~ search_query %}
+{% set first_url = search_query ~ "&page=1&sort=" ~ sort %}
+{% set prev_url = (search_query ~ "&page=" ~ (current_page - 1) ~ "&sort=" ~ sort) if current_page > 1 else None %}
+{% set next_url = (search_query ~ "&page=" ~ (current_page + 1) ~ "&sort=" ~ sort) if current_page < total_pages else None %}
+{% set last_url = search_query ~ "&page=" ~ total_pages ~ "&sort=" ~ sort %}
 {% set show_page_selector = True %}
 
 {% include 'components/pagination_sidebar_search.jinja' %}

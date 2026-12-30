@@ -1,7 +1,7 @@
 # cache_watcher — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-25
 
 **Companion to:** [`cache_watcher_design.md`](cache_watcher_design.md)
@@ -30,11 +30,12 @@ in the development server and through `WatcherStartup` (`startup.py`) in product
 - **`WatcherTimeout`** — raised by `WatcherStartup.keep_trying()` when the server still
   has no watcher after `WATCHER_STARTUP_TIMEOUT` seconds. `_retry_or_stop_server()`, on a
   background thread, logs it at CRITICAL with a traceback, sends `SIGTERM` to the process
-  that manages the workers, and re-raises it. `ProcessLookupError` from that signal means
-  the managing process is gone, so the worker signals itself.
-- **Lock acquisition** (`_take_lock()`) — catches `OSError` (which includes
-  `BlockingIOError`) around opening, locking and writing the lock file, logs at DEBUG,
-  closes the file and returns False. `attempt()` then checks which server holds the lock.
+  that manages the workers, and re-raises it. An `OSError` from that signal means the
+  managing process is gone, so the worker signals itself.
+- **Lock acquisition** (`_take_lock()`) — raises `BlockingIOError` when Django's `lock()`
+  answers False, and catches `OSError` (which includes it) around opening and locking the
+  lock file and writing the holder file, logs at DEBUG, closes the lock file and returns
+  False. `attempt()` then checks which server holds the lock.
 - **Reading the holder** (`_holder_server_pid()`) — catches `(OSError, ValueError,
   IndexError)`: with no readable record, the holder is treated as another server.
 - **Watchdog start itself** — `WatcherStartup.attempt()` and the development server's path
@@ -52,10 +53,8 @@ with a comment giving the reason:
 - **`WatchdogManager.start(force_recreate)`** — catches around `watchdog.startup()` and
   scheduling the restart timer, logs at ERROR with a traceback, and **re-raises** (bare
   `raise`). This is the one site in the group where the caller still sees the failure.
-- **`WatchdogManager.stop()`** and **`WatchdogManager.shutdown()`** — catch around
-  cleaning up the event handler and calling `watchdog.stop_observer()` /
-  `watchdog.shutdown()`, log at ERROR without a traceback, and swallow the exception
-  (`SystemExit` from `watchdog.shutdown()` is not an `Exception`; see below).
+- **`WatchdogManager.stop()`** — catches around cleaning up the event handler and calling
+  `watchdog.stop_observer()`, logs at ERROR without a traceback, and swallows the exception.
   `is_running` stays `True` when the stop failed.
 - **`WatchdogManager.restart()`** — wraps the whole stop, flush pending events, clear
   buffer, start sequence, and logs at ERROR with a traceback. After a failure it logs
@@ -76,14 +75,6 @@ with a comment giving the reason:
   ERROR with a traceback, and still clears the observer, event-handler and watch
   references, so a failed stop does not leave a stale reference blocking a future
   restart.
-
-**`WatchdogMonitor.shutdown()` raises `SystemExit` on purpose.** It calls
-`sys.exit(0)`, after stopping the observer when `RUN_MAIN` is `"true"`;
-`cache_watcher/__init__.py` installs it as the `SIGINT` handler, so Control-C ends the
-process. `WatchdogManager.stop()` calls `watchdog.stop_observer()` instead, so a
-restart does not exit. `WatchdogManager.shutdown()` does call `watchdog.shutdown()`:
-the `SystemExit` passes through its `except Exception` and ends the process. Only the
-tests call `WatchdogManager.shutdown()`.
 
 ## Database errors during event processing
 

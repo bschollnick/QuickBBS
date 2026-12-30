@@ -12,6 +12,8 @@ DIRECTORY_COVER_NAMES = ["cover", "title"]
 # authenticated user (see quickbbs.common.require_login_if_configured).
 # Anonymous users are redirected to LOGIN_URL. Login/logout/admin/static
 # asset routes are always reachable regardless of this setting.
+# When True, files and thumbnails are also sent as "Cache-Control: private",
+# so a proxy or other shared cache does not keep copies of them.
 QUICKBBS_REQUIRE_LOGIN = False
 SITE_NAME = "The Gallery"
 
@@ -49,20 +51,16 @@ SERVER_PORT = 8888
 #
 # QUICKBBS_SERVER_PATH overrides it, for a deployment that keeps its
 # content somewhere other than beside the code.
-SERVER_PATH = os.environ.get(
-    "QUICKBBS_SERVER_PATH",
-    str(Path(__file__).resolve().parent.parent.parent),
-)
+# Path() gives the override this system's separators and no trailing one.
+SERVER_PATH = str(Path(os.environ.get("QUICKBBS_SERVER_PATH") or Path(__file__).resolve().parent.parent.parent))
 ALBUMS_PATH = f"{SERVER_PATH}"
 RESOURCES_PATH = f"{SERVER_PATH}/resources"
 ICONS_PATH = f"{RESOURCES_PATH}/images"
 
 # NOTE: possible dead paths -- each of the eight below was searched for
 # across every file type in the repository (2026-09-17) and has no
-# consumer outside this file. `IMAGES_PATH` is independently confirmed
-# dead by `docs/design documents/filetypes_design.md:117`, which records
-# that its last user disappeared when `return_any_icon_filename()` was
-# removed and icons moved to the thumbnail blob column.
+# consumer outside this file. Icons are served from the thumbnail column of
+# the filetypes table, which refresh_filetypes fills from `ICONS_PATH`.
 #
 # Commented out rather than deleted: a deployment script, a systemd unit
 # or an operator's own tooling could still read one, and none of that is
@@ -152,7 +150,7 @@ MAC_OPTIMIZATION_WHITECHECK = False
 # real photo thumbnails are typically 3-15KB+.
 SMALL_THUMBNAIL_SAFEGUARD_SIZE = 2500
 
-# ALIAS_MAPPING (macOS alias target -> gallery path overrides) is imported from
+# ALIAS_MAPPING (macOS alias or Windows shortcut target -> gallery path overrides) is imported from
 # secrets.py, since the mapped paths are specific to this deployment's drives.
 from quickbbs.secrets import (  # noqa: E402  # pylint: disable=wrong-import-position,unused-import
     ALIAS_MAPPING,
@@ -191,8 +189,6 @@ DIRECTORY_SHA_CACHE_SIZE = 1000  # Directory SHA256 hash computations (common.py
 NORMALIZED_PATHS_CACHE_SIZE = 1000  # Normalized path lookups (common.py)
 ENCODING_CACHE_SIZE = 1000  # Text file encoding detection results (fileindex.py)
 ALIAS_CACHE_SIZE = 250  # macOS alias resolution results (fileindex.py)
-PDF_ZOOM_CACHE_SIZE = 500  # PDF page zoom calculations (thumbnails/engine/pdf_thumbnails.py)
-PDFKIT_SCALE_CACHE_SIZE = 500  # PDF page scale calculations (thumbnails/engine/pdfkit_thumbnails.py)
 
 # TTL cache settings
 USER_PREF_CACHE_SIZE = 64  # Max cached user preference lookups (views.py)
@@ -202,7 +198,6 @@ THUMBNAIL_ENQUEUE_DEBOUNCE_TTL = 60  # Seconds before a SHA256 can be re-enqueue
 
 # HTTP Cache-Control header settings
 HTTP_CACHE_MAX_AGE = 300  # seconds (5 minutes) for file response Cache-Control headers
-STATIC_ASSET_CACHE_MAX_AGE = 300  # seconds (5 minutes) for resources/static CSS/JS/icon Cache-Control headers
 
 # Search and view limits
 DEFAULT_SORT_ORDER = 0  # Default sort order index (maps to SORT_MATRIX keys)
@@ -270,9 +265,9 @@ def get_directory_cover_queries():
 
 #
 #   ┌──────────────────────────────────────────────────────────────────────────────┐
-#   │ FILETYPE DEFINITIONS - FOR refresh-filetypes COMMAND ONLY                    │
+#   │ FILETYPE DEFINITIONS - FOR refresh_filetypes COMMAND ONLY                    │
 #   ├──────────────────────────────────────────────────────────────────────────────┤
-#   │ These lists are ONLY used by the `manage.py refresh-filetypes` command      │
+#   │ These lists are ONLY used by the `manage.py refresh_filetypes` command      │
 #   │ to seed/update the `filetypes` database table.                              │
 #   │                                                                              │
 #   │ ⚠️  IMPORTANT: The Django application does NOT use these lists directly!     │
@@ -280,7 +275,7 @@ def get_directory_cover_queries():
 #   │                                                                              │
 #   │ To add support for a new file type:                                         │
 #   │   1. Add the extension to the appropriate list below                        │
-#   │   2. Run: python manage.py refresh-filetypes                                │
+#   │   2. Run: python manage.py refresh_filetypes                                │
 #   │   3. The extension will be added to the database and recognized by the app  │
 #   └──────────────────────────────────────────────────────────────────────────────┘
 #
@@ -314,7 +309,8 @@ MARKDOWN_FILE_TYPES = [
     ".md",
 ]
 
-LINK_FILE_TYPES = [".link", ".alias"]
+# .link has its own entry in refresh_filetypes, because it is shown with its stock icon.
+LINK_FILE_TYPES = [".alias", ".lnk"]
 
 ARCHIVE_FILE_TYPES = RAR_FILE_TYPES + ZIP_FILE_TYPES
 
@@ -338,7 +334,7 @@ ARCHIVE_FILE_TYPES = RAR_FILE_TYPES + ZIP_FILE_TYPES
 # )
 
 # Filetype category mapping - maps human-readable category names to numeric IDs
-# Used by the refresh-filetypes management command to seed the filetypes database table
+# Used by the refresh_filetypes management command to seed the filetypes database table
 FTYPES = {
     "unknown": 0,
     "dir": 1,
@@ -355,6 +351,29 @@ FTYPES = {
     "link": 12,
     "interactive_fiction": 13,
 }
+
+# Gallery cell background colors for each category: (light mode, dark mode).
+# Each color is six hex digits without the "#".
+# To apply a change, run: python manage.py refresh_filetypes
+FILETYPE_COLORS = {
+    "movie": ("CCCCCC", "2E2E2E"),
+    "audio": ("CCCCCC", "2E2E2E"),
+    "archive": ("B2DECE", "004A38"),
+    "html": ("FEF7DF", "443600"),
+    "image": ("FAEBF4", "4A253E"),
+    "text": ("FAEBF4", "4A253E"),
+    "markdown": ("FAEBF4", "4A253E"),
+    "pdf": ("FDEDB1", "544500"),
+    "epub": ("FDEDB1", "544500"),
+    "link": ("FDEDB1", "544500"),
+    "interactive_fiction": ("FDEDB1", "544500"),
+    "dir": ("DAEFF5", "003D4B"),
+    "unknown": ("FFFFFF", "2E2E2E"),
+}
+
+# Colors for single extensions, used in place of the category's colors.
+# Example: {".gif": ("E0F0FF", "1F3A52")}
+FILETYPE_COLOR_OVERRIDES: dict[str, tuple[str, str]] = {}
 
 # Filenames to skip during directory scanning (case-insensitive comparison)
 # These are OS metadata files or other non-gallery content

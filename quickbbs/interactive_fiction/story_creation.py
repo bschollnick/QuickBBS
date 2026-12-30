@@ -15,6 +15,17 @@ from ink_engine.engine import (
 
 from interactive_fiction.models import Story
 
+#: Slugs that are fixed addresses under `/if/` (`urls.py`), so a story with one could not be opened.
+RESERVED_STORY_SLUGS: frozenset[str] = frozenset({"preferences", "upload"})
+
+
+def title_errors(title: str) -> list[str]:
+    """Return what is wrong with a posted story title; an empty list when it can be stored."""
+    limit = Story._meta.get_field("title").max_length or 0
+    if len(title) > limit:
+        return [f"Title is too long (max {limit} characters)."]
+    return ["Title contains a character that cannot be stored."] if "\0" in title else []
+
 
 def validate_story_upload(raw_bytes: bytes, *, require_fallbacks: bool = True) -> tuple[dict[str, Any] | None, list[str]]:
     """Validate an uploaded compiled-Ink-JSON file.
@@ -92,18 +103,21 @@ def create_story_from_compiled_json(owner, title: str, data: dict[str, Any], *, 
 
 
 def unique_story_slug(title: str) -> str:
-    """Generate a unique Story.slug from a title, appending -2/-3/... on collision.
+    """Generate a unique Story.slug from a title, appending -2/-3/... when it is taken or reserved.
 
     Args:
-        title: The story's title, as entered on the upload form.
+        title: The story's title.
 
     Returns:
-        A slug not already used by any existing Story row.
+        A slug, cut to the column's length, that no existing Story uses
+        and that is not one of `RESERVED_STORY_SLUGS`.
     """
-    base = slugify(title) or "story"
+    limit = Story._meta.get_field("slug").max_length or 0
+    base = slugify(title)[:limit].strip("-") or "story"
     slug = base
-    suffix = 2
-    while Story.objects.filter(slug=slug).exists():
-        slug = f"{base}-{suffix}"
-        suffix += 1
+    number = 2
+    while slug in RESERVED_STORY_SLUGS or Story.objects.filter(slug=slug).exists():
+        suffix = f"-{number}"
+        slug = f"{base[: limit - len(suffix)]}{suffix}"
+        number += 1
     return slug

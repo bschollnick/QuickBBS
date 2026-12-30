@@ -1,16 +1,39 @@
 ## Links & Aliases
 
 **Date Created:** 2026-07-09  
-**Last Updated:** 2026-12-27  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
-QuickBBS can display "shortcut" entries in a gallery that point at another directory in the gallery tree.  Two file types are supported:
+QuickBBS can display "shortcut" entries in a gallery that point at another directory in the gallery tree.  Three file types are supported:
 
-* **`.link` files** — A simple QuickBBS-native shortcut file.
+* **`.link` files** — A simple QuickBBS-native shortcut file, for every operating system.  See [Making a `.link` File](#making-a-link-file).
+* **`.lnk` files** — Standard Windows shortcuts (followed only when QuickBBS runs on Windows).  Create one in Explorer (right-click → Create shortcut) and put it in a gallery directory.
 * **`.alias` files** — Standard macOS Finder aliases (macOS only).  Create one in the Finder (File → Make Alias, or ⌘L) and drop it into a gallery directory.  
     * While aliases normally do not need a file extension, to be recognized by QuickBBS, the alias file **MUST** have an .alias file extension.  e.g. `Link_to_other_directory.alias`.
 
 When a link or alias resolves successfully, it appears in the gallery as a virtual directory: it gets a thumbnail, and clicking it navigates to the target directory.
+
+On a system that cannot read an `.alias` or `.lnk` file, the rest of the directory is scanned as usual.  The file is recorded without a target, or keeps the target it already has, and the log says so once each time QuickBBS starts.
+
+To make a pair of shortcuts, one in each of two directories, run `utilities/create_aliases.py` on macOS or `utilities/create_links.py` on Windows.
+
+---
+
+## Making a `.link` File
+
+A `.link` file can be empty: its **name** says what to show and where it goes.  Copy or create any file, and rename it:
+
+`<name>=<folder>__<folder>.link`
+
+For example, `Paris Trip=2024__paris.link` opens the directory whose path ends with `2024/paris`.
+
+* Two underscores (`__`) separate folder names.  A folder whose own name contains `__` cannot be a target.
+* Give at least the **last two** folder names.  When more than one directory matches, the link opens none of them and the log lists them; add another folder name in front.
+* The link still works after a folder higher up is renamed or moved.
+* The whole path also works, from `albums` (`Paris Trip=albums__2024__paris.link`) or from the top of the disk.
+* Capital letters make no difference.
+
+The older form, `Paris Trip*albums__2024__paris.link`, still works.  It needs the whole path, ignores apostrophes, and cannot be used on Windows, which does not allow `*` in a file name.
 
 ---
 
@@ -25,6 +48,8 @@ When QuickBBS encounters an `.alias` file, resolution happens in two stages:
 The macOS Foundation framework resolves the alias bookmark to its raw target path.
 
 **Important:** Resolution deliberately **never mounts a volume**.  If the alias points at a volume that is not currently mounted, the alias cannot be resolved — this is by design, to prevent gallery browsing from triggering network mounts or disk spin-ups.  Mount the volume yourself if you need those aliases to work.
+
+On Windows, a `.lnk` shortcut is read by Windows itself, through `pywin32`.  When Windows cannot find the target, the path written in the shortcut is used.
 
 ### Stage 2: Translate the target to a gallery directory
 
@@ -95,4 +120,5 @@ Run it with `--dry-run` first after changing `ALIAS_MAPPING` or moving directori
 | Alias shows no thumbnail / doesn't navigate | Target volume not mounted | Mount the volume (QuickBBS will never mount it for you) |
 | Alias resolves to the wrong directory | Ambiguous suffix match | Add an explicit `ALIAS_MAPPING` entry, then run `repair_link_targets` |
 | Aliases stopped working after reorganizing directories | Stale stored targets | `python manage.py repair_link_targets` |
+| A `.link` file opens nothing | One folder name, no match, or several matches | Read the log, then rename the file with more folder names |
 | Alias target reported as "missing gallery copy" | Mapping matched, but the directory isn't in the gallery | Copy the content into the albums tree, or correct the mapping |

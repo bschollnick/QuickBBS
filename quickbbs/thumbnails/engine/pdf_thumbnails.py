@@ -5,17 +5,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pymupdf
-from cachetools import cached
-from django.conf import settings
 from PIL import Image, ImageOps
-
-from quickbbs.MonitoredCache import create_cache
 
 from .base import AbstractBackend, ThumbnailResult
 from .exceptions import PDFProcessingError
 from .pil_thumbnails import ImageBackend
-
-_zoom_cache = create_cache(settings.PDF_ZOOM_CACHE_SIZE, "pdf_zoom", monitored=settings.CACHE_MONITORING)
 
 
 @contextmanager
@@ -32,12 +26,9 @@ def _open_page(open_document: Callable[[], pymupdf.Document], *, page_num: int, 
         raise PDFProcessingError(f"Error processing PDF: {e}", file_path=source) from e
 
 
-@cached(_zoom_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
 def _calculate_optimal_zoom(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
     """
     Calculate the optimal zoom to render a PDF page slightly larger than target size.
-
-    Cached to avoid redundant calculations for similar page dimensions.
 
     Args:
         page_width: PDF page width in points.
@@ -62,7 +53,7 @@ class PDFBackend(AbstractBackend):
 
     Uses PyMuPDF to render PDF pages as images, then processes
     them using the PIL backend for thumbnail generation.
-    Includes optimization for zoom calculation caching and backend reuse.
+    One ImageBackend instance is reused for every file.
 
     Example:
         >>> backend = PDFBackend()
@@ -106,7 +97,7 @@ class PDFBackend(AbstractBackend):
         Returns:
             The thumbnails, keyed by size name, in `output_format`.
         """
-        # Calculate optimal zoom for largest requested size using cached method
+        # Calculate optimal zoom for largest requested size
         largest_size = max(sizes.values(), key=lambda s: s[0] * s[1])
         rect = page.rect
         zoom = _calculate_optimal_zoom(rect.width, rect.height, largest_size[0], largest_size[1])

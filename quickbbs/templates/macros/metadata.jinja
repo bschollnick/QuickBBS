@@ -50,14 +50,16 @@
   - Movies: Show last modified date and duration
   - All: Show last modified date
 
+  An item with no directory_count or file_count attribute supplies them through
+  get_dir_counts() and get_file_counts().
+
   Args:
       item: FileIndex or DirectoryIndex object with metadata
+      fromtimestamp: Function that turns item.lastmod into a datetime. Every page
+          passes datetime.datetime.fromtimestamp.
 
-  Context Requirements:
-      - naturalsize: Template filter for human-readable file sizes
-      - intcomma: Template filter for comma-separated numbers
-      - precisedelta: Template filter for duration formatting
-      - The item object should have a lastmod_display() method or similar
+  Uses the naturalsize and precisedelta functions registered in settings.py, and
+  the intcomma filter.
 
   Usage:
       {{ show_item_metadata(item, fromtimestamp) }}

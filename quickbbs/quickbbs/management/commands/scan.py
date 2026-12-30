@@ -15,6 +15,7 @@ Usage:
     python manage.py scan --add_files [--max_count N] [--start PATH]
     python manage.py scan --add_thumbnails [--max_count N]
     python manage.py scan --verify_thumbnails
+    python manage.py scan --fix_rotated_thumbnails [--max_count N] [--start PATH]
 
 The --verify operations check everything, so they find changes that nothing
 flagged, such as those made while the web server was stopped:
@@ -38,6 +39,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, close_old_connections, transaction
 from django.db.models.functions import Length
+from PIL import Image
 
 from interactive_fiction.ingestion import ingest_stories, verify_stories
 from quickbbs.common import normalize_fqpn
@@ -52,6 +54,8 @@ from quickbbs.management.commands.management_helper import (
     resolve_albums_root,
 )
 from quickbbs.models import DirectoryIndex, FileIndex
+from thumbnails.engine import create_thumbnails_from_path, has_rotation
+from thumbnails.exceptions import MediaProcessingError
 from thumbnails.models import ThumbnailFiles, is_all_white_thumbnail
 
 # Batch size for chunked processing operations
@@ -588,6 +592,88 @@ def verify_thumbnails(max_count: int = 0):
     print("Corrupted thumbnails will be regenerated on next access.")
 
 
+def _remake_if_rotated(file: FileIndex) -> bool:
+    """Remake the stored thumbnails of an image that is stored rotated; return True if they were remade.
+
+    The new thumbnails replace the old ones in one UPDATE, so the image is never without one.
+    """
+    if not has_rotation(file.full_filepathname):
+        return False
+    images = create_thumbnails_from_path(
+        file.full_filepathname,
+        settings.IMAGE_SIZE,
+        output="JPEG",
+        quality=settings.PIL_IMAGE_QUALITY,
+        backend="auto",
+    ).images
+    with transaction.atomic():
+        ThumbnailFiles.objects.filter(sha256_hash=file.file_sha256).update(
+            small_thumb=images["small"],
+            medium_thumb=images["medium"],
+            large_thumb=images["large"],
+        )
+    return True
+
+
+def fix_rotated_thumbnails(start_path: str | None = None, max_count: int = 0) -> None:
+    """
+    Remake the thumbnails of every image whose EXIF data says it is stored rotated or mirrored.
+
+    Reads the header of every image that has a thumbnail, so a run takes as
+    long as opening each of those files once. Every rotated image is remade on
+    every run, including one whose thumbnail is already upright.
+
+    Args:
+        start_path: Only check images in or below this directory (default: all)
+        max_count: Maximum number of images to check (0 = unlimited)
+    """
+    print("=" * 60)
+    print("Remaking the thumbnails of rotated images")
+    print("=" * 60)
+    if resolve_albums_root(start_path) is None:
+        return
+
+    files = FileIndex.objects.filter(
+        delete_pending=False,
+        is_generic_icon=False,
+        filetype__is_image=True,
+        new_ftnail__small_thumb__isnull=False,
+    )
+    if start_path:
+        files = files.filter(home_directory__fqpndirectory__startswith=normalize_fqpn(start_path))
+    file_pks = list(files.order_by("home_directory__fqpndirectory", "name").values_list("pk", flat=True))
+    if max_count > 0:
+        file_pks = file_pks[:max_count]
+    print(f"Checking {len(file_pks)} images...")
+
+    checked_count = unreadable_count = 0
+    remade_shas: set[str | None] = set()
+    start_time = time.time()
+
+    for pk_chunk in batched(file_pks, BULK_UPDATE_BATCH_SIZE):
+        chunk = FileIndex.objects.select_related("home_directory").filter(pk__in=pk_chunk)
+        for file in chunk.order_by("home_directory__fqpndirectory", "name"):
+            checked_count += 1
+            if file.file_sha256 in remade_shas:
+                continue
+            try:
+                if _remake_if_rotated(file):
+                    remade_shas.add(file.file_sha256)
+            # Pillow raises SyntaxError for some damaged files, and DecompressionBombError for oversized ones.
+            except (OSError, ValueError, SyntaxError, MediaProcessingError, Image.DecompressionBombError) as e:
+                unreadable_count += 1
+                print(f"  Could not check {file.full_filepathname}: {e}")
+        close_old_connections()
+        if checked_count % 5000 == 0:
+            rate = checked_count / (time.time() - start_time)
+            print(f"  Checked {checked_count}/{len(file_pks)} images ({rate:.1f}/sec), {len(remade_shas)} remade...")
+            sys.stdout.flush()
+
+    print(f"Checked {checked_count} images in {time.time() - start_time:.1f}s")
+    print(f"  Thumbnails remade: {len(remade_shas)}")
+    print(f"  Images that could not be read: {unreadable_count}")
+
+
 def _report_story_verification(result: tuple[int, int, int]) -> None:
     """Print a summary line for verify_stories()'s result, if anything changed.
 
@@ -632,17 +718,45 @@ def _scan_covers_games(start_path: str | None) -> bool:
 
 
 def _report_story_ingestion(ingested: int) -> None:
-    """Print a summary line for ingest_stories()'s result, if anything was created.
+    """Print a summary line for ingest_stories()'s result, if any game was found.
 
     Args:
-        ingested: The number of new Story rows created, as returned by
-            interactive_fiction.ingestion.ingest_stories().
+        ingested: The number of games whose Story row is up to date, as
+            returned by interactive_fiction.ingestion.ingest_stories().
 
     Returns:
         None.
     """
     if ingested:
-        print(f"Interactive Fiction: {ingested} new .inkj stories ingested")
+        print(f"Interactive Fiction: {ingested} game(s) up to date")
+
+
+def _validated_start_path(start_path: str) -> str:
+    """Return --start normalized, for every operation to use.
+
+    Raises:
+        CommandError: If it is outside the albums root, missing, or not a directory.
+    """
+    # Normalize the provided path
+    normalized_start_path = normalize_fqpn(start_path)
+
+    # Ensure the start_path is within the albums directory
+    if not DirectoryIndex.is_in_albums_tree(normalized_start_path):
+        raise CommandError(
+            f"Invalid --start path: '{start_path}'\n"
+            f"The path must be within the albums directory: '{DirectoryIndex.get_albums_root()}'\n"
+            f"Normalized path provided: '{normalized_start_path}'"
+        )
+
+    # Ensure the path exists
+    if not os.path.exists(normalized_start_path):
+        raise CommandError(f"Invalid --start path: '{start_path}'\n" f"The directory does not exist: '{normalized_start_path}'")
+
+    # Ensure it's a directory
+    if not os.path.isdir(normalized_start_path):
+        raise CommandError(f"Invalid --start path: '{start_path}'\n" f"The path is not a directory: '{normalized_start_path}'")
+
+    return normalized_start_path
 
 
 class Command(BaseCommand):
@@ -659,9 +773,10 @@ class Command(BaseCommand):
         """Register the scan operation flags and their shared options.
 
         Operations (combinable): --verify_directories, --verify_files,
-        --add_directories, --add_files, --add_thumbnails, --verify_thumbnails.
+        --add_directories, --add_files, --add_thumbnails, --verify_thumbnails,
+        --fix_rotated_thumbnails.
         Shared options: --max_count (record limit), --start (path filter;
-        not supported for thumbnail operations).
+        not supported by --add_thumbnails and --verify_thumbnails).
 
         Args:
             parser: The argparse parser supplied by Django.
@@ -710,6 +825,11 @@ class Command(BaseCommand):
             help="Scan all thumbnails for all-white corrupted images, invalidate them, and mark directories for regeneration",
         )
         parser.add_argument(
+            "--fix_rotated_thumbnails",
+            action="store_true",
+            help="Open every image and remake the thumbnails of those stored rotated, which older versions showed sideways",
+        )
+        parser.add_argument(
             "--max_count",
             type=int,
             default=0,
@@ -721,8 +841,8 @@ class Command(BaseCommand):
             default=None,
             help=(
                 "Starting directory path to filter operations (default: ALBUMS_PATH/albums). "
-                "Used with --verify_directories, --verify_files, --add_directories, --add_files. "
-                "NOT supported for thumbnail operations (thumbnails are content-addressed)."
+                "Used with --verify_directories, --verify_files, --add_directories, --add_files, --fix_rotated_thumbnails. "
+                "NOT supported for --add_thumbnails and --verify_thumbnails (thumbnails are content-addressed)."
             ),
         )
 
@@ -743,7 +863,8 @@ class Command(BaseCommand):
         Deletes delete_pending FileIndex records first, validates --start
         (must be an existing directory under the albums root), then runs each
         requested operation: verify_directories, verify_files,
-        add_directories, add_files, add_thumbnails, verify_thumbnails.
+        add_directories, add_files, add_thumbnails, verify_thumbnails,
+        fix_rotated_thumbnails.
         Link files are checked and repaired before the first operation, and
         again after the last one, when directories added by the scan exist.
 
@@ -763,30 +884,8 @@ class Command(BaseCommand):
         max_count = options.get("max_count", 0)
         start_path = options.get("start")
 
-        # Validate start_path if provided
         if start_path:
-            # Normalize the provided path
-            normalized_start_path = normalize_fqpn(start_path)
-
-            # Ensure the start_path is within the albums directory
-            if not DirectoryIndex.is_in_albums_tree(normalized_start_path):
-                raise CommandError(
-                    f"Invalid --start path: '{start_path}'\n"
-                    f"The path must be within the albums directory: '{DirectoryIndex.get_albums_root()}'\n"
-                    f"Normalized path provided: '{normalized_start_path}'"
-                )
-
-            # Ensure the path exists
-            if not os.path.exists(normalized_start_path):
-                raise CommandError(f"Invalid --start path: '{start_path}'\n" f"The directory does not exist: '{normalized_start_path}'")
-
-            # Ensure it's a directory
-            if not os.path.isdir(normalized_start_path):
-                raise CommandError(f"Invalid --start path: '{start_path}'\n" f"The path is not a directory: '{normalized_start_path}'")
-
-            # Use the validated, normalized form for every downstream operation
-            # instead of re-deriving it independently at each call site.
-            start_path = normalized_start_path
+            start_path = _validated_start_path(start_path)
 
         _check_links(start_path, list_broken=False)
 
@@ -807,5 +906,7 @@ class Command(BaseCommand):
             add_thumbnails(max_count=max_count)
         if options["verify_thumbnails"]:
             verify_thumbnails(max_count=max_count)
+        if options["fix_rotated_thumbnails"]:
+            fix_rotated_thumbnails(start_path=start_path, max_count=max_count)
 
         _check_links(start_path, list_broken=True)

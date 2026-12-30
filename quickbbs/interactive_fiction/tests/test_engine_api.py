@@ -511,9 +511,10 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
 
         from interactive_fiction.engine_api import (  # pylint: disable=import-outside-toplevel
             _trusted_game_module_names,
+            _trusted_games,
         )
 
-        self.assertIn("trustgame", _trusted_game_module_names())
+        self.assertIn("trustgame", _trusted_game_module_names(_trusted_games()))
 
     def test_an_untrusted_bundle_is_not(self):
         """Trust is the whole gate: a bundle present but unapproved must
@@ -523,9 +524,10 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
 
         from interactive_fiction.engine_api import (  # pylint: disable=import-outside-toplevel
             _trusted_game_module_names,
+            _trusted_games,
         )
 
-        self.assertNotIn("untrusted", _trusted_game_module_names())
+        self.assertNotIn("untrusted", _trusted_game_module_names(_trusted_games()))
 
     def test_a_bundle_with_no_story_row_is_not(self):
         """A bundle with no story row is left out of the importable module names."""
@@ -533,9 +535,10 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
 
         from interactive_fiction.engine_api import (  # pylint: disable=import-outside-toplevel
             _trusted_game_module_names,
+            _trusted_games,
         )
 
-        self.assertNotIn("orphan", _trusted_game_module_names())
+        self.assertNotIn("orphan", _trusted_game_module_names(_trusted_games()))
 
     def test_a_similarly_named_bundle_cannot_borrow_anothers_trust(self):
         """Matched exactly, not by prefix: `<game>.zip.bak` beside a trusted
@@ -548,8 +551,9 @@ class BundleTrustQueryTests(AlbumsRootMixin, TestCase):
 
         from interactive_fiction.engine_api import (  # pylint: disable=import-outside-toplevel
             _trusted_game_module_names,
+            _trusted_games,
         )
 
-        names = _trusted_game_module_names()
+        names = _trusted_game_module_names(_trusted_games())
         self.assertIn("real", names)
         self.assertEqual(len([n for n in names if n.startswith("real")]), 1)

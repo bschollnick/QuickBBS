@@ -49,6 +49,8 @@ class MidTurnRuntimeErrorTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"The story stopped with an error", response.content)
         self.assertIn(b"unexpectedly reached end of content", response.content)
+        # The message shows even for a panel command, whose form swaps nothing.
+        self.assertEqual((response["HX-Retarget"], response["HX-Reswap"]), ("#if-play-content", "outerHTML"))
 
     def test_the_game_is_not_changed(self):
         """The row keeps the turn before the choice."""

@@ -21,7 +21,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from Foundation import NSURL, NSURLBookmarkCreationSuitableForBookmarkFile
+try:
+    from Foundation import NSURL, NSURLBookmarkCreationSuitableForBookmarkFile
+except ImportError:
+    NSURL = NSURLBookmarkCreationSuitableForBookmarkFile = None
+
+MACOS_ONLY_MESSAGE = "Error: This tool needs macOS: it works with Finder aliases. Nothing was changed."
 
 # Finder label numbers, in the order they appear in Finder's label menu.
 FINDER_LABELS: dict[str, int] = {
@@ -39,6 +44,11 @@ FINDER_LABELS: dict[str, int] = {
 
 class AliasCreationError(RuntimeError):
     """Raised when a Finder alias cannot be created or labeled."""
+
+
+def aliases_supported() -> bool:
+    """Return whether this system has the Foundation framework, which reads and writes Finder aliases."""
+    return NSURL is not None
 
 
 def make_finder_alias(target: Path, alias_path: Path, label: int | None = None) -> None:
@@ -93,6 +103,35 @@ def finder_label(path: Path) -> int:
     return int(label) if ok and label is not None else 0
 
 
+def paired_link_paths(dir_a: Path, dir_b: Path, extension: str) -> tuple[Path, Path]:
+    """Return the path in each directory for a link file named after the other.
+
+    Args:
+        dir_a: First directory.
+        dir_b: Second directory.
+        extension: The link file's extension, with its dot.
+
+    Returns:
+        Tuple of (path_in_a, path_in_b).
+
+    Raises:
+        FileNotFoundError: If either directory does not exist.
+        NotADirectoryError: If either path is not a directory.
+        FileExistsError: If either link file already exists.
+    """
+    for directory in (dir_a, dir_b):
+        if not directory.exists():
+            raise FileNotFoundError(f"No such directory: {directory}")
+        if not directory.is_dir():
+            raise NotADirectoryError(f"Not a directory: {directory}")
+
+    paths = dir_a / f"{dir_b.name}{extension}", dir_b / f"{dir_a.name}{extension}"
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Already exists: {path}")
+    return paths
+
+
 def create_bidirectional_aliases(dir_a: Path, dir_b: Path, label: int | None = None) -> tuple[Path, Path]:
     """Create aliases in dir_a pointing to dir_b and vice versa.
 
@@ -110,19 +149,7 @@ def create_bidirectional_aliases(dir_a: Path, dir_b: Path, label: int | None = N
         FileExistsError: If either destination alias path already exists.
         AliasCreationError: If alias creation fails.
     """
-    for directory in (dir_a, dir_b):
-        if not directory.exists():
-            raise FileNotFoundError(f"No such directory: {directory}")
-        if not directory.is_dir():
-            raise NotADirectoryError(f"Not a directory: {directory}")
-
-    alias_in_a = dir_a / f"{dir_b.name}.alias"
-    alias_in_b = dir_b / f"{dir_a.name}.alias"
-
-    for alias_path in (alias_in_a, alias_in_b):
-        if alias_path.exists() or alias_path.is_symlink():
-            raise FileExistsError(f"Alias already exists: {alias_path}")
-
+    alias_in_a, alias_in_b = paired_link_paths(dir_a, dir_b, ".alias")
     make_finder_alias(dir_b, alias_in_a, label=label)
     make_finder_alias(dir_a, alias_in_b, label=label)
 
@@ -141,6 +168,9 @@ def main() -> int:
         help="Finder label color to apply to both aliases (default: grey)",
     )
     args = parser.parse_args()
+    if not aliases_supported():
+        print(MACOS_ONLY_MESSAGE, file=sys.stderr)
+        return 1
 
     dir_a = args.dir_a.resolve()
     dir_b = args.dir_b.resolve()

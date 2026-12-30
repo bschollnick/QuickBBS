@@ -69,3 +69,25 @@
     object-fit: contain;
     display: block;
 }
+
+/* Plain text keeps its own line breaks and spacing */
+.item-plain-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* An HTML file, in a frame of its own. Its page expects a white background. */
+.filetype-content-container > div:has(.item-html-frame),
+.item-text-frame:has(.item-html-frame) {
+    width: 100%;
+}
+
+.item-html-frame {
+    display: block;
+    width: 100%;
+    height: calc(100vh - 330px);
+    min-height: 20rem;
+    border: 1px solid var(--bulma-border);
+    background-color: #fff;
+    color-scheme: light;
+}

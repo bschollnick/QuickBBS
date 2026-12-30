@@ -21,18 +21,26 @@
 
     <form method="post" enctype="multipart/form-data">
         {% csrf_token %}
+        {% if is_from_bundle %}
+        <div class="notification is-info is-light">
+            This story comes from a game bundle. Its title and content are read from the
+            bundle at every scan, so they are changed there.
+        </div>
+        {% else %}
         <div class="field">
             <label class="label">Title</label>
             <div class="control">
                 <input class="input" type="text" name="title" value="{{ story.title }}">
             </div>
         </div>
+        {% endif %}
         <div class="field">
             <label class="control">
                 <input type="checkbox" name="is_public" {% if story.is_public %}checked{% endif %}>
                 Public (visible to everyone, not just people you've granted access to)
             </label>
         </div>
+        {% if not is_from_bundle %}
         <div class="field">
             <label class="label">Replace compiled story (optional)</label>
             <div class="control">
@@ -45,6 +53,7 @@
                 may see broken or unexpected behavior until they start a new game.
             </p>
         </div>
+        {% endif %}
         <div class="field">
             <div class="control">
                 <button type="submit" class="button is-link">Save changes</button>

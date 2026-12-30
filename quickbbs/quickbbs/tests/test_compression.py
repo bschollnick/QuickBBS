@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 
-from django.http import FileResponse, HttpResponse, HttpResponseBase
+from django.http import FileResponse, HttpResponse, HttpResponseBase, StreamingHttpResponse
 from django.test import RequestFactory, SimpleTestCase
 
 from quickbbs.middleware import AsyncSafeCompressionMiddleware
@@ -42,6 +42,11 @@ class TestCompressedContentTypes(SimpleTestCase):
             with self.subTest(content_type=content_type):
                 response = compress(HttpResponse(BODY, content_type=content_type))
                 assert not response.has_header("Content-Encoding")
+
+    def test_a_file_offering_byte_ranges_is_left_alone(self) -> None:
+        """Its ranges count the file's own bytes, so a text file is sent as it is too."""
+        response = StreamingHttpResponse(iter([BODY]), content_type="text/plain", headers={"Accept-Ranges": "bytes"})
+        assert not compress(response).has_header("Content-Encoding")
 
     def test_a_thumbnail_keeps_its_length(self) -> None:
         """A streamed JPEG keeps Content-Length, and its bytes are unchanged."""

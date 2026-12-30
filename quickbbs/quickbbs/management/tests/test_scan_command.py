@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import tempfile
-from io import StringIO
+from io import BytesIO, StringIO
 from unittest import mock
 
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from PIL import ExifTags, Image
 
 from filetypes.models import filetypes
 from quickbbs.common import normalize_fqpn
@@ -24,6 +26,7 @@ from quickbbs.management.commands.scan import (
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
 
@@ -459,3 +462,58 @@ class TestUnflaggedChanges(AlbumsRootTestCase):
         assert set(self.files("created")) == {"one.txt"}
         assert not DirectoryIndex.objects.filter(fqpndirectory__endswith="/removed/").exists()
         assert len(self.files("added")) == 3
+
+
+class TestFixRotatedThumbnails(ScanCommandTestBase):
+    """scan --fix_rotated_thumbnails remakes the thumbnails of rotated images only."""
+
+    def _add_image(self, directory: DirectoryIndex, name: str, color: str, orientation: int) -> FileIndex:
+        """Write a landscape JPEG with an EXIF orientation, and give its record a stand-in thumbnail."""
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = orientation
+        path = os.path.join(directory.fqpndirectory, name)
+        with Image.new("RGB", (400, 300), color) as image:
+            image.save(path, exif=exif)
+        sha = hashlib.sha256(name.encode()).hexdigest()
+        thumbnail = ThumbnailFiles.objects.create(sha256_hash=sha, small_thumb=b"old", medium_thumb=b"old", large_thumb=b"old")
+        return FileIndex.objects.create(
+            home_directory=directory,
+            name=name,
+            file_sha256=sha,
+            unique_sha256=hashlib.sha256(path.encode()).hexdigest(),
+            lastscan=0.0,
+            lastmod=0.0,
+            filetype=_get_ft(".jpg"),
+            new_ftnail=thumbnail,
+        )
+
+    @staticmethod
+    def _small_thumbnail(file: FileIndex) -> bytes:
+        """Return the stored small thumbnail of a file."""
+        return bytes(ThumbnailFiles.objects.get(sha256_hash=file.file_sha256).small_thumb or b"")
+
+    def test_only_rotated_images_are_remade(self) -> None:
+        """A rotated image gets an upright thumbnail; an upright or unreadable one keeps what it has."""
+        directory = self.add_directory()
+        rotated = self._add_image(directory, "rotated.jpg", "red", orientation=6)
+        upright = self._add_image(directory, "upright.jpg", "blue", orientation=1)
+        damaged = self._add_image(directory, "damaged.jpg", "green", orientation=6)
+        with open(damaged.full_filepathname, "wb") as image_file:
+            image_file.write(b"not a picture")
+
+        call_command("scan", "--fix_rotated_thumbnails")
+
+        with Image.open(BytesIO(self._small_thumbnail(rotated))) as thumbnail:
+            assert thumbnail.size == (150, 200)
+        assert self._small_thumbnail(upright) == b"old"
+        assert self._small_thumbnail(damaged) == b"old"
+
+    def test_start_limits_the_images_checked(self) -> None:
+        """Only images in or below --start are remade."""
+        inside = self._add_image(self.add_directory("inside"), "inside.jpg", "red", orientation=6)
+        outside = self._add_image(self.add_directory("outside"), "outside.jpg", "blue", orientation=6)
+
+        call_command("scan", "--fix_rotated_thumbnails", f"--start={os.path.join(self.albums_dir, 'inside')}")
+
+        assert self._small_thumbnail(inside) != b"old"
+        assert self._small_thumbnail(outside) == b"old"

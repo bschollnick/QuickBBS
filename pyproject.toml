@@ -1,3 +1,7 @@
+[build-system]
+requires = ["poetry-core>=2.0.0"]
+build-backend = "poetry.core.masonry.api"
+
 [project]
 name = "QuickBBS"
 version = "4.1.0"
@@ -12,7 +16,52 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
-dynamic = ["dependencies"]
+dependencies = [
+    "pymupdf (>=1.24.14,<2.0.0)",
+    "django-icons (>=26,<27)",
+    "django-htmx (>=1.21.0,<2.0.0)",
+    "humanize (>=4.11.0,<5.0.0)",
+    "django-jinja (>=2.11.0,<3.0.0)",
+    "django-grappelli (>=5.0.0,<6.0.0)",
+    "django-filter (>=25.1,<26.0)",
+    "django-allauth (>=65.2.0,<66.0.0)",
+    "watchdog (>=6.0.0,<7.0.0)",
+    "django-ranged-fileresponse @ git+https://github.com/devmonkey22/django-ranged-fileresponse",
+    "pillow (>=12.1.1,<13.0.0)",
+    "markdown2 (>=2.5.1,<3.0.0)",
+    "xattr (>=1.1.0,<2.0.0) ; sys_platform != 'win32'",
+    "psycopg[c] (>=3.2.3,<4.0.0)",
+    "django-compression-middleware (>=0.5.0,<0.6.0)",
+    "cachetools (>=7,<8)",
+    "ffmpeg-python (>=0.2.0,<0.3.0)",
+    "charset-normalizer (>=3.4.2,<4.0.0)",
+    "django (>=6.1,<7.0)",
+    "psycopg-pool (>=3.2.6,<4.0.0)",
+    "django-dbbackup (>=5.0.0,<6.0.0)",
+    "uvloop (>=0.22.1,<0.23.0) ; sys_platform != 'win32'",
+    "fido2 (>=2.1.1,<3.0.0)",
+    "django-dbtasks (>=0.4.0,<0.5.0)",
+    "pyopenssl (>=26.0.0,<27.0.0)",
+    "colorama (>=0.4.6,<0.5.0)",
+    "wheel (>=0.47.0,<0.48.0)",
+    "ink-engine",
+    "pyyaml (>=6.0.3,<7.0.0)",
+    "django-extensions (>=4.1,<5.0)",
+    "cryptography (>=51.0,<52.0)",
+    # Windows shortcuts (.lnk files).
+    "pywin32 (>=312) ; sys_platform == 'win32'",
+    # Apple's frameworks. Without them, thumbnails come from Pillow, PyMuPDF and ffmpeg.
+    "pyobjc-core (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-uniformtypeidentifiers (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-cocoa (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-scriptingbridge (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-quartz (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-fsevents (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-coreservices (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-coremedia (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-coreaudio (>=12.0,<13.0) ; sys_platform == 'darwin'",
+    "pyobjc-framework-avfoundation (>=12.0,<13.0) ; sys_platform == 'darwin'",
+]
 
 [project.urls]
 Homepage = "https://github.com/bschollnick/quickbbs"
@@ -33,13 +82,13 @@ load-plugins = ["pylint_django"]
 django-settings-module = "quickbbs.settings"
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.15"
 explicit_package_bases = true
 pretty = true
 color_output = true
 ignore_missing_imports = true
 plugins = ["mypy_django_plugin.main"]
-exclude = ["^.*/albums/", "^.*/gallery/", "/migrations/"]
+exclude = ["(^|/)Albums/", "/migrations/"]
 mypy_path = "quickbbs"
 
 [tool.django-stubs]
@@ -83,8 +132,8 @@ django-stubs = "^6.0.0"
 types-pyyaml = "^6.0.12.20240917"
 django-debug-toolbar = "^6.0.0"
 mypy = "^2.0.0"
-django-extensions = "^4.1"
 pytest-cov = "^7.1.0"
+django-ai-boost = "^0.8.0"
 
 [tool.coverage.run]
 omit = [
@@ -95,22 +144,16 @@ omit = [
     "*/SCRIPT_*.py",
     "quickbbs/conftest.py",
     "quickbbs/manage.py",
-    "quickbbs/wsgi.py",
     "quickbbs/quickbbs/wsgi.py",
     "quickbbs/quickbbs/asgi.py",
     "quickbbs/quickbbs/settings.py",
     "quickbbs/quickbbs/quickbbs_settings.py",
     "quickbbs/quickbbs/secrets.py",
-    "quickbbs/quickbbs/3rd_party_libraries.py",
     "quickbbs/check_all_file_names.py",
     "quickbbs/check_sha.py",
-    "quickbbs/conversions.py",
     "quickbbs/diagnose_sync_issue.py",
-    "utilities/find_empty_dirs.py",
-    "utilities/instagram_downloader.py",
     "quickbbs/frontend/file_mover_colors3.py",
     "quickbbs/frontend/organize_by_person_name.py",
-    "quickbbs/quickbbs/pdf_repair.py",
 ]
 
 [tool.isort]
@@ -120,62 +163,14 @@ line_length = 150
 src_paths = ["quickbbs"]
 skip_gitignore = true
 extend_skip = ["migrations"]
-known_first_party = ["quickbbs", "frontend", "cache_watcher", "filetypes", "thumbnails"]
+known_first_party = ["quickbbs", "frontend", "cache_watcher", "filetypes", "thumbnails", "interactive_fiction", "user_preferences"]
 
 [tool.poetry.dependencies]
-python = "^3.12,<3.16"
-pymupdf = "^1.24.14"
-django-icons = "^26"
-django-htmx = "^1.21.0"
-humanize = "^4.11.0"
-django-jinja = "^2.11.0"
-django-grappelli = "^5.0.0"
-django-filter = "^25.1"
-django-allauth = "^65.2.0"
-watchdog = "^6.0.0"
-django-ranged-fileresponse = {git = "https://github.com/devmonkey22/django-ranged-fileresponse"}
-pillow = "^12.1.1"
-markdown2 = "^2.5.1"
-numpy = "^2.1.3"
-xattr = "^1.1.0"
-psycopg = {extras = ["c"], version = "^3.2.3"}
-gunicorn = {version = ">=23.0.0", optional = true}
-uvicorn = {extras = ["standard"], version = ">=0.37.0", optional = true}
-hypercorn = {version = ">=0.17.3", optional = true}
-django-compression-middleware = "^0.5.0"
-cachetools = "^7"
-aiofiles = ">=24.1.0"
-pyobjc-core = "^12.0"
-# pyobjc = "^12.0"
-pyobjc-framework-uniformtypeidentifiers = "^12.0"
-pyobjc-framework-cocoa = "^12.0"
-ffmpeg-python = "^0.2.0"
-charset-normalizer = "^3.4.2"
-django = "^6.1"
-psycopg-pool = "^3.2.6"
-django-dbbackup = "^5.0.0"
-pyobjc-framework-scriptingbridge = "^12.0"
-pyobjc-framework-quartz = "^12.0"
-pyobjc-framework-fsevents = "^12.0"
-pyobjc-framework-coreservices = "^12.0"
-pyobjc-framework-coremedia = "^12.0"
-pyobjc-framework-coreaudio = "^12.0"
-pyobjc-framework-avfoundation = "^12.0"
-uvloop = "^0.22.1"
-django-ai-boost = "^0.8.0"
-fido2 = "^2.1.1"
-django-dbtasks = "^0.4.0"
-granian = {version = "^2.7.2", optional = true}
-pyopenssl = "^26.0.0"
-colorama = "^0.4.6"
-wheel = "^0.47.0"
+# The dependencies are in [project]. An entry here only says where Poetry finds one of them.
 ink-engine = {path = "../interactive_fiction", develop = true}
-pyyaml = "^6.0.3"
 
 [project.optional-dependencies]
 # Pick one production server, or "all-servers" to install every option.
-# Versions are repeated from [tool.poetry.dependencies] because a PEP 621
-# extra carries its own constraint; keep the two in step.
 gunicorn = ["gunicorn (>=23.0.0)"]
 uvicorn = ["uvicorn[standard] (>=0.37.0)"]
 hypercorn = ["hypercorn (>=0.17.3)"]
@@ -192,11 +187,9 @@ line-length = 150
 extend-exclude = ["**/migrations/**"]
 
 [tool.ruff.lint]
-# E (pycodestyle) and F (pyflakes) only: real errors -- undefined names,
-# unused imports, broken syntax. The style families ruff also offers
-# disagree with black and isort, which own formatting here.
-# Errors, modernisation and correctness families. E501 is black's job, W
-# is pycodestyle style, and "I" is dropped because isort owns import order.
+# Rules that find errors, outdated syntax, likely bugs and security problems.
+# Left out: E501 (line length, black's job), W (whitespace style, black's
+# job) and I (import order, isort's job).
 select = ["E4", "E7", "E9", "F", "UP", "RUF", "B", "SIM", "PYI", "BLE", "S", "FURB"]
 
 [tool.ruff.lint.per-file-ignores]

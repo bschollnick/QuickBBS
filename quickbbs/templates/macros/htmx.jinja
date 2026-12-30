@@ -5,7 +5,7 @@
   with consistent attributes across the application.
 
   Usage:
-      {% from 'macros/htmx.jinja' import show_nav_link, show_nav_button, show_htmx_attrs %}
+      {% from 'macros/htmx.jinja' import show_nav_link, show_htmx_attrs %}
 #}
 
 {#
@@ -41,42 +41,9 @@
    hx-push-url="true"
    hx-target="body"
    hx-swap="{{ swap }}"
-   hx-headers='{"Cache-Control": "max-age=300"}'
    {% if css_class %}class="{{ css_class }}"{% endif %}
    {{ extra_attrs|safe }}>
   {% if caller %}{{ caller()|safe }}{% else %}{{ text }}{% endif %}
-</a>
-{% endmacro %}
-
-{#
-  HTMX Navigation Button Macro
-
-  Creates a button/link with standard HTMX attributes for SPA-like navigation.
-  Designed for icon-based navigation buttons (up, download, etc.)
-
-  Args:
-      url (str): The URL to navigate to
-      icon_name (str): FontAwesome icon name (e.g., "arrow-up fa-2x")
-      title (str): Tooltip text (optional)
-      css_class (str): CSS classes (default: "button is-ghost")
-      extra_attrs (str): Additional HTML attributes (optional)
-
-  Usage:
-      {{ show_nav_button(up_uri, "arrow-up fa-2x", title="Go Up") }}
-
-  Output:
-      <a href="..." class="button is-ghost" ...><i class="fas fa-arrow-up fa-2x"></i></a>
-#}
-{% macro show_nav_button(url, icon_name, title='', css_class='button is-ghost', extra_attrs='') %}
-<a href="{{ url }}"
-   class="{{ css_class }}"
-   hx-get="{{ url }}"
-   hx-push-url="true"
-   hx-target="body"
-   hx-swap="innerHTML show:window:top"
-   {% if title %}title="{{ title }}"{% endif %}
-   {{ extra_attrs|safe }}>
-  {{ icon(icon_name) }}
 </a>
 {% endmacro %}
 
@@ -89,42 +56,16 @@
   Args:
       target (str): HTMX target selector (default: "body")
       swap (str): HTMX swap strategy (default: "outerHTML transition:true")
-      cache (bool): Include cache-control headers (default: True)
 
   Usage:
       <a href="{{ url }}" {{ show_htmx_attrs()|safe }}>Link</a>
       <a href="{{ url }}" {{ show_htmx_attrs(swap='innerHTML')|safe }}>Link</a>
 
   Output:
-      hx-push-url="true" hx-target="body" hx-swap="outerHTML transition:true" hx-headers='{"Cache-Control": "max-age=300"}'
+      hx-push-url="true" hx-target="body" hx-swap="outerHTML transition:true"
 #}
-{% macro show_htmx_attrs(target='body', swap='outerHTML transition:true', cache=True) %}
-hx-push-url="true" hx-target="{{ target }}" hx-swap="{{ swap }}"{% if cache %} hx-headers='{"Cache-Control": "max-age=300"}'{% endif %}
-{% endmacro %}
-
-{#
-  HTMX Page Title Update
-
-  Renders a hidden div for HTMX page title updates.
-  The div is picked up by JavaScript to update document.title.
-
-  Args:
-      title (str): The page title to set
-      only_htmx (bool): Only render for HTMX requests (default: False)
-      request (object): Django request object (required when only_htmx=True)
-
-  Usage:
-      show_page_title_meta("My Page Title", request=request)
-      show_page_title_meta(filename, only_htmx=True, request=request)
-
-  Note:
-      The request parameter must be explicitly passed as macros don't have
-      automatic access to template context variables.
-#}
-{% macro show_page_title_meta(title, only_htmx=False, request=None) %}
-{% if not only_htmx or (request and request.htmx) %}
-<title>{{ title }}</title>
-{% endif %}
+{% macro show_htmx_attrs(target='body', swap='outerHTML transition:true') %}
+hx-push-url="true" hx-target="{{ target }}" hx-swap="{{ swap }}"
 {% endmacro %}
 
 {#

@@ -11,9 +11,12 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse
+from django.http.response import HttpResponseBase
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils.cache import get_conditional_response
 
 from interactive_fiction.bundle_media import (
+    is_picture_or_video,
     prose_styles_member,
     resolve_tag_in_bundle,
     serve_member,
@@ -22,12 +25,40 @@ from interactive_fiction.models import Story
 from interactive_fiction.story_access import get_accessible_story
 from interactive_fiction.story_creation import (
     create_story_from_compiled_json,
+    title_errors,
     validate_story_upload,
 )
-from quickbbs.common import can_upload_story
+from quickbbs.common import can_upload_story, require_login_if_configured
+from thumbnails.models import ThumbnailFiles
 
 
-def story_image(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponse:
+def _story_cache_control(story: Story) -> str:
+    """Return the Cache-Control value for a story's media.
+
+    "no-cache" lets a copy be kept but checked, by its ETag, before each
+    use, so an updated bundle shows at once. Only the visitor's own browser
+    may keep a private story's media, or any when sign-in is required.
+    """
+    scope = "public" if story.is_public and not settings.QUICKBBS_REQUIRE_LOGIN else "private"
+    return f"{scope}, no-cache"
+
+
+def _serve_tag(request: WSGIRequest, slug: str, tag_name: str, *, ranged: bool) -> HttpResponseBase:
+    """Serve the picture or video a media tag names; 404 for any other file, so a game's story and code stay private."""
+    story = get_accessible_story(request, slug, defer_compiled=True)
+    if isinstance(story, HttpResponse):
+        return story
+    bundle = story.bundle_path
+    if bundle is None:
+        return HttpResponse(status=404)
+    member = resolve_tag_in_bundle(bundle, tag_name, is_engine_trusted=story.is_engine_trusted)
+    if member is None or not is_picture_or_video(member):
+        return HttpResponse(status=404)
+    return serve_member(request, bundle, member, cache_control=_story_cache_control(story), ranged=ranged)
+
+
+@require_login_if_configured
+def story_image(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponseBase:
     """Serve one image from a story's bundle, by its own media tag.
 
     Gated by the same user_can_access() check as the story itself (not
@@ -43,26 +74,17 @@ def story_image(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponse:
 
     Returns:
         The image, streamed from inside the bundle, or 404 when the story
-        has no bundle or nothing answers the tag. 403 if the user may not
-        read this story.
+        has no bundle, or the tag names no picture or video. 403 if the
+        user may not read this story.
 
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug, defer_compiled=True)
-    if isinstance(story, HttpResponse):
-        return story
-
-    bundle = story.bundle_path
-    if bundle is None:
-        return HttpResponse(status=404)
-    member = resolve_tag_in_bundle(bundle, tag_name, is_engine_trusted=story.is_engine_trusted)
-    if member is None:
-        return HttpResponse(status=404)
-    return serve_member(request, bundle, member)
+    return _serve_tag(request, slug, tag_name, ranged=False)
 
 
-def story_video(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponse:
+@require_login_if_configured
+def story_video(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponseBase:
     """Serve one video from a story's bundle, with Range-request support.
 
     Gated the same way as story_image() above. A browser cannot seek
@@ -75,25 +97,16 @@ def story_video(request: WSGIRequest, slug: str, tag_name: str) -> HttpResponse:
 
     Returns:
         The video, streamed from inside the bundle, or 404 when the story
-        has no bundle or nothing answers the tag.
+        has no bundle, or the tag names no picture or video.
 
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug, defer_compiled=True)
-    if isinstance(story, HttpResponse):
-        return story
-
-    bundle = story.bundle_path
-    if bundle is None:
-        return HttpResponse(status=404)
-    member = resolve_tag_in_bundle(bundle, tag_name, is_engine_trusted=story.is_engine_trusted)
-    if member is None:
-        return HttpResponse(status=404)
-    return serve_member(request, bundle, member, ranged=True)
+    return _serve_tag(request, slug, tag_name, ranged=True)
 
 
-def story_styles(request: WSGIRequest, slug: str) -> HttpResponse:
+@require_login_if_configured
+def story_styles(request: WSGIRequest, slug: str) -> HttpResponseBase:
     """Serve the game's own stylesheet from its bundle.
 
     Gated the same way as story_image().
@@ -117,10 +130,11 @@ def story_styles(request: WSGIRequest, slug: str) -> HttpResponse:
     member = None if bundle is None else prose_styles_member(bundle)
     if bundle is None or member is None:
         return HttpResponse(status=404)
-    return serve_member(request, bundle, member)
+    return serve_member(request, bundle, member, cache_control=_story_cache_control(story))
 
 
-def story_cover(request: WSGIRequest, slug: str) -> HttpResponse:
+@require_login_if_configured
+def story_cover(request: WSGIRequest, slug: str) -> HttpResponseBase:
     """Serve a story's library-grid cover thumbnail.
 
     Served from the thumbnail cached on the row at ingestion, never by
@@ -147,11 +161,16 @@ def story_cover(request: WSGIRequest, slug: str) -> HttpResponse:
     if isinstance(story, HttpResponse):
         return story
 
-    thumbnail = story.cover_thumbnail
+    if story.cover_thumbnail_id is None:
+        return HttpResponse(status=404)
+    thumbnail = ThumbnailFiles.objects.filter(pk=story.cover_thumbnail_id).only("sha256_hash", "small_thumb").first()
     if thumbnail is None or not thumbnail.small_thumb:
         return HttpResponse(status=404)
 
-    response = HttpResponse(bytes(thumbnail.small_thumb), content_type="image/jpeg")
+    etag = f'"{thumbnail.sha256_hash}"'
+    response = get_conditional_response(request, etag=etag) or HttpResponse(bytes(thumbnail.small_thumb), content_type="image/jpeg")
+    response["ETag"] = etag
+    response["Cache-Control"] = _story_cache_control(story)
     response["Content-Disposition"] = f'inline; filename="{story.slug}-cover.jpg"'
     response["X-Content-Type-Options"] = "nosniff"
     return response
@@ -185,6 +204,7 @@ def upload(request: WSGIRequest) -> HttpResponse:
         upload_file = request.FILES.get("story_file")
         if not title:
             errors.append("Title is required.")
+        errors.extend(title_errors(title))
         if upload_file is None:
             errors.append("A compiled .ink.json file is required.")
         elif upload_file.size is not None and upload_file.size > settings.MAX_STORY_UPLOAD_BYTES:
@@ -228,6 +248,9 @@ def _apply_story_file_replacement(request: WSGIRequest, story: Story) -> list[st
 def edit(request: WSGIRequest, slug: str) -> HttpResponse:
     """Replace a story's compiled_json, retitle it, and manage sharing.
 
+    A story played from a bundle takes its title and content from the
+    bundle at every scan, so only its visibility can be changed here.
+
     Re-uploading a revised .ink.json goes through the same validation as
     upload() (JSON structure, inkVersion, unbound-EXTERNAL check). Existing
     players' CurrentGame/SaveState rows are left untouched here — a stored
@@ -253,17 +276,24 @@ def edit(request: WSGIRequest, slug: str) -> HttpResponse:
     if story.owner_id != request.user.pk and not request.user.is_superuser:
         return HttpResponse(status=403)
 
+    is_from_bundle = story.bundle_path is not None
     errors: list[str] = []
     if request.method == "POST":
-        errors.extend(_apply_story_file_replacement(request, story))
-
-        title = request.POST.get("title", "").strip()
-        if title:
-            story.title = title
+        if not is_from_bundle:
+            errors.extend(_apply_story_file_replacement(request, story))
+            title = request.POST.get("title", "").strip()
+            errors.extend(title_errors(title))
+            if title and not errors:
+                story.title = title
         story.is_public = bool(request.POST.get("is_public"))
 
         if not errors:
             story.save()
             return redirect("if_edit", slug=story.slug)
 
-    return render(request, "interactive_fiction/edit.jinja", {"story": story, "errors": errors, "user": request.user}, using="Jinja2")
+    return render(
+        request,
+        "interactive_fiction/edit.jinja",
+        {"story": story, "errors": errors, "user": request.user, "is_from_bundle": is_from_bundle},
+        using="Jinja2",
+    )

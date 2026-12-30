@@ -10,18 +10,6 @@ class Command(BaseCommand):
 
     help = "Clear the Filesystem Cache (mark all directories invalidated)"
 
-    def add_arguments(self, parser):
-        """Register the --clear_cache flag (informational; the cache is always cleared).
-
-        Args:
-            parser: The argparse parser supplied by Django.
-        """
-        parser.add_argument(
-            "--clear_cache",
-            action="store_true",
-            help="Clear the Filesystem Cache",
-        )
-
     def handle(self, *args, **options):
         """Invalidate all cache records so every directory is rescanned on next access.
 

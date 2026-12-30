@@ -13,22 +13,19 @@ from __future__ import annotations
 from django.contrib.auth.decorators import login_required
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, render
 from django.template.loader import render_to_string
 from django.views.decorators.http import require_GET, require_POST
 from if_session import session_state
 from ink_engine.engine import InterludeError
 from ink_engine.game_panel import (
-    action_sections,
     fill_action_sections,
     fill_exit_choices,
     fill_exit_conditions,
     fill_exit_labels,
     fill_followers_sections,
-    fill_map_sections,
     find_action,
     find_exit,
-    followers_sections,
     play_reaction,
 )
 from ink_engine.travel import take_panel_exit
@@ -38,9 +35,8 @@ from interactive_fiction.engine_services import (
     game_panel_command_result,
     game_panel_context,
 )
-from interactive_fiction.images import DjangoMediaResolver
 from interactive_fiction.models import CurrentGame
-from interactive_fiction.story_access import get_accessible_story
+from interactive_fiction.story_access import get_playable_story
 from interactive_fiction.views import (
     _append_transcript_entry,
     _load_game_state,
@@ -48,6 +44,10 @@ from interactive_fiction.views import (
     _play_turn_and_render,
     _render_play_content,
     _Turn,
+    _unreadable_save_response,
+    filled_game_panel,
+    show_panel_tab,
+    turn_token,
 )
 from quickbbs.request_types import signed_in_user
 
@@ -62,10 +62,6 @@ def play_panel_tab(request: WSGIRequest, slug: str, tab_id: str) -> HttpResponse
     page does and writes none at all, so it stays a GET and never touches
     the turn loop.
 
-    The template has always issued this request (`play_panel.jinja`'s tab
-    buttons target `panel/<tab>/`); the route was simply missing, so every
-    tab click answered 404 and the panel's other faces were unreachable.
-
     Args:
         request: The incoming request.
         slug: The story's slug.
@@ -75,52 +71,35 @@ def play_panel_tab(request: WSGIRequest, slug: str, tab_id: str) -> HttpResponse
 
     Returns:
         The panel fragment, or an empty one for a story with no panel.
-        403 if the user may not read this story.
+        403 if the user may not read this story, or the 409
+        unreadable-save partial.
 
     Raises:
-        Http404: If no accessible Story exists.
+        Http404: If no accessible Story or CurrentGame exists.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
-    current_game = CurrentGame.objects.filter(user=signed_in_user(request), story=story).first()
-    engine_state = current_game.state.get("engine_state", {}) if current_game else {}
-    globals_ = current_game.state.get("globals", {}) if current_game else {}
-    panel = game_panel_context(story, engine_state, globals_)
+    current_game = get_object_or_404(CurrentGame, user=signed_in_user(request), story=story)
+    engine_state = current_game.state.get("engine_state", {})
+    try:
+        state = _load_game_state(story, current_game, engine_state)
+    except session_state.SaveFormatError as error:
+        return _unreadable_save_response(request, story, error, is_current_game=True)
+    panel = filled_game_panel(story, engine_state, state)
     if panel is None:
         return HttpResponse("")
-    if current_game is not None and (action_sections(panel) or followers_sections(panel)):
-        # Listing an action or followers section evaluates story content, so it needs the story itself.
-        try:
-            state = _load_game_state(story, current_game, engine_state)
-        except session_state.SaveFormatError:
-            state = None
-        if state is not None:
-            media_resolver = DjangoMediaResolver(story)
-            panel = fill_action_sections(panel, state, media_resolver=media_resolver) or panel
-            panel = fill_followers_sections(panel, state, media_resolver=media_resolver) or panel
-            panel = fill_exit_conditions(panel, state) or panel
-            panel = fill_exit_labels(panel, state) or panel
-            panel = fill_exit_choices(panel, state) or panel
-    # A map needs only the story's media, not its state.
-    panel = fill_map_sections(panel, media_resolver=DjangoMediaResolver(story)) or panel
-
-    # The game decides which tabs exist; honour the request only when it
-    # names one of them, so a hand-typed id cannot select a face the game
-    # never offered.
-    if any(tab.get("id") == tab_id for tab in panel.get("panel_tabs", [])):
-        panel["panel_active_tab"] = tab_id
-        # A game that renders different content per face supplies
-        # `panel_sections_by_tab`; one that does not simply keeps the same
-        # sections under every tab, exactly as it did before tabs worked.
-        by_tab = panel.get("panel_sections_by_tab") or {}
-        if tab_id in by_tab:
-            panel["panel_sections"] = by_tab[tab_id]
-    # A "command" row action's form needs the same turn_count guard token
+    show_panel_tab(panel, tab_id)
+    # A "command" row action's form needs the same guard values
     # play_submit's own choice form carries, so a tab switch must thread it
     # through exactly like play()'s full page render does.
-    context = {"story": story, "turn_count": current_game.turn_count if current_game else -1}
+    context = {
+        "story": story,
+        "turn_count": current_game.turn_count,
+        "turn_token": turn_token(current_game.state),
+        "done": state.done and not state.current_choices,
+    }
     context.update(panel)
     return HttpResponse(render_to_string("interactive_fiction/play_panel.jinja", context, request=request, using="Jinja2"))
 
@@ -149,7 +128,8 @@ def play_panel_action(request: WSGIRequest, slug: str, action_id: str, target_id
         target_id: What the action was invoked on.
 
     Returns:
-        An HTML fragment for the panel's detail area, or 403/404 as usual.
+        An HTML fragment for the panel's detail area, 403/404 as usual, or
+        the 409 unreadable-save partial.
         A story with no panel, an action the game does not answer, or an
         unknown target all yield an empty fragment rather than an error —
         a panel must never be able to break the page it lives on.
@@ -157,7 +137,7 @@ def play_panel_action(request: WSGIRequest, slug: str, action_id: str, target_id
     Raises:
         Http404: If no accessible Story exists.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -165,7 +145,12 @@ def play_panel_action(request: WSGIRequest, slug: str, action_id: str, target_id
     if current_game is None:
         return HttpResponse("")
 
-    text = game_panel_action(story, current_game.state.get("engine_state", {}), current_game.state.get("globals", {}), action_id, target_id)
+    engine_state = current_game.state.get("engine_state", {})
+    try:
+        state = _load_game_state(story, current_game, engine_state)
+    except session_state.SaveFormatError as error:
+        return _unreadable_save_response(request, story, error, is_current_game=True)
+    text = game_panel_action(story, engine_state, state.globals, action_id, target_id)
     if not text:
         return HttpResponse("")
     return render(request, "interactive_fiction/play_panel_detail.jinja", {"detail_text": text}, using="Jinja2")
@@ -214,7 +199,7 @@ def play_panel_command(request: WSGIRequest, slug: str, command_id: str, target_
             not have -- a fault in the game, not the request. The
             transaction rolls back.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -260,7 +245,7 @@ def play_take_exit(request: WSGIRequest, slug: str) -> HttpResponse:
         TravelError: The exit's arrival knot does not exist, or the turn
             offers no movement choice -- a fault in the game, not the request.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     exit_id = request.POST.get("exit_id", "")
@@ -302,7 +287,7 @@ def play_take_action(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     group = request.POST.get("group", "")

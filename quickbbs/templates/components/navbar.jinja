@@ -4,7 +4,7 @@
       <img src="{{ site_header_image_settings[0] }}" width="{{ site_header_image_settings[1] }}" height="{{ site_header_image_settings[2] }}" alt="Logo">
     </a>
 
-    <!-- Mobile hamburger menu -->
+    {# Mobile hamburger menu #}
     <a role="button" class="navbar-burger" aria-label="menu" aria-expanded="false" data-target="navbarBasicExample">
       <span aria-hidden="true"></span>
       <span aria-hidden="true"></span>
@@ -22,22 +22,21 @@
          hx-target="body"
          hx-swap="innerHTML show:window:top transition:true"
          hx-push-url="true">
-        Favorites
+        All Favorites
       </a>
       <a class="navbar-item" href="{{ url('if_library') }}">
         IF
       </a>
     </div>
 
-    <!-- Search centered -->
+    {# Search centered #}
     <div class="navbar-center">
-      <form method="post" action="{{ url('search_viewresults') }}"
+      <form method="get" action="{{ url('search_viewresults') }}"
             autocomplete="off">
-        {% csrf_token %}
         <div class="field has-addons">
           <div class="control">
             <input id="searchtext" name="searchtext" class="input" type="text"
-                   placeholder="Search titles..." value="{{ request.POST.searchtext or request.GET.searchtext or searchtext or '' }}"
+                   placeholder="Search titles..." value="{{ searchtext|default('') }}"
                    autocomplete="off">
           </div>
           <div class="control">
@@ -58,7 +57,7 @@
         <span class="icon theme-icon-light" role="img" title="Theme: light" aria-label="Theme: light"><i class="fas fa-sun"></i></span>
         <span class="icon theme-icon-dark" role="img" title="Theme: dark" aria-label="Theme: dark"><i class="fas fa-moon"></i></span>
       </button>
-      <!-- User dropdown -->
+      {# User dropdown #}
       {% include 'components/user_menu.jinja' %}
     </div>
   </div>

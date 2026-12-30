@@ -5,8 +5,11 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
+from typing import cast
 
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
+from django.http import StreamingHttpResponse
 from django.test import Client, TestCase
 
 from interactive_fiction.bundle_media import (
@@ -117,6 +120,18 @@ class StoryVideoFromBundleTests(BundleServingTestCase):
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=100-199")
         self.assertEqual(b"".join(response.streaming_content), expected)
 
+    def test_a_video_is_streamed_under_an_asgi_server(self):
+        """An ASGI server gets an asynchronous stream of the same bytes."""
+        address = f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/"
+        expected = b"".join(self.client.get(address, secure=True, HTTP_RANGE="bytes=100-").streaming_content)
+
+        async def fetch() -> tuple[bool, bytes]:
+            response = cast(StreamingHttpResponse, await self.async_client.get(address, secure=True, headers={"Range": "bytes=100-"}))
+            return response.is_async, b"".join([chunk async for chunk in response])
+
+        self.async_client.force_login(self.user)
+        self.assertEqual(async_to_sync(fetch)(), (True, expected))
+
     def test_an_open_ended_range_runs_to_the_end(self):
         """`bytes=0-` answers 206."""
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=0-")
@@ -184,7 +199,7 @@ class StylesheetServingTests(BundleServingTestCase):
         response = self.client.get(f"/if/{self.story.slug}/styles.css", secure=True)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "text/css")
-        self.assertEqual(b"".join(response.streaming_content).decode("utf-8"), GAME_STYLES)
+        self.assertEqual(response.content.decode("utf-8"), GAME_STYLES)
 
     def test_a_game_shipping_no_stylesheet_is_404(self):
         """A bundle with no stylesheet answers 404."""

@@ -1,10 +1,10 @@
 # frontend — Design Document
 
-**Version:** 4.19  
+**Version:** 4.20  
 **Author:** Benjamin Schollnick  
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`frontend_erd.md`](frontend_erd.md) for the entity-relationship diagram;
@@ -252,7 +252,7 @@ views.py  (sync views; download_file is async)
     │
     └── serve_up.py
         ├── send_file_response()           FileResponse / RangedFileResponse
-        ├── build_async_ranged_response()  Async byte-range streaming for video
+        ├── build_ranged_response()        Byte-range streaming for video
         ├── open_sized_file()              SizedFileWrapper factory
         └── static_or_resources()          Static/resource file serving
 ```
@@ -306,6 +306,14 @@ files costs the same as one holding twenty. If any files on the page still lack
 thumbnails, that work is enqueued *after* the layout is read, so generating thumbnails
 never invalidates the layout that requested them.
 
+A logged-in user sees two tabs above the items. **View All** is everything in the
+directory. **Favorites** (`?view=favorites`) is only what this user favorited directly
+inside it, with pages of its own. The page links and the sort menu stay in the open tab.
+Favorites do not change the order of View All, so the order, the previous and next
+folder links, and the Go Up page are the same for every user. Go Up always opens View
+All, at the page that lists the folder. Anonymous visitors have no tabs, and
+`?view=favorites` shows them the full listing.
+
 Repeat visits are cheap: the listing, its ordering, and its counts all come from caches
 that hold until the filesystem watchdog reports a change.
 
@@ -314,23 +322,29 @@ that hold until the filesystem watchdog reports a change.
 ```
  1. _get_show_duplicates_preference() — user pref from TTL cache or DB
  2. _determine_template() — partial vs full page based on request.htmx
- 3. Decode and normalize request.path (unquote, lowercase, os.sep → "/")
+ 3. Normalize request.path (lowercase, os.sep → "/"); it arrives percent-decoded
  4. _find_directory() — DB lookup/create/validate, with albums-root containment check
  5. update_database_from_disk() — sync directory contents with filesystem
  6. _create_base_context() — shared base dict
- 7. layout_manager() — paginated SHA lists (cached)
- 8. get_prev_next_siblings() — prev/next directory URIs
- 9. dirs_in_dir() filtered by layout SHA list — cards read cached file/dir counts
-10. files_in_dir() filtered by layout SHA list — split into files + links
-11. _check_and_enqueue_missing_thumbnails() — enqueue thumbnail tasks
-12. render() with the Jinja2 engine
-13. Set Cache-Control: private, no-cache, must-revalidate for authenticated users
-14. snapshot_cache_statistics() if CACHE_MONITORING is enabled
+ 7. View All: _directory_page()
+      layout_manager() — paginated SHA lists (cached)
+      dirs_in_dir() filtered by layout SHA list — cards read cached file/dir counts
+      files_in_dir() filtered by layout SHA list — split into files + links
+    Favorites: _favorites_page() — this user's favorites in the directory
+ 8. page_in_parent() — the page that Go Up opens
+ 9. get_prev_next_siblings() — prev/next directory URIs
+10. _check_and_enqueue_missing_thumbnails() — enqueue thumbnail tasks
+11. render() with the Jinja2 engine
+12. Set Cache-Control: private, no-cache, must-revalidate for authenticated users
+13. snapshot_cache_statistics() if CACHE_MONITORING is enabled
 ```
 
 **Last viewed folder:** `request.session["gallery_last_viewed"]` is where the Gallery
 menu link (`gallery_home()`) returns to. It is assigned only when the folder changes,
 because every assignment saves the session to the database.
+
+**Page clamping:** `layout_manager()` limits the requested page to 1 through the last
+page, so `?page=9999` shows the last page and `?page=0` shows the first.
 
 **Item ordering on page:** shortcuts are identified by `filetype.is_link`; files and
 links are split from a single fetched list rather than queried separately.
@@ -390,6 +404,9 @@ the search text, and presents the combined results as one paginated listing.
 
 Matching is separator-agnostic — spaces, underscores, and dashes are treated as
 interchangeable, so `black cat`, `black_cat`, and `black-cat` all find each other.
+A directory matches by its own name only: searching for a person finds that person's
+directory, and not every directory beneath it. Search text containing `/` finds
+nothing, because no name contains one.
 Directory names and file names are searched independently and the two result sets are
 concatenated, directories first, mirroring how a gallery page is laid out.
 
@@ -412,9 +429,11 @@ cannot show the first one's results.
    into `1..total_pages`; compute `calculate_page_bounds()`; fetch only SHA values for
    the current page using LIMIT/OFFSET slices. This phase passes empty prefetch tuples,
    so the sliced query stays a plain filtered scan.
-2. Hydrate full objects for this page only via `__in` lookups with `prefetch_related`,
+2. Hydrate full objects for this page only via `__in` lookups with `select_related`,
    then put them back in the order of the SHA lists,
-   because an `__in` lookup returns rows in no particular order.
+   because an `__in` lookup returns rows in no particular order. This query also reads
+   each item's favorite state, so a favorite has a filled star but keeps its normal
+   place in the results.
 
 This mirrors the `layout_manager` pattern: only current-page data is ever loaded.
 
@@ -428,17 +447,20 @@ rather than an empty slice with a valid-looking page bar. The caller recomputes 
 same clamp for the context values it renders.
 
 **Cache behaviour:** response headers force `no-store, no-cache, must-revalidate,
-max-age=0` plus `Pragma: no-cache`, `Expires: 0`, and `HX-Replace-Url: false` to
-prevent HTMX history caching and browser caching from showing stale results on
-subsequent searches.
+max-age=0` plus `Pragma: no-cache` and `Expires: 0`, and the page carries
+`hx-history="false"`, so neither the browser nor HTMX keeps a copy of the results.
 
-**Thumbnails:** `context["files_needing_thumbnails"]` is set to `FileIndex.objects.none()`
-— an empty queryset rather than an empty list, keeping the context type consistent with
-the gallery view.
+**Address:** the search form sends its text as `?searchtext=`, and each page and sort
+change puts its own address in the address bar. The Back button and the Show
+Duplicates redirect therefore repeat the same search.
 
-**`create_search_regex_pattern(text)`** escapes the input, then converts escaped
-spaces, underscores, and dashes to `[\s_-]+` for separator-agnostic matching. Returns
-`""` for empty input or when the resulting pattern exceeds 500 characters (ReDoS cap);
+**Thumbnails:** a search queues no missing thumbnails, because its matches can come from
+the whole database. The gallery and item views queue them for one directory.
+
+**`create_search_regex_pattern(text)`** splits the input at each run of spaces,
+underscores, and dashes, escapes the words, and joins them with `[\s_-]+`, so
+`foo_bar`, `foo bar` and `foo - bar` all find the same names. Returns
+`""` for empty input, for text containing the disk path separator, or when the resulting pattern exceeds 500 characters (ReDoS cap);
 an empty pattern makes `get_search_results()` return empty querysets.
 
 **`_regex_search()`** performs the `__iregex` query. It has no fallback: the pattern
@@ -470,6 +492,9 @@ A viewer who navigates away mid-download disconnects, which is normal rather tha
 error — the resulting cancellation is passed through for cleanup without being logged
 as a failure.
 
+An HTML file is sent with a `Content-Security-Policy: sandbox` header, so the browser runs
+no scripts or forms in it. Its links still open, in a new tab when they ask for one.
+
 The requested file is identified by content hash rather than by path, so a download URL
 stays valid regardless of which directory the file is being viewed from.
 
@@ -496,7 +521,9 @@ Raises `Http404` when no identifier is supplied or no matching file exists.
 | `_check_and_enqueue_missing_thumbnails(directory, sort_ordering, batch_limit)` | Gets files needing thumbnails, enqueues `generate_missing_thumbnails` at priority 50; returns the count enqueued |
 | `_get_show_duplicates_preference(request)` | Reads `UserPreferences.show_duplicates`; caches in `_user_pref_cache` keyed on `user.pk`; returns `False` for anonymous users |
 | `create_search_regex_pattern(text)` | Separator-agnostic regex builder (see above) |
-| `_regex_search(...)` | Case-insensitive regex query, plus optional prefetch/annotate/order |
+| `_regex_search(...)` | Case-insensitive regex query, plus optional prefetch and order |
+| `_directory_page(directory, user, context)` | One page of everything in a directory: the View All tab |
+| `_favorites_page(user, sort, page_number, directory)` | One page of a user's favorites: the Favorites tab, or the All Favorites page (`favorites_view`) when no directory is given |
 | `get_search_results(...)` | Builds the directory and file search querysets |
 | `_get_paginated_search_results(...)` | Page-clamped, COUNT-then-slice SHA fetch for search |
 
@@ -511,7 +538,8 @@ preference.
 
 **Exceptions:** `DirectoryNotFoundError` (physical directory missing → 404) and
 `DirectoryInvalidError` (invalid/escaping path → 400) are defined here and caught in
-`view_gallery()`.
+`view_gallery()`. A `DatabaseError` is not converted to either, so a database failure
+answers 500.
 
 ---
 
@@ -535,8 +563,7 @@ cheaply enough to do it on nearly every visit to a directory.
 A gallery page shows subdirectories and files as a single sequence — directories first,
 then files — even though the two are stored separately. This function works out how
 that sequence divides into pages, and returns the identifiers of the items falling on
-the requested one, along with the page count and the page number to use for the "back"
-link.
+the requested one, along with the page count.
 
 Only identifiers are returned, never objects. The caller fetches the rows it needs from
 those identifiers, so a directory's size affects the cost of paging through it hardly
@@ -581,15 +608,6 @@ Both the duplicate and de-duplicated modes read a cached ordered SHA list owned 
 `DirectoryIndex`. `build_context_info()` reads the *same* lists, so gallery page order
 and item-view prev/next agree even for rows with tied sort keys.
 
-**`page_locale`** — the page number within the parent directory where _this_
-directory would appear (used for the "back" link). Computed from
-`get_ordered_sibling_dirs(directory.parent_directory_id, sort_ordering)`
-(`sibling_dirs_cache`, shared with `get_prev_next_siblings`). The check reads
-`parent_directory_id` — Django's *attname* for the FK, the raw column value already
-sitting in memory — rather than `parent_directory`, which would trigger a database
-query to lazy-load the parent row. Defaults to 1 for root directories or when the
-directory is not found among its siblings.
-
 **`files_needing_thumbnails` is not part of the output.** It is computed separately by
 the caller so thumbnail generation does not invalidate the cached layout.
 
@@ -597,6 +615,21 @@ the caller so thumbnail generation does not invalidate the cached layout.
   `chunk_size`, `dirs_on_last_page`, `files_on_last_page`, `page_shas`.
 - There is no `async_layout_manager` wrapper any more — sync views call
   `layout_manager()` directly.
+
+---
+
+#### `page_in_parent(directory, sort_ordering)`
+
+**What does this do?** Finds the page that the Go Up button should open.
+
+**What is its purpose?** Returns the page number within the parent directory's listing
+that shows _this_ directory (`page_locale` in the templates). Computed from
+`get_ordered_sibling_dirs(directory.parent_directory_id, sort_ordering)`
+(`sibling_dirs_cache`, shared with `get_prev_next_siblings`). The check reads
+`parent_directory_id` — Django's *attname* for the FK, the raw column value already
+sitting in memory — rather than `parent_directory`, which would trigger a database
+query to lazy-load the parent row. Defaults to 1 for root directories or when the
+directory is not found among its siblings.
 
 ---
 
@@ -646,6 +679,10 @@ whose sort keys tie: a fresh query could legitimately return a different order e
 time for tied rows, but reading from the same cached list `layout_manager()` pages
 from guarantees item-view navigation order always matches gallery page order, tie or
 no tie.
+
+**Hidden duplicates:** search and favorites can open a file that the listing leaves out
+because an identical file is shown. `_position_in_listing()` then uses the position of
+the shown copy, so the count, the neighbors and the Go Up page are right.
 
 The caches involved are `fileindex_cache` (via `FileIndex.get_by_sha256`), the SHA-list
 caches above, and `dir_counts_cache`.
@@ -730,7 +767,8 @@ cache lifetimes.
 
 - Without `request`: returns a plain `FileResponse`.
 - With `request`: returns a `RangedFileResponse` (byte-range support for video seek).
-- Always sets `Cache-Control: public, max-age={expiration}` (default 300).
+- Always sets `Cache-Control` through `gallery_cache_control()`, with `max-age={expiration}`
+  (default 300): `private` when `QUICKBBS_REQUIRE_LOGIN` is on, otherwise `public`.
 - Always strips `ETag` to avoid `ConditionalGetMiddleware` overhead on large files
   (computing ETags requires reading the full content).
 - Filename is sanitized via `sanitize_filename_for_http()` before being placed in
@@ -742,7 +780,7 @@ streaming.
 
 ---
 
-#### `build_async_ranged_response(request, path, file_stat, content_type, filename, expiration)`
+#### `build_ranged_response(request, path, file_stat, content_type, filename, expiration)`
 
 **What does this do?** Lets a user scrub to any point in a video and have it start
 playing there immediately, whether the file is two megabytes or two gigabytes.
@@ -760,12 +798,17 @@ A request with no range, or one that cannot be satisfied as written, is answered
 the whole file as a stream rather than an error — the viewer still gets their video
 (Section 1.8).
 
-Returns a `StreamingHttpResponse` backed by `_async_file_range_iterator` (an `aiofiles`
-async generator yielding `RANGE_CHUNK_SIZE` = 64 KB chunks). Used by
-`FileIndex.async_inline_sendfile()`.
+Returns a `StreamingHttpResponse` backed by `quickbbs.file_streaming.file_chunks()`,
+which reads `FILE_CHUNK_SIZE` = 64 KB at a time. It returns an asynchronous iterator
+for an ASGI request (Hypercorn) and an ordinary one for a WSGI request (`runserver`):
+Django loads the whole file into memory when the iterator does not match the server.
+Used by `FileIndex.async_inline_sendfile()`; bundled games' pictures and videos use
+`file_chunks()` too.
 
 Supports both full-file (`200 OK`) and byte-range (`206 Partial Content`) requests, and
-always sets `Accept-Ranges: bytes` and an explicit `Content-Length`. The Range header
+always sets `Accept-Ranges: bytes` and an explicit `Content-Length`. Django's
+`content_disposition_header()` writes the filename header, which escapes quotes and
+encodes names that are not plain ASCII. The Range header
 is parsed by `_parse_range_header()`, which handles suffix form (`bytes=-N`) but
 rejects multipart ranges (browsers never send them for video); an unparseable or
 unsatisfiable header degrades to a streaming 200 rather than a 416.
@@ -774,6 +817,9 @@ Every response carries the file's modification date as `Last-Modified`, so
 `ConditionalGetMiddleware` answers `304 Not Modified` when the browser's copy is
 current. A browser resuming a download sends that date back as `If-Range`; if the file
 has changed since, the whole file is sent instead of the requested range.
+
+`Cache-Control` comes from `gallery_cache_control()`. With `QUICKBBS_REQUIRE_LOGIN` on it
+is `private`, so only the visitor's own browser may keep a copy; otherwise it is `public`.
 
 Responses from this function are excluded from compression — see
 `quickbbs/middleware/compression.py`.
@@ -818,8 +864,8 @@ than passed over quietly.
 
 Because the requested path comes from the URL and may contain traversal sequences, each
 candidate is fully resolved and confirmed to still lie within its intended directory
-before anything is opened. Responses carry a cache lifetime and a modification date, so
-repeat requests can be answered without resending the file.
+before anything is opened. Browsers check their copy before each use, and an unchanged
+file is not sent again.
 
 **Lookup order — `resources/` first.** `_locate_static_or_resource_file()` checks
 `settings.RESOURCES_PATH` before `settings.STATIC_ROOT`, so custom assets always win.
@@ -834,11 +880,16 @@ logged and printed.
 permits `..` and `/`, and Django does not collapse `..` segments — a request sent with
 raw `..` (e.g. `curl --path-as-is`) would otherwise let `os.path.join` escape the
 intended roots. `_safe_join()` resolves each candidate with `os.path.realpath` and
-returns `None` unless the result is still under the base directory.
+returns `None` unless the result is still under the base directory. It also returns
+`None` for a path containing a null character, and, before reading the disk, for one that
+starts with a slash, a backslash or a drive letter: on Windows, looking up
+`//server/share` contacts that server.
 
-**Caching.** Sets `Cache-Control: public, max-age={settings.STATIC_ASSET_CACHE_MAX_AGE}`
-and a `Last-Modified` header so `ConditionalGetMiddleware` can answer repeat requests
-(e.g. from an "open in new window" navigation) with a 304.
+**Caching.** Sets `Cache-Control: public, no-cache` and an `ETag` made from the file's size
+and modification time. The browser keeps its copy and checks it before each use:
+`ConditionalGetMiddleware` answers 304 while the file is unchanged, and a changed file
+shows at the next page load. The links to these files carry no version suffix. These assets need no login, so
+they stay `public` whatever `QUICKBBS_REQUIRE_LOGIN` is.
 
 Raises `Http404` when `pathstr` is `None` or the file is not found under either root.
 
@@ -968,7 +1019,7 @@ should is an error rather than something to be patched up, since silently emitti
 malformed URL would be harder to diagnose than failing outright.
 
 Raises `ValueError` if `directory` is an empty string, or if the expected prefix is not
-present in `full_path`. The albums prefix is `settings.ALBUMS_PATH`, lowercased on
+present in `full_path`. The result always has `/` separators. The albums prefix is `settings.ALBUMS_PATH`, lowercased on
 each call.
 
 Cached in `webpaths_cache`, built by `create_cache(settings.WEBPATHS_CACHE_SIZE,
@@ -1023,6 +1074,10 @@ locate every copy of it — rather than a lookup per group.
 Routed at `reports/duplicate_files.html`; renders `reports/duplicate_files.jinja`.
 Files pending deletion are excluded.
 
+The report lists full server paths, so it is limited to administrator (`is_staff`)
+accounts. An anonymous visitor is redirected to the login page, any other user gets 403,
+and the response may not be cached.
+
 > **Status: deprecated proof-of-concept.** This report was written to validate the
 > SHA-based duplicate-detection system (Section 1.2), not as a feature for ongoing use. A high
 > duplicate count is *not* a problem to act on — cross-filing the same file into many
@@ -1062,7 +1117,7 @@ manual `sync_to_async()` calls are needed inside the views.
 `download_file()` is the sole `async def` view. Inside it:
 
 - the ORM lookup is wrapped explicitly: `await sync_to_async(FileIndex.get_by_sha256_for_download)(...)`
-- file I/O uses `aiofiles` via `build_async_ranged_response()`
+- file I/O runs in a worker thread, via `build_ranged_response()`
 
 **Consequences of the sync conversion (v4.00 → v4.10):**
 
@@ -1141,7 +1196,7 @@ _find_directory(paths)
     ├── drop_outdated_caches_for_sha(sha)           ← another process may have rescanned
     ├── search_for_directory_by_sha(sha)  →  not found
     ├── add_directory(dirpath)
-    │   ├── physical path validation
+    │   ├── physical path validation (a path that is not a directory creates no row)
     │   ├── parent directory creation (recursive)
     │   └── DB record creation
     ├── directory.parent_directory.invalidate_cache()  ← parent listing must show the new subdir
@@ -1156,11 +1211,13 @@ database work, and a rejection is logged with both the resolved and original pat
 raised as `DirectoryInvalidError` → HTTP 400.
 
 **Race-condition check.** If the physical directory is missing at the post-lookup
-`pathlib.Path(dirpath).exists()` check (present in DB but deleted from disk), the
+`pathlib.Path(dirpath).is_dir()` check (present in DB but deleted from disk, or
+replaced by a file), the
 parent and directory caches are both invalidated, `update_database_from_disk` is called
 to clean up, and `DirectoryNotFoundError` is raised → HTTP 404.
 
-Any other exception is logged and re-raised as `DirectoryInvalidError`.
+A `DatabaseError` passes through unchanged. Any other exception is logged with its
+traceback and re-raised as `DirectoryInvalidError`.
 
 ---
 
@@ -1177,7 +1234,7 @@ frontend/
 ├── utilities.py            # convert_to_webpath(), return_breadcrumbs(), get_sort_param(), ensures_endswith()
 ├── report_views.py         # Admin reports: duplicate_files_report()
 ├── organize_by_person_name.py  # Standalone utility script (not imported by app)
-├── file_mover_colors3.py   # Standalone utility: copy/move color-tagged files; --mirror removes target orphans
+├── file_mover_colors3.py   # Standalone utility: copy/move color-tagged files; --mirror removes target orphans; refuses the same source and target folder
 ├── tests/
 │   ├── test_managers.py        # 10 tests
 │   ├── test_report_views.py    #  5 tests
@@ -1208,8 +1265,8 @@ so the reasoning is not lost, not as a roadmap.
   filesystem-derived listings.
 
   The raw capability already exists: HTML and Markdown files are recognized filetypes
-  and are rendered as content, so semi-interactive pages can be built today simply by
-  placing them in the albums tree. What is missing is the automation around them —
+  and are rendered as content, so linked pages can be built today simply by
+  placing them in the albums tree. Scripts and forms in them do not run. What is missing is the automation around them —
   ordering by date, indexes, navigation between entries, and the other conventions that
   make a set of documents read as a blog rather than as files that happen to be
   displayable.

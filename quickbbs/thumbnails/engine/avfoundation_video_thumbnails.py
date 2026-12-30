@@ -33,9 +33,9 @@ class AVFoundationVideoBackend(AbstractBackend):
     Uses macOS native AVFoundation framework to extract frames from video files
     and processes them using Core Image for GPU-accelerated thumbnail generation.
 
-    Note: AVFoundation only decodes formats with macOS codecs (MP4/MOV/M4V
-    etc.); WMV, FLV, and MPEG-1 raise VideoProcessingError ("No video tracks
-    found in file").
+    Note: AVFoundation only decodes formats with macOS codecs (MP4, MOV, M4V,
+    MPEG-1 and MPEG-2). WMV, FLV, MKV and WebM raise VideoProcessingError, as
+    does an AVI holding a codec macOS lacks, such as Xvid or H.264.
 
     Example:
         >>> backend = AVFoundationVideoBackend()

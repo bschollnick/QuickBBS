@@ -2,7 +2,7 @@ QuickBBS Gallery
 ================
 
 **Date Created:** 2025-10-19  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 A high-performance Django-based gallery and file browser application with hybrid file system + database design.   
@@ -21,13 +21,27 @@ A high-performance Django-based gallery and file browser application with hybrid
 ## Quick Start
 
 ### Prerequisites
-- Python 3.12-3.14
+- Python 3.12-3.15
 - Django 6.1 or higher (currently using 6.1.0). Django 6.0 introduced the built-in task framework; 6.1 is the actual floor here because `FileIndex`/`DirectoryIndex` use the `DB_CASCADE`/`DB_SET_NULL` on_delete options, which are DB-enforced `ON DELETE` constraints added in 6.1 and don't exist on 6.0. Downgrading to Django 6.0 or earlier would require reverting those FK fields to the classic `models.CASCADE`/`models.SET_NULL` (app-level, not DB-enforced) and regenerating the affected migrations.
 - PostgreSQL (currently used - testing would be needed for other database engines) 
+- A case-insensitive disk for the gallery files. In its database, QuickBBS stores folder paths in lowercase and filenames in Title Case. For Macintosh and Windows, this causes no issue. For a Linux based system, you will need to store the gallery files on a case-insensitive disk.
+
+  One solution is to place the `albums` directory on an ext4 drive, and turn on the `casefold` feature. This can be done on an existing drive, without formatting it. Alternatively, if you are using ZFS, you can turn off case sensitivity, but only when the ZFS file system is created. In either case, set this up before copying in your gallery files, and use an all-lowercase path to `albums`.
+
+  Back up the drive first, and see these references for how to set this up:
+  - ext4: [case-insensitive file name lookups](https://docs.kernel.org/admin-guide/ext4.html#case-insensitive-file-name-lookups), [tune2fs](https://man7.org/linux/man-pages/man8/tune2fs.8.html) (turning on `casefold` for an existing drive), [chattr](https://man7.org/linux/man-pages/man1/chattr.1.html) (the `F` attribute, for the empty `albums` directory)
+  - ZFS: [the `casesensitivity` property](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html)
+
 ### Installation
 
 I am currently using poetry for dependency management, these instructions reflect that.
 ```bash
+# Get QuickBBS and, beside it, the Interactive Fiction engine it uses.
+# The engine's folder must be named interactive_fiction.
+git clone https://github.com/bschollnick/quickbbs.git
+git clone https://github.com/bschollnick/ink_engine.git interactive_fiction
+cd quickbbs
+
 # Install dependencies
 poetry install
 
@@ -73,7 +87,7 @@ Relevant settings in `quickbbs_settings.py`:
 | `RAR_FILE_TYPES` / `ZIP_FILE_TYPES` (combined into `ARCHIVE_FILE_TYPES`) | Archive extensions (`.zip`, `.cbz`, `.rar`, `.cbr`) |
 | `HTML_FILE_TYPES` | `.html`, `.htm` |
 | `TEXT_FILE_TYPES` / `MARKDOWN_FILE_TYPES` | Plain text and markdown |
-| `LINK_FILE_TYPES` | `.link`, `.alias` |
+| `LINK_FILE_TYPES` | `.alias` and `.lnk` (`.link` has its own entry in the command) |
 
 **To add support for a new extension:**
 
@@ -84,14 +98,29 @@ Relevant settings in `quickbbs_settings.py`:
    re-run any time, existing rows are updated in place rather than duplicated.
 
 **To change a filetype's gallery background color** (see the color legend in
-[`Screenshots.md`](Screenshots.md)): edit the `"color"` value
-(light mode) or the `"dark_bg_color"` value (dark mode) for that
-extension's block in
-`filetypes/management/commands/refresh_filetypes.py` (each block sets a hex
-color per category — movies, images, PDFs, etc.), then re-run
-`refresh_filetypes`. You can also edit a single extension's color directly in
-the Django admin under the `filetypes` app without touching any file — that
-takes effect immediately, without needing to re-run the command.
+[`Screenshots.md`](Screenshots.md)), edit one of these settings in
+`quickbbs/quickbbs_settings.py`, then re-run `refresh_filetypes`:
+
+| Setting | Controls |
+|---|---|
+| `FILETYPE_COLORS` | The colors of a whole category, such as `"image"` or `"dir"` |
+| `FILETYPE_COLOR_OVERRIDES` | The colors of a single extension, in place of its category's colors |
+
+Each entry holds two colors, light mode then dark mode, as six hex digits without the
+`#`. For example, this gives `.gif` files their own colors:
+
+```python
+FILETYPE_COLOR_OVERRIDES = {
+    ".gif": ("E0F0FF", "1F3A52"),
+}
+```
+
+If a color is malformed, a category is missing or an extension is not registered,
+`refresh_filetypes` names the problem and changes nothing.
+
+> **Warning:** `refresh_filetypes` replaces most values edited in the admin, including
+> colors, MIME types and type flags. Set colors in `quickbbs_settings.py` so that they
+> are kept.
 
 > **Note:** re-running `refresh_filetypes` only updates the in-memory
 > filetype cache of the process that ran the command. Other already-running
@@ -109,10 +138,12 @@ To help resolve this issue, if you perform a large addition, removal, or re-arra
 python manage.py scan --verify_directories    # Check every directory against the disk
 python manage.py scan --verify_files          # Check every directory's files against the disk
 python manage.py scan --verify_thumbnails     # Detect & invalidate corrupted thumbnails
+python manage.py scan --fix_rotated_thumbnails  # Remake thumbnails of rotated photos
 ```
 * **verify_directories** - Compares **every** directory with the disk.  Directories that are gone are removed, new ones are added, and changed ones are flagged so that their files are rescanned.  This finds changes that the web server did not see, such as those made while it was stopped.  It includes everything **add_directories** does.
 * **verify_files** - Rescans **every** directory in the database, and adds, updates or removes files to match the disk.  This finds changes that the web server did not see, such as those made while it was stopped.  It takes longer than **add_files**; see [Which scan do I need?](#which-scan-do-i-need)
 * **verify_thumbnails** - Scans all thumbnails for corrupted (all-white) images, invalidates them, and marks their directories for regeneration.
+* **fix_rotated_thumbnails** - Opens **every** image once, and remakes the thumbnails of photos that are stored rotated.  Thumbnails made by older versions can show these photos sideways.  This is a long run on a large collection; use `--start` to check one folder at a time.  It only needs to be run once.
 
 #### Scan & Add
 
@@ -140,7 +171,7 @@ All of the **add_XXXXX**  commands have an option of "**--max_count**".  This al
 
 The directory and file operations (`--verify_directories`, `--verify_files`, `--add_directories`, `--add_files`) also accept "**--start**", which limits the operation to a starting directory path within the albums tree.  The thumbnail operations do not support `--start` (thumbnails are content-addressed rather than path-based).
 
-Every scan checks all `.link` and `.alias` files (under `--start`, when given) before its first operation and again after its last one.  A link whose target can now be found is repaired, and the links that are still broken are listed at the end.
+Every scan checks all `.link`, `.alias` and `.lnk` files (under `--start`, when given) before its first operation and again after its last one.  A link whose target can now be found is repaired, and the links that are still broken are listed at the end.
 
 ##### Which scan do I need?
 
@@ -185,7 +216,7 @@ python manage.py audit_static_shadows
 python manage.py repair_link_targets --dry-run   # Report only, change nothing
 python manage.py repair_link_targets             # Repair mismatched link targets
 ```
-* **repair_link_targets** - Re-resolves every `.link`/`.alias` file in the database, re-pointing stale targets and reporting broken ones.  Use `--dry-run` first to preview the changes.  See [Links & Aliases](Links%20%26%20Aliases.md) for how link resolution works and when to run this command.
+* **repair_link_targets** - Re-resolves every `.link`/`.alias`/`.lnk` file in the database, re-pointing stale targets and reporting broken ones.  Use `--dry-run` first to preview the changes.  See [Links & Aliases](Links%20%26%20Aliases.md) for how link resolution works and when to run this command.
 
 #### Cache Maintenance
 
@@ -328,7 +359,7 @@ graph TD
 - **Books**: `.epub` (generic icon)
 
 **Links**
-- **Shortcuts**: `.link`, `.alias` — see [Links & Aliases](Links%20%26%20Aliases.md) for how these resolve and how to repair broken links
+- **Shortcuts**: `.link`, `.alias`, `.lnk` — see [Links & Aliases](Links%20%26%20Aliases.md) for how these resolve and how to repair broken links
 
 
 ## Database Schema
@@ -341,7 +372,7 @@ The database is broken into individual applications to aid in the upgrade and mo
 - **thumbnails**
 	- **ThumbnailFiles**: Thumbnail data (small/medium/large binary blobs) for FileIndex and DirectoryIndex records — the generation engine is described under the thumbnails application below
 - **cache_watcher**
-	- **fs_Cache_Tracking**: Cache-validity status for each directory in the file system, maintained by the Watchdog-based monitoring engine
+	- **CacheStatisticsTracking**: Latest hit and miss counts of each in-memory cache, shown in the Django administration site
 - **filetypes**
 	- **filetypes**: Filetype information controlling how QuickBBS imports, displays, and processes each file extension
 
@@ -351,10 +382,12 @@ The database is broken into individual applications to aid in the upgrade and mo
 **Purpose**: Real-time file system monitoring using the Watchdog library to maintain cache consistency.  The invalidation workflow is described under [Cache Management](#cache-management) above.
 
 **Key Components**:
-- **`WatchdogManager`**: Manages the watchdog process lifecycle, with automatic periodic restarts (default: every 4 hours) to prevent memory leaks
+- **`WatchdogManager`**: Starts and stops the filesystem observer, and restarts it periodically as a precaution (default: every 4 hours)
 - **`CacheFileMonitorEventHandler`**: Batches filesystem events (5-second buffer) for efficient bulk processing
-- **`LockFreeEventBuffer`**: Thread-safe, lock-free event buffering with automatic deduplication — reduces contention during high file activity
-- **`fs_Cache_Tracking`**: Database model tracking cache invalidation state per directory — only affected directories are invalidated, preserving unrelated cached data
+- **`ChangedDirectoryBuffer`**: Holds the changed directories until the next batch, each one once; safe to use from several threads
+- **`CacheStatisticsTracking`**: Database model holding the latest hit and miss counts of each in-memory cache
+
+Whether a directory needs a rescan is stored on its **`DirectoryIndex`** row (`cache_invalidated` and `cache_lastscan`). Only the changed directories and the folders above them are invalidated.
 
 #### 2. **filetypes** - File Type Detection & Management
 **Purpose**: Centralized file type classification with performance-optimized lookups.
@@ -424,7 +457,8 @@ QuickBBS uses HTMX-enabled endpoints for dynamic gallery interactions. All endpo
 - **`GET /albums/`** - Root gallery listing
 - **`GET /albums/{path}`** - Directory gallery view with pagination
 - **`GET /view_item/{sha256}/`** - Individual file viewer with metadata
-- **`GET /favorites/`** - The current user's favorited files and directories
+- **`GET /albums/{path}?view=favorites`** - The Favorites tab: the current user's favorites in that directory
+- **`GET /favorites/`** - All Favorites: the current user's favorited files and directories, from every directory
 - **`POST /favorite/toggle/`** - Add or remove a favorite
 - **`GET /if/`** - Interactive Fiction application
 
@@ -438,7 +472,7 @@ QuickBBS uses HTMX-enabled endpoints for dynamic gallery interactions. All endpo
 - **`GET /download_file/?{params}`** - Direct file download with range support
 
 #### Reports & Preferences
-- **`GET /reports/duplicate_files.html`** - Report of files with duplicate content (SHA256 appearing more than 5 times)
+- **`GET /reports/duplicate_files.html`** - Report of files with duplicate content (SHA256 appearing more than 5 times). Administrator (staff) accounts only
 - **`POST /preferences/toggle-duplicates/`** - Toggle the current user's show-duplicates preference
 
 #### Static Resources
@@ -463,14 +497,14 @@ The application automatically selects templates based on request type:
 
 ### Authentication
 
-- **Optional Login**: Controlled via `QUICKBBS_REQUIRE_LOGIN` setting
+- **Optional Login**: Controlled via `QUICKBBS_REQUIRE_LOGIN` setting.  When it is on, files and thumbnails are also marked `private`, so a proxy or other shared cache does not keep copies.
 - **Django Allauth**: Integrated authentication system at `/accounts/`
 - **Passkeys (v4.00+)**: Passwordless login via WebAuthn passkeys is supported.  Users can register a passkey and manage recovery codes from their account pages at `/accounts/`.
 - **Admin Interface**: Django admin at `/Admin/` (Grappelli-enhanced)
 
 ## Technology Stack
 
-- **Backend**: Django 6.1+ (currently using 6.1.0), Python 3.12-3.14
+- **Backend**: Django 6.1+ (currently using 6.1.0), Python 3.12-3.15
 - **Database**: PostgreSQL with binary blob storage (currently used - testing needed for other engines). Optimized for Django & PostgreSQL features (binary blobs, partial indexes), but compatible with any Django ORM-compliant database.
 - **Frontend**: HTMX for dynamic interactions, Jinja2 templates
 - **File Monitoring**: Watchdog library

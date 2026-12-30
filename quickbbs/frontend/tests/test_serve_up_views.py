@@ -9,6 +9,9 @@ import tempfile
 import pytest
 from django.test import Client, TestCase, override_settings
 
+from filetypes.models import filetypes
+from frontend.tests.test_views import ViewSmokeTestBase
+
 pytestmark = pytest.mark.web
 
 
@@ -67,10 +70,10 @@ class TestStaticOrResources(TestCase):
         assert content == b"from resources"
 
     def test_sets_cache_control_and_last_modified(self):
-        """Response carries a public max-age Cache-Control and a Last-Modified header."""
+        """Browsers are told to check their copy before each use."""
         response = self.client.get("/resources/logo.png", secure=True)
         assert response.status_code == 200
-        assert response["Cache-Control"] == "public, max-age=300"
+        assert response["Cache-Control"] == "public, no-cache"
         assert "Last-Modified" in response
 
     def test_conditional_get_returns_304(self):
@@ -83,3 +86,45 @@ class TestStaticOrResources(TestCase):
             HTTP_IF_MODIFIED_SINCE=first["Last-Modified"],
         )
         assert second.status_code == 304
+
+    def test_a_changed_file_is_sent_at_once(self):
+        """The ETag answers 304 until the file changes, also when an older copy replaces it."""
+        path = os.path.join(self.resources_dir, "site.css")
+        with open(path, "w", encoding="utf-8") as css_file:
+            css_file.write("a { color: red; }\n" * 50)
+        for encoding in ("identity", "gzip"):
+            with self.subTest(encoding=encoding):
+                first = self.client.get("/resources/site.css", secure=True, headers={"Accept-Encoding": encoding})
+                headers = {"Accept-Encoding": encoding, "If-None-Match": first["ETag"], "If-Modified-Since": first["Last-Modified"]}
+                unchanged = self.client.get("/resources/site.css", secure=True, headers=headers)
+                assert (unchanged.status_code, unchanged["Cache-Control"]) == (304, "public, no-cache")
+                older = os.stat(path).st_mtime - 3600
+                os.utime(path, (older, older))
+                assert self.client.get("/resources/site.css", secure=True, headers=headers).status_code == 200
+
+
+class TestGalleryCacheControl(ViewSmokeTestBase):
+    """Who may keep a copy of what the gallery sends."""
+
+    def test_shared_caches_may_keep_gallery_content_only_without_required_login(self):
+        """Downloads, thumbnails and icons turn private with the login setting; site assets stay public."""
+        download_url = f"/download_file/photo.jpg?usha={self.file_obj.unique_sha256}"
+        thumbnail_url = f"/thumbnail_file/{self.file_obj.file_sha256}"
+        etag = self.get(thumbnail_url)["ETag"]
+        icon = filetypes.return_filetype(".zip")
+        for login_required, scope in ((False, "public"), (True, "private")):
+            with self.subTest(login_required=login_required), override_settings(QUICKBBS_REQUIRE_LOGIN=login_required):
+                responses = {
+                    "download": (self.get(download_url), 200),
+                    "part of a download": (self.get(download_url, HTTP_RANGE="bytes=0-9"), 206),
+                    "thumbnail": (self.get(thumbnail_url), 200),
+                    "unchanged thumbnail": (self.get(thumbnail_url, HTTP_IF_NONE_MATCH=etag), 304),
+                    "folder thumbnail": (self.get(f"/thumbnail_directory/{self.dir_obj.dir_fqpn_sha256}"), 200),
+                    "icon": (icon.send_thumbnail(), 200),
+                }
+                for name, (response, status) in responses.items():
+                    assert response.status_code == status, name
+                    assert response["Cache-Control"] == f"{scope}, max-age=300", name
+                asset = self.get("/resources/css/quickbbs-optimized.css")
+                assert asset.status_code == 200
+                assert asset["Cache-Control"] == "public, no-cache"

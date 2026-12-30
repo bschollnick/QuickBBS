@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from unittest import mock
@@ -38,7 +39,7 @@ from PIL import Image
 from frontend.file_listings import return_disk_listing_sync
 from quickbbs.directoryindex import update_database_from_disk
 from quickbbs.favorite import Favorite
-from quickbbs.fileindex import FileIndex
+from quickbbs.fileindex import FileIndex, _log_link_type_not_supported
 from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
 from thumbnails.models import ThumbnailFiles
@@ -657,6 +658,24 @@ class TestReplacedAlias(SyncTestBase):
         assert failed.virtual_directory_id == self.targets[0].pk
         retried = self.sync_opening(return_value=self.targets[1].fqpndirectory)
         assert retried.virtual_directory_id == self.targets[1].pk
+
+    def test_without_macos_the_folder_is_scanned_and_targets_are_kept(self):
+        """New and replaced aliases stop nothing, and the reason is logged once."""
+        known = self.sync_opening(return_value=self.targets[0].fqpndirectory)
+        self.replace_alias()
+        self.write_file("new.alias", content=b"bookmark")
+        self.write_file("notes.txt", content=b"text")
+        _log_link_type_not_supported.cache_clear()
+        with mock.patch.dict(sys.modules, {"Foundation": None}), self.assertLogs("quickbbs.fileindex", level="WARNING") as logs:
+            self.sync()
+            self.sync()
+        targets = dict(FileIndex.objects.filter(home_directory=self.dir_obj).values_list("name", "virtual_directory_id"))
+        assert {name.lower(): target for name, target in targets.items()} == {
+            "friend.alias": known.virtual_directory_id,
+            "new.alias": None,
+            "notes.txt": None,
+        }
+        assert len(logs.records) == 1
 
 
 class TestBatchedSync(SyncTestBase):

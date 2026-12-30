@@ -1,93 +1,63 @@
 # QuickBBS Template Macros
 
-This directory contains reusable Jinja2 macros for the QuickBBS template system.
+**Date Created:** 2025-12-21  
+**Last Updated:** 2026-12-29  
+**Last Reviewed:** 2026-12-29
 
-## Available Macro Files
+This directory contains the Jinja2 macros that the QuickBBS templates share. The
+comment above each macro lists its arguments.
 
-### `htmx.jinja` - HTMX Navigation Macros
+## Macro Files
 
-Provides macros for creating HTMX-enabled links and buttons with consistent attributes.
+| File | Macro | Renders |
+| --- | --- | --- |
+| `breadcrumb.jinja` | `show_breadcrumb_nav` | Breadcrumb trail, and the page title below it |
+| | `show_breadcrumb_item` | One breadcrumb link |
+| `favorite.jinja` | `show_favorite_star` | Star button that adds or removes a favorite |
+| `gallery.jinja` | `show_gallery_item_card` | One card of the gallery grid |
+| `htmx.jinja` | `show_nav_link` | Link that loads its page through HTMX |
+| | `show_htmx_attrs` | HTMX attributes for a link written by hand |
+| | `show_partial_wrapper` | Page content, with a `<title>` when HTMX requested it |
+| `metadata.jinja` | `show_icon_text` | One icon with its value |
+| | `show_item_metadata` | Counts, date, size and duration of one card |
+| `pagination.jinja` | `show_first_page_button`, `show_previous_page_button`, `show_next_page_button`, `show_last_page_button` | One sidebar page button each |
+| | `show_page_selector_standalone` | Page dropdown |
+| | `show_smart_page_options` | Dropdown options for a listing of more than 20 pages |
 
-**Macros:**
-- `show_nav_link(url, text, ...)` - HTMX navigation link
-- `show_nav_button(url, icon_name, ...)` - HTMX icon button
-- `show_htmx_attrs(target, swap, cache)` - HTMX attributes string
+## Using A Macro
 
-**Example:**
+Import the macros a template needs at its top, then call them:
+
 ```jinja
 {% from 'macros/htmx.jinja' import show_nav_link, show_htmx_attrs %}
-
-{# Simple navigation link #}
-{{ show_nav_link("/gallery/photos", "Photos") }}
-
-{# Link with custom CSS class #}
-{{ show_nav_link(item.url, item.name, css_class="button is-primary") }}
-
-{# Use attributes on custom element #}
-<a href="{{ url }}" {{ show_htmx_attrs()|safe }}>Custom Link</a>
-```
-
-### `metadata.jinja` - Item Metadata Display Macros
-
-Provides macros for displaying item metadata with icons (file sizes, dates, counts).
-
-**Macros:**
-- `show_icon_text(icon_class, value, condition)` - Icon with text display
-- `show_item_metadata(item)` - Complete metadata section for gallery items
-
-**Example:**
-```jinja
 {% from 'macros/metadata.jinja' import show_icon_text, show_item_metadata %}
 
-{# Display single metadata field #}
-{{ show_icon_text('far fa-calendar', '12/05/25 14:30') }}
+{{ show_nav_link("/albums/photos/", "Photos", css_class="button is-primary") }}
+<a href="{{ url }}" hx-get="{{ url }}" {{ show_htmx_attrs()|safe }}>Photos</a>
 
-{# Display complete metadata for gallery item #}
-{{ show_item_metadata(item) }}
+{{ show_icon_text('far fa-calendar', '12/05/25 14:30') }}
+{{ show_item_metadata(item, fromtimestamp) }}
 ```
 
-## Usage Guidelines
-
-1. **Import at the top** of your template:
-   ```jinja
-   {% from 'macros/htmx.jinja' import show_nav_link, show_nav_button %}
-   {% from 'macros/metadata.jinja' import show_item_metadata %}
-   ```
-
-2. **Use macros** in your template:
-   ```jinja
-   {{ show_nav_link(item.url, item.name) }}
-   {{ show_item_metadata(item) }}
-   ```
-
-3. **Only import what you need** to keep templates clean and efficient.
-
-## Benefits
-
-- **DRY Principle**: Single source of truth for common patterns
-- **Consistency**: All HTMX links use the same attributes
-- **Maintainability**: Update behavior in one place
-- **Readability**: Templates show intent, not implementation details
+An imported macro does not see the page's variables, so pass it every value it
+needs, such as `csrf_token` or `request`.
 
 ## Testing
 
-To verify macros work correctly, you can test them in the Django shell:
+The macros need the Jinja2 engine. This prints a link, in `python manage.py shell`:
 
 ```python
-from django.template import Template, Context
-from quickbbs.models import FileIndex
+from django.template import engines
 
-template = Template("""
-    {% from 'macros/metadata.jinja' import show_item_metadata %}
-    {{ show_item_metadata(item) }}
-""")
-
-item = FileIndex.objects.first()
-html = template.render(Context({'item': item}))
-print(html)
+template = engines["Jinja2"].from_string(
+    "{% from 'macros/htmx.jinja' import show_nav_link %}"
+    "{{ show_nav_link('/albums/photos/', 'Photos') }}"
+)
+print(template.render({}))
 ```
+
+The tests that cover the rendered pages are in `frontend/tests/`.
 
 ## See Also
 
-- [jinja2_improvements.md](../../../jinja2_improvements.md) - Full optimization plan
-- [Jinja2 Documentation](https://jinja.palletsprojects.com/en/3.1.x/templates/#macros)
+- [Jinja2 documentation on macros](https://jinja.palletsprojects.com/en/stable/templates/#macros)

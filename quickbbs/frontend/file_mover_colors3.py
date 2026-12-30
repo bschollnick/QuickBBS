@@ -17,12 +17,16 @@ DIRECTORY EXCLUSIONS (--exclude):
 - Matching is case-insensitive; fragments are checked against each directory name component
 - Excluded source directories are never processed and never removed from the target
 - Example: --exclude Facebook,Reddit,Fapello,Cfakes
+
+SOURCE AND TARGET:
+- The source and target must be different folders; the run stops with exit code 1 otherwise
 """
 
 import argparse
 import dataclasses
 import errno
 import os
+import platform
 import shutil
 import sys
 import time
@@ -30,8 +34,12 @@ from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import NamedTuple
 
-import xattr
 from colorama import Fore, Style, init
+
+try:
+    import xattr
+except ImportError:
+    xattr = None  # Not available on Windows; main() stops on every system but macOS.
 
 # Initialize colorama for cross-platform color support
 init(autoreset=True)
@@ -523,7 +531,15 @@ def main(args: argparse.Namespace) -> None:
 
     Args:
         args: Parsed command line arguments.
+
+    Raises:
+        SystemExit: With code 1 when this is not macOS, when the source is not
+            a directory, or when the source and target are the same directory.
     """
+    if platform.system() != "Darwin":
+        print("Error: This tool needs macOS: it selects files by their Finder color label. Nothing was changed.")
+        sys.exit(1)
+
     root_src_dir = Path(args.source).resolve()
     root_target_dir = Path(args.target).resolve()
     exclude_fragments = [f.strip().lower() for f in args.exclude.split(",") if f.strip()]
@@ -540,6 +556,11 @@ def main(args: argparse.Namespace) -> None:
 
     if not root_src_dir.is_dir():
         print(f"Error: Source path '{root_src_dir}' does not exist or is not a directory.")
+        sys.exit(1)
+
+    # samefile() compares the folders on disk, so letter case and links do not hide a match.
+    if root_target_dir.exists() and root_src_dir.samefile(root_target_dir):
+        print(f"{Fore.RED}Error: Source and target are the same folder: '{root_src_dir}'. Nothing was changed.{Style.RESET_ALL}")
         sys.exit(1)
 
     stats = ProcessingStats()

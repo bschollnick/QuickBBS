@@ -103,8 +103,7 @@
        hx-get="{{ breadcrumb.url }}"
        hx-push-url="true"
        hx-target="body"
-       hx-swap="outerHTML transition:true"
-       hx-headers='{"Cache-Control": "max-age=300"}'>
+       hx-swap="outerHTML transition:true">
         {{ text or breadcrumb.name }}
     </a>
 </li>

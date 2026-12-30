@@ -4,7 +4,7 @@ import contextlib
 import io
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageOps
 
 from .base import AbstractBackend, ThumbnailResult
 
@@ -45,16 +45,42 @@ def convert_image_for_format(img: Image.Image, output_format: str) -> Image.Imag
 
 
 def _oriented_for_format(img: Image.Image, output_format: str) -> Image.Image:
-    """Return `img` converted for `output_format` and turned upright per its EXIF orientation.
+    """Return a new image: `img` turned upright per its EXIF orientation, then converted for `output_format`.
 
-    Either step may return a new image; an intermediate one is closed here.
-    The result is `img` itself only when neither step changed it.
+    The conversion can drop the EXIF data, so the orientation is applied first.
     """
-    converted = convert_image_for_format(img, output_format)
-    oriented = ImageOps.exif_transpose(converted)
-    if oriented is not converted and converted is not img:
-        converted.close()
-    return oriented
+    oriented = ImageOps.exif_transpose(img)
+    converted = convert_image_for_format(oriented, output_format)
+    if converted is not oriented:
+        oriented.close()
+    return converted
+
+
+def _draft_for_sizes(img: Image.Image, sizes: dict[str, tuple[int, int]]) -> None:
+    """Make a JPEG decode at a reduced scale that still covers every size; other formats are unaffected."""
+    img.draft(None, (max(width for width, _ in sizes.values()), max(height for _, height in sizes.values())))
+
+
+def has_rotation(file_path: str) -> bool:
+    """Return True if an image file's EXIF orientation says it is stored rotated or mirrored.
+
+    Reads the file's header, not its pixels.
+
+    Args:
+        file_path: Path to the image file.
+
+    Returns:
+        True for EXIF orientations 2 to 8, False otherwise.
+
+    Raises:
+        FileNotFoundError: If the image file does not exist.
+        PIL.UnidentifiedImageError: If the file cannot be read as an image.
+    """
+    with Image.open(file_path) as img:
+        # Pillow decodes the whole picture to look for EXIF data that a PNG header lacks.
+        if img.format == "PNG" and "exif" not in img.info:
+            return False
+        return img.getexif().get(ExifTags.Base.Orientation, 1) in range(2, 9)
 
 
 def _save_options(output_format: str, quality: int) -> dict[str, Any]:
@@ -119,6 +145,7 @@ class ImageBackend(AbstractBackend):
             PIL.UnidentifiedImageError: If the file cannot be decoded as an image.
         """
         with Image.open(file_path) as img:
+            _draft_for_sizes(img, sizes)
             return ThumbnailResult(self.render_sizes(img, sizes, output_format, quality), output_format)
 
     def process_from_memory(
@@ -144,6 +171,7 @@ class ImageBackend(AbstractBackend):
             PIL.UnidentifiedImageError: If the bytes cannot be decoded as an image.
         """
         with Image.open(io.BytesIO(source_bytes)) as img:
+            _draft_for_sizes(img, sizes)
             return ThumbnailResult(self.render_sizes(img, sizes, output_format, quality), output_format)
 
     def process_data(
@@ -230,5 +258,4 @@ class ImageBackend(AbstractBackend):
             with contextlib.suppress(OSError, AttributeError):
                 if previous is not None:
                     previous.close()
-                if working is not img:
-                    working.close()
+                working.close()

@@ -106,6 +106,36 @@ class IngestOneBundleTests(BundleIngestionTestCase):
         self.assertEqual(Story.objects.get(source_fqfn=str(canonical_game_path(bundle))).pk, first)
         self.assertEqual(Story.objects.filter(source_fqfn=str(canonical_game_path(bundle))).count(), 1)
 
+    def test_an_unchanged_bundle_writes_nothing(self):
+        """A rescan neither validates the story again nor saves the row."""
+        bundle = self._place_bundle()
+        _ingest_one_bundle(self.owner, bundle)
+        before = Story.objects.get(source_fqfn=str(canonical_game_path(bundle))).updated_at
+
+        with mock.patch("interactive_fiction.ingestion.validate_story_upload") as validate:
+            self.assertTrue(_ingest_one_bundle(self.owner, bundle))
+        validate.assert_not_called()
+        self.assertEqual(Story.objects.get(source_fqfn=str(canonical_game_path(bundle))).updated_at, before)
+
+    def test_an_unchanged_bundle_still_supplies_its_manifest_fields(self):
+        """A title edited in admin returns to the bundle's own at the next scan."""
+        bundle = self._place_bundle()
+        _ingest_one_bundle(self.owner, bundle)
+        rows = Story.objects.filter(source_fqfn=str(canonical_game_path(bundle)))
+        rows.update(title="Edited")
+        self.assertTrue(_ingest_one_bundle(self.owner, bundle))
+        self.assertEqual(rows.get().title, "A Test Game")
+
+    def test_an_unavailable_story_is_read_from_its_unchanged_bundle(self):
+        """A story emptied while its file was missing is filled again."""
+        bundle = self._place_bundle()
+        _ingest_one_bundle(self.owner, bundle)
+        rows = Story.objects.filter(source_fqfn=str(canonical_game_path(bundle)))
+        rows.update(is_available=False, compiled_json={})
+        self.assertTrue(_ingest_one_bundle(self.owner, bundle))
+        self.assertTrue(rows.get().is_available)
+        self.assertIn("root", rows.get().compiled_json)
+
 
 #: A compiled story that calls one EXTERNAL, `whereabouts_of`.
 STORY_CALLING_AN_EXTERNAL = {

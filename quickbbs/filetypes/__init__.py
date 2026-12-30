@@ -1,6 +1,5 @@
-#
-#   Boot strap by loading the configuration path data
-#
+"""File type registry: one row per file extension."""
+
 __version__ = "4.1"
 
 __author__ = "Benjamin Schollnick"

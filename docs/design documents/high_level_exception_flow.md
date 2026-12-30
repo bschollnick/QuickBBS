@@ -82,10 +82,10 @@ with two different terminal handling strategies for the identical exception pair
 **`filetypes.load_filetypes()`'s `SynchronousOnlyOperation` doesn't really "cross" an
 app boundary in the usual sense — it's a Django framework exception `filetypes`
 deliberately declines to catch, and the only code that has to account for it lives in
-the same app.** [`filetypes/middleware.py`](filetypes_exceptions.md#synchronousonlyoperation-deliberately-re-raised-never-swallowed)'s
+the same app.** [`filetypes/middleware.py`](filetypes_exceptions.md#synchronousonlyoperation)'s
 `FiletypeLoaderMiddleware.__acall__` avoids ever triggering it by wrapping the call in
-`sync_to_async()`; its sync counterpart, `__call__`, calls `load_filetypes()` directly,
-which is safe because it's already running in a sync context. This edge is included
+`sync_to_async()`; in sync mode, `__call__` calls `load_filetypes()` directly, which is
+safe because there is no event loop. This edge is included
 here rather than left to `filetypes_exceptions.md` alone because the underlying
 exception is a Django framework type, not one `filetypes` defines — it's worth being
 able to find from either direction.

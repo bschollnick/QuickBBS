@@ -1,7 +1,7 @@
 # QuickBBS Database Entity Relationship Diagram
 
 **Date Created:** 2025-11-14  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 This ERD shows the QuickBBS application models and their relationships, read
@@ -164,7 +164,7 @@ Master directory index for the gallery filesystem. Each record represents a fold
 - **Self-referential**: `parent_directory` links to the parent folder (NULL at the albums root)
 - **Relationships**:
   - Has many files — reverse accessor `FileIndex_entries` (from `FileIndex.home_directory`)
-  - Is the link target for `.link`/`.alias` files — reverse accessor `Virtual_FileIndex` (from `FileIndex.virtual_directory`)
+  - Is the link target for `.link`/`.alias`/`.lnk` files — reverse accessor `Virtual_FileIndex` (from `FileIndex.virtual_directory`)
   - Has an optional cover image (`thumbnail` → `FileIndex`)
   - Has many favorites — matched by `Favorite.dir_fqpn_sha256`, with no foreign key
 - **Cache tracking**: `cache_invalidated` and `cache_lastscan` live on this model.
@@ -180,7 +180,7 @@ Master file index for all files in the gallery. One row per physical file path.
 - **Key Fields**:
   - `file_sha256`: content-only hash; identical files in different locations share the same value (duplicate detection, shared thumbnails)
   - `home_directory`: the physical containing directory (many-to-one FK)
-  - `virtual_directory`: for `.link`/`.alias` files only — the directory the link resolves to
+  - `virtual_directory`: for `.link`/`.alias`/`.lnk` files only — the directory the link resolves to
 - **Relationships**:
   - Belongs to one directory (`home_directory` → `DirectoryIndex`)
   - Has filetype metadata (`filetype` → `filetypes`)
@@ -271,7 +271,7 @@ ThumbnailFiles (sha256_hash == file_sha256)
     → small_thumb / medium_thumb / large_thumb
 ```
 
-### Link Files (.link / .alias)
+### Link Files (.link / .alias / .lnk)
 ```
 FileIndex (filetype.is_link = True)
     ↓ virtual_directory FK

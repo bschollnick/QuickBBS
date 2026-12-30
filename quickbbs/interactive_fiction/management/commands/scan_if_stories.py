@@ -12,13 +12,8 @@ happens here, in one pass, in this order:
    game's own API modules (new ones start disabled, per that function's
    safe-by-default posture).
 
-A game enters the database as a bundle. A bundle is one file, read in
-place, and it resolves its own media tags from itself at request time, so
-nothing here walks a subtree or hashes per-file rows. The stage that did —
-running `add_directories`/`add_files` — existed for folder games and is
-commented out in `handle()` alongside the folder ingestion itself.
-
-This used to be a standalone script, run by hand.
+A game enters the database as a bundle: one file, read in place, so
+nothing here walks a subtree or hashes per-file rows.
 
 Usage:
     python manage.py scan_if_stories
@@ -26,20 +21,14 @@ Usage:
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from django.core.management.base import BaseCommand, CommandError
 
-from interactive_fiction.ingestion import (  # game_folders,
-    ingest_stories,
-    verify_stories,
-)
+from interactive_fiction.ingestion import ingest_stories, verify_stories
 from interactive_fiction.models import Story, sync_engine_apis
 from quickbbs.directoryindex import DirectoryIndex
-
-# Unused while folder ingestion is disabled; restore with it.
-# from quickbbs.management.commands.add_directories import add_directories
-# from quickbbs.management.commands.add_files import add_files
 
 
 class Command(BaseCommand):
@@ -47,42 +36,20 @@ class Command(BaseCommand):
 
     help = "Scan Albums/interactive_fiction/ (recursively, never the rest of the gallery), ingest/refresh Story rows, and sync EngineAPI."
 
-    def add_arguments(self, parser):
-        """Register this command's one shared option.
-
-        Args:
-            parser: The argparse parser supplied by Django.
-        """
-        parser.add_argument(
-            "--max_count",
-            type=int,
-            default=0,
-            help="Accepted for compatibility; nothing is walked per-file now that only bundles are ingested.",
-        )
-
     def handle(self, *args: Any, **options: Any) -> None:
         """Ingest/verify Story rows from game bundles, sync EngineAPI.
 
         Args:
             *args: Unused positional arguments from Django.
-            **options: Parsed command-line options.
+            **options: Unused; the command has no options of its own.
 
         Raises:
             CommandError: If Albums/interactive_fiction/ doesn't exist
                 yet under the configured albums root.
         """
-        start_path = f"{DirectoryIndex.get_albums_root()}/interactive_fiction"
+        start_path = os.path.join(DirectoryIndex.get_albums_root(), "interactive_fiction")
         if not DirectoryIndex.is_in_albums_tree(start_path):
             raise CommandError(f"'{start_path}' is not within the configured albums root ({DirectoryIndex.get_albums_root()}).")
-
-        # A bundle has no per-file rows to hash, walk or relink: it is one
-        # file, read in place. These two stages existed for folder
-        # games, which are no longer ingested, so nothing needs the walk.
-        # Restoring folder ingestion means restoring this block.
-        # folder_games = bool(game_folders())
-        # if folder_games:
-        #     add_directories(max_count=max_count, start_path=start_path)
-        #     add_files(max_count=max_count, start_path=start_path)
 
         tombstoned, restored, refreshed = verify_stories()
         if tombstoned or restored or refreshed:
@@ -90,7 +57,7 @@ class Command(BaseCommand):
 
         ingested = ingest_stories()
         if ingested:
-            self.stdout.write(self.style.SUCCESS(f"Interactive Fiction: {ingested} game(s) ingested/refreshed"))
+            self.stdout.write(self.style.SUCCESS(f"Interactive Fiction: {ingested} game(s) up to date"))
 
         # Every bundle is re-examined on each scan (ingest_stories), so a
         # game disabled for failing its integrity check is reported here
@@ -98,6 +65,12 @@ class Command(BaseCommand):
         refused = Story.objects.exclude(game_ingestion_error="").filter(is_available=False).count()
         if refused:
             self.stdout.write(self.style.ERROR(f"Interactive Fiction: {refused} game(s) unavailable — see game_ingestion_error in admin"))
+
+        unapproved = Story.objects.filter(is_available=True, is_engine_trusted=False).exclude(game_required_plugins=[]).count()
+        if unapproved:
+            self.stdout.write(
+                self.style.WARNING(f"Interactive Fiction: {unapproved} game(s) need approval to run their plugins — see is_engine_trusted in admin")
+            )
 
         created_count, updated_count = sync_engine_apis()
         self.stdout.write(

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.db.models import QuerySet
 from django.http import HttpRequest
 from django.utils.safestring import mark_safe
 
 from interactive_fiction.engine_services import plugin_denied_html
+from interactive_fiction.ingestion import approve_changed_bundle
 from interactive_fiction.models import (
     CurrentGame,
     EngineAPI,
@@ -111,6 +112,21 @@ class StoryAdmin(admin.ModelAdmin):
     # so simply excluding it from the form is correct, not a workaround.
     exclude = ("compiled_json",)
     inlines = (StoryAccessInline,)
+    actions = ("approve_new_contents",)
+
+    def get_queryset(self, request: HttpRequest) -> QuerySet[Story]:
+        """Return the queryset without `compiled_json`, which no admin page shows."""
+        return super().get_queryset(request).defer("compiled_json")
+
+    @admin.action(description="Approve the new contents of the selected bundles", permissions=["change"])
+    def approve_new_contents(self, request: HttpRequest, queryset: QuerySet[Story]) -> None:
+        """Ingest the selected refused bundles as they now are; permission to run code stays a separate decision."""
+        for story in queryset.exclude(game_ingestion_error=""):
+            reason = approve_changed_bundle(story)
+            if reason:
+                self.message_user(request, reason, messages.ERROR)
+            else:
+                self.message_user(request, f"'{story}' is available again. Tick 'Is engine trusted' to let it run its own code.", messages.SUCCESS)
 
     @admin.display(description="What this game needs")
     def plugin_requirements(self, obj: Story) -> str:
@@ -147,6 +163,10 @@ class StoryAccessAdmin(admin.ModelAdmin):
     search_fields = ("story__title", "user__username")
     autocomplete_fields = ("story", "user")
 
+    def get_queryset(self, request: HttpRequest) -> QuerySet[StoryAccess]:
+        """Return the queryset with both names joined and the story's compiled text left out."""
+        return super().get_queryset(request).select_related("story", "user").defer("story__compiled_json")
+
 
 @admin.register(CurrentGame)
 class CurrentGameAdmin(admin.ModelAdmin):
@@ -172,9 +192,9 @@ class CurrentGameAdmin(admin.ModelAdmin):
             request: The current admin request.
 
         Returns:
-            The default queryset with `.defer("state")` applied.
+            The default queryset without `state` and the story's compiled text.
         """
-        return super().get_queryset(request).defer("state")
+        return super().get_queryset(request).select_related("story", "user").defer("state", "story__compiled_json")
 
 
 @admin.register(EngineAPI)
@@ -210,6 +230,6 @@ class SaveStateAdmin(admin.ModelAdmin):
             request: The current admin request.
 
         Returns:
-            The default queryset with `.defer("state")` applied.
+            The default queryset without `state` and the story's compiled text.
         """
-        return super().get_queryset(request).defer("state")
+        return super().get_queryset(request).select_related("story", "user").defer("state", "story__compiled_json")

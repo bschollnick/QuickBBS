@@ -1,10 +1,10 @@
 # thumbnails — Design Document
 
-**Version:** 4.7  
+**Version:** 4.9  
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-10  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`thumbnails_erd.md`](thumbnails_erd.md) for the entity-relationship
@@ -92,7 +92,8 @@ image is a real rendered thumbnail of the file's own content (Section 4.4–Sect
 directory, it's a cover image selected from one of the files inside it —
 `thumbnail_dir()` (Section 4.11) prefers a file already chosen as the cover, then a file
 whose name starts with an entry in `settings.DIRECTORY_COVER_NAMES` (`cover`, `title`)
-followed by a dot, then any image, video or PDF in the directory — so browsing a
+followed by a dot, then any image, video or PDF in the directory, passing over a file
+whose thumbnail could not be made — so browsing a
 gallery of directories shows an actual preview of what's inside each one, not a
 folder icon.
 
@@ -256,6 +257,11 @@ the backend name to construct. If constructing the chosen backend raises `Import
 `RuntimeError` or `OSError` (for example, no Metal device), `"auto"` constructs
 `ImageBackend` instead; every other selector lets the error propagate.
 
+macOS cannot decode every video format that ffmpeg can. When the backend chosen by
+`"corevideo"` raises `MediaProcessingError` for a file, `process_image_file()` gives the
+file to `VideoBackend`, as `_FALLBACK_ON_MEDIA_ERROR` specifies. If that fails too, its
+error propagates.
+
 **`_backend_cache`** — a module-level dictionary keyed by backend selector and
 protected by `_backend_lock`, so each selector's backend is constructed once per
 process and reused by every request that names that selector. Two selectors that
@@ -277,13 +283,13 @@ the fork.
 | `create_thumbnails_from_bytes(image_bytes, sizes, ...)` | For in-memory bytes |
 | `resolve_backend_name(backend, sizes)` | Returns the class name the selector resolves to, e.g. `"CoreImageBackend"`; `quickbbs.tasks` logs it |
 | `get_video_info(path)` | Video metadata (`duration`, `width`, `height`, `fps`, `codec`, `format`). Uses the AVFoundation probe on macOS whenever pyobjc imports, regardless of `macintosh_optimizations`, and retries with the ffmpeg probe when AVFoundation raises `MediaProcessingError` |
+| `has_rotation(file_path)` | True when an image's EXIF orientation says it is stored rotated or mirrored; reads only the file's header |
 | `is_all_white_thumbnail(small_thumb)` | True when a blob decodes to an entirely white RGB or greyscale image |
 | `clear_backend_caches(force_gc)` | Clears both caches; with `force_gc=True` (the default) also runs a full garbage collection — releases accumulated Core Image GPU resources |
 | `get_cache_stats()` | Reports current cache sizes, for deciding when to call `clear_backend_caches()` |
 
 The three `create_thumbnails_*` functions return the backend's `ThumbnailResult`; read a
-thumbnail as `result.images["small"]`. `clear_backend_caches(force_gc=True)` reports
-memory freed as 0 MB on Windows, where the `resource` module does not exist.
+thumbnail as `result.images["small"]`.
 
 The engine has no default sizes: every entry point takes `sizes`, and QuickBBS passes
 `settings.IMAGE_SIZE`.
@@ -304,7 +310,12 @@ every other backend that needs JPEG-safe output: RGBA/P/LA images are composited
 white background for JPEG (which has no alpha channel), other exotic modes convert to
 RGB, and everything else passes through unchanged.
 
-**`render_sizes()`** auto-orients via EXIF, then generates sizes largest-first,
+**Reduced-scale decoding.** `process_from_file()` and `process_from_memory()` ask Pillow
+to decode a JPEG at a half, quarter or eighth of its size when that still covers the
+largest thumbnail. Other formats are decoded in full.
+
+**`render_sizes()`** auto-orients via EXIF before any conversion, because compositing onto
+a white background drops the EXIF data. It then generates sizes largest-first,
 resizing each from the *previous* thumbnail rather than from a fresh copy of the
 original — the source for the medium thumbnail is the already-downsampled large one, and
 so on. Resizing a smaller image is faster, and the quality lost by resizing an
@@ -328,9 +339,7 @@ unavailable or not selected.
 Renders page 0 once at a zoom factor sized for the largest requested thumbnail (10%
 over the minimum needed to fit, for a small quality buffer), converts the pixmap
 straight to a PIL `Image` with no intermediate file encoding, then delegates to
-`ImageBackend.render_sizes()` for the actual resizing. `_calculate_optimal_zoom`
-is cached with `cachetools` (`_zoom_cache`), since PDF pages sharing the same dimensions (common within one
-document) don't need the division repeated. A missing file raises `FileNotFoundError`;
+`ImageBackend.render_sizes()` for the actual resizing. A missing file raises `FileNotFoundError`;
 a failure opening or rendering the PDF (PyMuPDF's errors, or PIL's `OSError`/`ValueError`)
 is re-raised as `PDFProcessingError`.
 
@@ -383,6 +392,9 @@ repeatedly. Every thumbnail here is a different image, so that cache would only 
 grow, accumulating GPU memory with no hit ever landing — disabling it is what keeps
 batch thumbnail runs from exhausting GPU memory.
 
+**EXIF orientation.** Core Image does not turn an image upright when it loads one, so
+`process_from_file()` and `process_from_memory()` pass each image through `_upright()`.
+
 **Direct bitmap rendering.** `_render_to_bytes` uses
 `render_toBitmap_rowBytes_bounds_format_colorSpace_` rather than
 `createCGImage:fromRect:`, because the latter allocates an IOSurface (GPU shared
@@ -406,12 +418,12 @@ than holding everything until the whole batch completes.
 on any machine, without needing Apple's own video framework.
 
 **What is its purpose?** Defines `VideoBackend`, the cross-platform video backend using
-`ffmpeg-python` via subprocess — the fallback when AVFoundation is unavailable or not
-selected.
+`ffmpeg-python` via subprocess — the fallback when AVFoundation is unavailable, is not
+selected, or cannot read a file.
 
-Captures a single frame at `duration / 2` (the midpoint) with `ffmpeg`'s `scale` and
-`pad` filters doing aspect-preserving letterbox/pillarbox in the same subprocess call,
-then delegates resizing to `ImageBackend`. `read_video_info()` (via `ffmpeg.probe()`)
+Captures a single frame at `duration / 2` (the midpoint) at the video's own size, turned
+upright by `ffmpeg` when the video is stored rotated, then delegates resizing to
+`ImageBackend`. `read_video_info()` (via `ffmpeg.probe()`)
 supplies `duration`, `width`, `height`, `fps`, `codec`, and `format`; an empty-stdout
 result from `ffmpeg` (corrupt stream, seek past the last decodable frame) raises
 `VideoProcessingError` with ffmpeg's own stderr rather than letting PIL fail later on
@@ -427,8 +439,9 @@ the video directly rather than handing it off to a separate helper program.
 **What is its purpose?** Defines `AVFoundationVideoBackend`, the macOS-native video
 backend using AVFoundation — chosen by the `"corevideo"` selector over `VideoBackend`
 because frame extraction happens in-process via Objective-C, with no subprocess spawn.
-Only decodes formats macOS itself has codecs for (MP4/MOV/M4V and similar); WMV, FLV,
-and MPEG-1 raise `VideoProcessingError` ("No video tracks found in file").
+Only decodes formats macOS itself has codecs for (MP4, MOV, M4V, MPEG-1 and MPEG-2). WMV,
+FLV, MKV and WebM raise `VideoProcessingError`, as does an AVI holding a codec macOS
+lacks, such as Xvid or H.264. The engine then uses `VideoBackend` (Section 4.3).
 
 `setAppliesPreferredTrackTransform_(True)` is set on the image generator specifically
 to correct rotation metadata — without it, a portrait video shot on a phone would
@@ -471,7 +484,7 @@ cache it depends on instead.
 one" — the one place generation actually happens, however a request got there.
 
 **What is its purpose?** `ThumbnailFiles` static method: the central creation/retrieval
-path, called by both HTTP views' slow path (Section 4.11) once the fast path has established
+path, called by both HTTP views (Section 4.11) once the fast path has established
 that a thumbnail is missing.
 
 1. Acquire a per-SHA `pg_advisory_xact_lock` (derived from the first 8 bytes of the
@@ -495,7 +508,7 @@ that a thumbnail is missing.
    video and `"pdf"` for a PDF; check the small thumbnail isn't empty, and store the
    three blobs. A file whose type never gets a rendered thumbnail (text, archives, and
    similar) is marked generic here and no generation is attempted at all (Section 1.5).
-   A link file (`.link`, `.alias`) is skipped entirely — no blobs, no generic mark; the
+   A link file (`.link`, `.alias`, `.lnk`) is skipped entirely — no blobs, no generic mark; the
    view layer resolves it to the linked directory's cover thumbnail instead
    (Section 4.11).
 
@@ -523,7 +536,7 @@ the person browsing.
 
 ---
 
-#### `send_thumbnail(filename_override, fext_override, size, index_data_item)`
+#### `send_thumbnail(filename_override, size, index_data_item)`
 
 **What does this do?** Turns a stored thumbnail into the actual HTTP response the
 browser displays — or, transparently, the generic icon instead, if that's what this
@@ -540,12 +553,9 @@ call — Django closes the stream after sending, so a cached stream would alread
 exhausted on the second request — and raises `ThumbnailGenerationError` if the blob is
 empty rather than serving nothing silently.
 
-A thumbnail is sent with the file's `unique_sha256` as its `ETag`, so
-`ConditionalGetMiddleware` answers `304 Not Modified` when the browser already has it.
-The value changes with the file's content or path, and a directory's changes with its
-cover file. It does not change when a thumbnail is regenerated from the same file, so a
-browser keeps the earlier one until its cache is cleared or the page is force-reloaded.
-A filetype icon has no `ETag`.
+A thumbnail's `ETag` is the file's `unique_sha256` and the thumbnail's size in bytes
+(`etag_for()`). It changes with the file's content or path, with a directory's cover file,
+and when a thumbnail is remade at a different size. A filetype icon has no `ETag`.
 
 ---
 
@@ -571,18 +581,27 @@ demand if it doesn't exist yet.
 Splits into a read-only fast path and a generation-locked slow path:
 
 - `_serve_existing_thumbnail()` resolves the `FileIndex` from the cached lookup (Section 1.3),
-  honors the generic-icon and link short-circuits, and serves the requested blob size
-  with a single-column `SELECT` — no advisory lock, no transaction. This is the
+  honors the generic-icon and link short-circuits, and serves the requested size through
+  `_send_stored_thumbnail()` — no advisory lock, no transaction. This is the
   steady-state path once a thumbnail already exists.
+- `_send_stored_thumbnail()`, shared with `thumbnail_dir()`, reads one size with a
+  single-column `SELECT`. When the browser sends `If-None-Match`, it first asks the
+  database for the thumbnail's length alone, and answers `304 Not Modified` without
+  reading the thumbnail if the `ETag` matches. Every thumbnail response is `private`
+  when `QUICKBBS_REQUIRE_LOGIN` is on, and `public` otherwise.
 - Only when the record or the requested size is missing does the request fall through
   to `get_or_create_thumbnail_record()` (Section 4.10), which takes the transaction and
   advisory lock actually needed to serialize generation. Splitting the two paths means
   the common case (thumbnail already generated) never pays the locking cost that only
   matters for the uncommon case (thumbnail doesn't exist yet).
+- After generation, the request takes the fast path again. If there is still no
+  thumbnail, because the file is gone from disk, it sends the filetype's icon.
 
-A link file (`.link`, `.alias`) with a `virtual_directory` is never given a thumbnail of
-its own — the view calls `thumbnail_dir()` for the directory it points at and returns
-that response, on both the fast and slow paths.
+An `.alias` file with a `virtual_directory` is never given a thumbnail of its own — the
+view calls `thumbnail_dir()` for the directory it points at and returns that response, on
+both the first and second pass through the fast path. `.link` is marked `generic`, so this view sends its icon.
+Gallery pages request the directory's thumbnail for both, through
+`FileIndex.get_thumbnail_url()`.
 
 ---
 
@@ -595,20 +614,19 @@ in the gallery before you open it.
 picks a cover image if one isn't already assigned, and returns that image's thumbnail
 as a `FileResponse`.
 
-1. If the directory already has a cached, valid thumbnail reference, try to serve it
-   directly.
+1. If the directory is current and its cover has a stored thumbnail, send it with
+   `_send_stored_thumbnail()`.
 2. Otherwise, select a cover image via `DirectoryIndex.get_cover_image()`, in the
    order given in Section 1.5. If nothing is found, sync the directory from disk and
    try once more; if there is still nothing, serve the directory's generic icon.
-3. Inside `transaction.atomic()`, assign the cover image to the directory and flag the
-   file as its cover. Then, if the file has no `ThumbnailFiles` record, call
-   `get_or_create_thumbnail_record()` (Section 4.10) — so a directory's first visit can
-   still pay the generation cost, not just a file's first visit — and link the result
-   in a second `transaction.atomic()`. An orphaned record (Section 4.1) is deleted and
-   the generic icon is served.
-4. Serve the resulting thumbnail; if serving raises `OSError`, `ValueError`,
-   `AttributeError` or `ThumbnailGenerationError`, mark the directory generic and serve
-   the filetype's generic icon instead of an error.
+3. If the cover is new, `_assign_cover()` assigns it to the directory and flags the file
+   as its cover, inside `transaction.atomic()`.
+4. Send the cover's stored thumbnail. If it has none, or its `ThumbnailFiles` record is
+   still empty, call `get_or_create_thumbnail_record()` (Section 4.10) to make it, then
+   send it — so a directory's first visit can pay the generation cost, not just a file's
+   first visit. An orphaned record (Section 4.1) is deleted and the generic icon is served.
+5. If the thumbnail cannot be made, serve the directory's generic icon. The failure marks
+   the file, so the next request selects another cover.
 
 ---
 

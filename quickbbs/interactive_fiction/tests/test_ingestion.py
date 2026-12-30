@@ -1,13 +1,10 @@
-"""Tests: interactive_fiction.ingestion, with folder ingestion disabled.
+"""Tests: interactive_fiction.ingestion never ingests a game folder.
 
 A game enters the database as a bundle; a game folder is not ingested.
 These tests hold that line — a well-formed folder produces no Story —
 and cover the parts of ingestion that do not depend on folders.
 `test_bundle_ingestion.py` covers the live path: manifest fields, the
 three hashes, re-ingest, tampering, discovery and verify.
-
-The folder-ingestion cases these replaced are commented out below,
-alongside the code they covered, so restoring one restores the other.
 
 Uses real DirectoryIndex/FileIndex rows under a temporary ALBUMS_PATH
 (matching quickbbs/tests/test_fileindex.py's own override_settings pattern
@@ -32,12 +29,8 @@ import yaml
 from django.contrib.auth import get_user_model
 
 from filetypes.models import filetypes
-from interactive_fiction.ingestion import (
-    ingest_stories,
-    ingest_stories_in_directory,
-)
+from interactive_fiction.ingestion import ingest_stories
 from interactive_fiction.models import Story
-from quickbbs.common import normalize_fqpn
 from quickbbs.directoryindex import DirectoryIndex
 from quickbbs.models import FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
@@ -102,14 +95,6 @@ class IngestionTestCase(AlbumsRootTestCase):
             **kwargs,
         )
 
-    def _expected_fqfn(self, directory: str, name: str) -> str:
-        """Return the normalized full path Story.source_fqfn will hold —
-        normalize_fqpn() resolves symlinks and lowercases the path, so a
-        raw os.path.join() of the temp dir doesn't match what
-        FileIndex.full_filepathname actually produces on macOS
-        (/var/folders/... vs. the symlink-resolved /private/var/folders/...)."""
-        return normalize_fqpn(directory) + name
-
     def _make_valid_game(
         self, game_name: str = "adventure", inkj_name: str = "adventure.inkj", manifest_source: dict | None = None
     ) -> tuple[str, DirectoryIndex]:
@@ -121,13 +106,8 @@ class IngestionTestCase(AlbumsRootTestCase):
         self._make_fileindex(dir_obj, inkj_name, file_sha="b" * 64)
         return game_dir, dir_obj
 
-    def _ingest_one(self, game_name: str = "adventure", inkj_name: str = "adventure.inkj") -> Story:
-        game_dir, _ = self._make_valid_game(game_name, inkj_name)
-        ingest_stories()
-        return Story.objects.get(source_fqfn=self._expected_fqfn(game_dir, inkj_name))
 
-
-class FolderIngestionIsDisabledTests(IngestionTestCase):
+class GameFolderTests(IngestionTestCase):
     """A game folder is not a game: only a bundle is ingested."""
 
     def test_a_valid_game_folder_produces_no_story(self):
@@ -161,14 +141,6 @@ class FolderIngestionIsDisabledTests(IngestionTestCase):
         self.assertEqual(created, 0)
         self.assertFalse(Story.objects.exists())
 
-    def test_ingest_stories_in_directory_is_a_no_op(self):
-        """The live-web hook runs on every directory sync and must stay
-        silent now that a directory is never a game."""
-        _, dir_obj = self._make_valid_game()
-
-        self.assertEqual(ingest_stories_in_directory(dir_obj), 0)
-        self.assertFalse(Story.objects.exists())
-
     def test_no_games_root_at_all_ingests_nothing(self):
         """A fresh install with no games is a clean no-op, not an error."""
         shutil.rmtree(self.games_root)
@@ -188,79 +160,3 @@ class FolderIngestionIsDisabledTests(IngestionTestCase):
 
         self.assertEqual(created, 0)
         self.assertFalse(Story.objects.exists())
-
-
-# The play page's "View in gallery" link pointed at the source
-# `.inkj`'s own FileIndex row. Only a folder-ingested story had one:
-# a bundle is a single file with no per-file gallery rows, so there is
-# nothing to link to and nothing to test while folder ingestion is
-# disabled. Restore with it.
-# class PlayPageGalleryExitLinkTests(IngestionTestCase):
-#     """The play page's "View in gallery" link for a scanner-ingested story."""
-#
-#     def test_play_page_links_back_to_the_source_gallery_item(self):
-#         """A scanner-ingested story's play page offers a link to the
-#         .inkj file's own item view, resolved via its live FileIndex row."""
-#         story = self._ingest_one()
-#         self.client.force_login(self.owner)
-#
-#         response = self.client.get(f"/if/{story.slug}/", secure=True)
-#
-#         self.assertEqual(response.status_code, 200)
-#         file_entry = FileIndex.objects.get(name__iexact="adventure.inkj")
-#         self.assertIn(f"/view_item/{file_entry.unique_sha256}/".encode(), response.content)
-#
-#     def test_tombstoned_story_has_no_gallery_link(self):
-#         """A story whose source file was removed (tombstoned) has no live
-#         FileIndex row to link to, so the link is omitted rather than 404ing."""
-#         story = self._ingest_one()
-#         FileIndex.objects.filter(name__iexact="adventure.inkj").delete()
-#         verify_stories()
-#         story.refresh_from_db()
-#         self.assertFalse(story.is_available)
-#         self.client.force_login(self.owner)
-#
-#         response = self.client.get(f"/if/{story.slug}/", secure=True)
-#
-#         self.assertEqual(response.status_code, 404)
-#
-#
-_NEW_GAME_FIELDS = [
-    {"var": "player_name", "type": "text", "label": "What is your name?", "default": "Bob"},
-    {
-        "var": "player_is_man",
-        "type": "radio_image",
-        "label": "Are you a man or a woman?",
-        "default": True,
-        "options": [
-            {"value": {"player_is_man": True}, "label": "Male", "image": "male.png"},
-            {"value": {"player_is_man": False}, "label": "Female", "image": "female.png"},
-        ],
-    },
-]
-
-NEW_GAME_FIELDS_MANIFEST = {**DEFAULT_MANIFEST, "NEW_GAME_FIELDS": _NEW_GAME_FIELDS}
-
-
-# NEW_GAME_FIELDS reaching the Story row is covered for the live path
-# by test_bundle_ingestion.py's test_the_manifest_fields_reach_the_row.
-# These two asserted it through folder ingestion. Restore with it.
-# class NewGameFieldsIngestionTests(IngestionTestCase):
-#     """A game's NEW_GAME_FIELDS manifest entry is copied onto its Story row.
-#
-#     The option images themselves are no longer pre-linked at ingestion: a
-#     bundled game resolves `newgame:<filename>` from its own bundle at
-#     request time (`bundle_media.resolve_tag_in_bundle`).
-#     """
-#
-#     def test_new_game_fields_are_copied_onto_the_story(self):
-#         self._make_valid_game(manifest_source=NEW_GAME_FIELDS_MANIFEST)
-#         ingest_stories()
-#         story = Story.objects.get(title="Adventure")
-#         self.assertEqual(story.game_new_game_fields, _NEW_GAME_FIELDS)
-#
-#     def test_a_game_declaring_none_gets_an_empty_list(self):
-#         self._make_valid_game()
-#         ingest_stories()
-#         self.assertEqual(Story.objects.get(title="Adventure").game_new_game_fields, [])
-#

@@ -58,7 +58,7 @@ class TakeTaggedExitTests(FixtureGamePageTestCase):
 
     def _play_content(self, choices: list[dict], *, stalled: bool = False) -> str:
         request = RequestFactory().get("/")
-        setattr(request, "htmx", False)
+        vars(request)["htmx"] = False
         context = {"story": self.story, "request": request, "sections": [], "choices": choices, "done": False, "stalled": stalled}
         return render_to_string("interactive_fiction/play_content.jinja", context, using="Jinja2")
 

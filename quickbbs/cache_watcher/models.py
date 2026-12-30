@@ -41,7 +41,7 @@ from quickbbs.models import DirectoryIndex
 logger = logging.getLogger(__name__)
 
 
-class LockFreeEventBuffer:
+class ChangedDirectoryBuffer:
     """
     Thread-safe event buffer for file system events with deduplication at insert.
 
@@ -134,8 +134,8 @@ class LockFreeEventBuffer:
 # ============================================================================
 # The following globals are intentionally module-scoped and thread-safe:
 #
-# 1. optimized_event_buffer: event buffer for batch processing
-#    - Thread-safe via LockFreeEventBuffer, which takes a threading.RLock on every call
+# 1. changed_directory_buffer: changed directories waiting for the next batch
+#    - Thread-safe via ChangedDirectoryBuffer, which takes a threading.RLock on every call
 #    - Global scope required because watchdog event handlers need shared access
 #    - Survives watchdog restarts to prevent event loss
 #
@@ -153,11 +153,10 @@ class LockFreeEventBuffer:
 # Lifecycle:
 #    - Initialized on module import (Django app startup)
 #    - Persists for application lifetime
-#    - Cleaned up on Django shutdown (atexit handlers)
 # ============================================================================
 
-# Global event buffer for batch processing (optimized lock-free version)
-optimized_event_buffer = LockFreeEventBuffer()
+# Changed directories waiting for the next batch
+changed_directory_buffer = ChangedDirectoryBuffer()
 
 # Event processing configuration - sourced from quickbbs_settings
 EVENT_PROCESSING_DELAY = settings.EVENT_PROCESSING_DELAY
@@ -202,7 +201,7 @@ class WatchdogManager:
         with self.lock:
             if not self.is_running:
                 logger.debug("Starting watchdog...")
-                self.event_handler = CacheFileMonitorEventHandler()
+                self.event_handler = CacheFileMonitorEventHandler(self.monitor_path)
                 try:
                     watchdog.startup(
                         monitor_path=self.monitor_path,
@@ -232,33 +231,10 @@ class WatchdogManager:
                         logger.debug("Cleaning up event handler before stop")
                         self.event_handler.cleanup()
 
-                    # Use stop_observer() instead of shutdown() to avoid sys.exit()
                     watchdog.stop_observer()
                     self.event_handler = None
                     self.is_running = False
                     logger.info("Watchdog stopped")
-                # watchdog documents no exception types for stopping an observer;
-                # one escaping here would stop cache invalidation silently.
-                except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-                    logger.error("Error stopping watchdog: %s", e)
-
-    def shutdown(self) -> None:
-        """Complete shutdown - stop watchdog and cancel restart timer."""
-        with self.lock:
-            if self.restart_timer:
-                self.restart_timer.cancel()
-                self.restart_timer = None
-
-            if self.is_running:
-                try:
-                    # Clean up the event handler before shutdown
-                    if self.event_handler:
-                        self.event_handler.cleanup()
-
-                    watchdog.shutdown()
-                    self.event_handler = None
-                    self.is_running = False
-                    logger.info("Watchdog completely shut down")
                 # watchdog documents no exception types for stopping an observer;
                 # one escaping here would stop cache invalidation silently.
                 except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
@@ -270,7 +246,7 @@ class WatchdogManager:
         This ensures we don't lose filesystem events during the restart process.
         """
         # Check buffer size before attempting to acquire semaphore
-        buffer_size = optimized_event_buffer.size()
+        buffer_size = changed_directory_buffer.size()
         if buffer_size == 0:
             logger.debug("No pending events to process before restart")
             return
@@ -285,7 +261,7 @@ class WatchdogManager:
             return
 
         try:
-            paths_to_process = optimized_event_buffer.get_events_to_process()
+            paths_to_process = changed_directory_buffer.get_events_to_process()
             if paths_to_process:
                 logger.info("Processing %d unique directory changes before restart", len(paths_to_process))
                 _apply_directory_changes(paths_to_process, log_prefix="[Restart]")
@@ -313,7 +289,7 @@ class WatchdogManager:
 
             # Clear the event buffer after processing
             logger.debug("Clearing event buffer...")
-            optimized_event_buffer.clear()
+            changed_directory_buffer.clear()
 
             logger.debug("Stop() completed, waiting 1 second...")
             time.sleep(1)  # Brief pause to ensure clean shutdown
@@ -381,9 +357,14 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
     Do NOT convert to asyncio.Lock - event handlers are called from OS threads.
     """
 
-    def __init__(self) -> None:
-        """Initialize the event handler with no pending timer."""
+    def __init__(self, monitor_path: str) -> None:
+        """Initialize the event handler with no pending timer.
+
+        Args:
+            monitor_path: The watched folder, spelled as it was given to the observer.
+        """
         super().__init__()
+        self.monitor_path = monitor_path
         self.event_timer: threading.Timer | None = None
         # MUST be threading.Lock (see class docstring for why)
         self.timer_lock = threading.Lock()
@@ -414,7 +395,19 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
         self._buffer_event(event)
 
     def on_deleted(self, event: FileSystemEvent) -> None:
-        """Handle file/directory deletion events."""
+        """Handle file/directory deletion events, and report the loss of the watched folder.
+
+        When the watched folder or a folder above it is renamed or deleted,
+        watchdog's FSEvents emitter sends a deletion event for the path it was
+        given, then stops.
+        """
+        if event.is_directory and event.src_path == self.monitor_path:
+            logger.error(
+                "The filesystem watcher has stopped: %s was renamed or deleted. "
+                "Changes go unnoticed until the watcher's next restart (every %.1f hours) or a server restart",
+                self.monitor_path,
+                WATCHDOG_RESTART_INTERVAL / 3600,
+            )
         self._buffer_event(event)
 
     def on_modified(self, event: FileSystemEvent) -> None:
@@ -438,8 +431,7 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
             src_path = os.path.normpath(os.fsdecode(event.src_path))
             dirpath = src_path if event.is_directory else str(pathlib.Path(src_path).parent)
 
-            # Add event to lock-free buffer
-            optimized_event_buffer.add_event(dirpath)
+            changed_directory_buffer.add_event(dirpath)
 
             # Only create timer if one doesn't already exist
             with self.timer_lock:
@@ -470,7 +462,7 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
             if expected_generation != self.timer_generation:
                 return
             self.event_timer = None
-            if optimized_event_buffer.size():
+            if changed_directory_buffer.size():
                 self._start_timer()
 
     def _process_buffered_events(self, expected_generation: int) -> None:
@@ -502,7 +494,7 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
             return
 
         try:
-            paths_to_process = optimized_event_buffer.get_events_to_process()
+            paths_to_process = changed_directory_buffer.get_events_to_process()
             if paths_to_process:
                 logger.info("[Gen %d] Processing %d buffered directory changes", expected_generation, len(paths_to_process))
                 _apply_directory_changes(paths_to_process, log_prefix=f"[Gen {expected_generation}]")

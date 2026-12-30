@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-09-09  
-**Last Updated:** 2026-12-27  
+**Last Updated:** 2026-12-29  
 **Last Reviewed:** 2026-09-20
 
 **See also:** [`interactive_fiction_implementation_guide.md`](interactive_fiction_implementation_guide.md)
@@ -203,6 +203,9 @@ manifest is data its author controls, not a decision an administrator has made.
   ingested (upload form vs. scanner) automatically grants trust. An administrator
   flipping the flag is the only path — the flag exists specifically so there is always
   a concrete answer to "who approved this story to run code, and when."
+- **Consequence: the approval covers one set of contents.** Ingesting a bundle whose
+  contents are new clears the flag, and a bundle that ingestion refused does not run its
+  code while the flag is still set.
 
 ### 1.9 Reusable engine capabilities are generic building blocks, extended per game, not one-size-fits-all systems
 
@@ -448,8 +451,8 @@ companion implementation guide for exact status and the build order for what's l
   (Section 1.8). An untrusted game's image tags are looked up as file paths.
 - **Story images and video are untrusted content.** They are sent to other users from the
   site's own origin. Each response carries `X-Content-Type-Options: nosniff` and a content
-  type from a fixed list, or `application/octet-stream` for a file type not on it. SVG,
-  which can carry scripts, is not on the list.
+  type from a fixed list. A file type not on the list is not served. SVG, which can carry
+  scripts, is not on it.
 
 ---
 
@@ -484,11 +487,13 @@ interactive_fiction/                  # THIS repo's Django app. The Ink
                                # plumbing save_views.py/panel_views.py import
     story_views.py              # story_image()/story_video()/story_cover(),
                                  # upload(), edit()
-    story_access.py              # get_accessible_story(): lookup and access check
+    story_access.py              # get_accessible_story() and get_playable_story():
+                                  # lookup, access and plugin-approval checks
     story_creation.py             # compiled-JSON validation and Story creation,
                                    # shared by upload() and ingestion
     save_views.py                # saves(), saves_save()/saves_load(),
                                   # saves_export()/saves_import()
+    save_checks.py                # checks an uploaded save before it is stored
     panel_views.py                # the game-panel command API
     urls.py                       # all routes registered under the "if/" prefix
     admin.py                       # Story, StoryAccess, EngineAPI,
@@ -506,7 +511,8 @@ interactive_fiction/                  # THIS repo's Django app. The Ink
         test_engine_trust_gate.py       # the trust gate
         test_ingestion.py                # manifest reading and drift
         test_bundle_*.py                  # bundled-game ingestion, integrity,
-                                           # media, serving
+                                           # approval, media, serving
+        test_player_messages_and_saves.py  # refusals, save uploads, media headers
         test_character_creation.py         # initial-globals seeding
         test_game_saves_database.py         # the database-backed saves store
         test_story_markup.py                 # story text to HTML

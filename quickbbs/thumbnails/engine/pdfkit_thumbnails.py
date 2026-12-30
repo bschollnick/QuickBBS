@@ -4,9 +4,6 @@
 
 from pathlib import Path
 
-from cachetools import cached
-from django.conf import settings
-
 # Try to import PDFKit (part of Quartz) and related macOS frameworks
 try:
     from Foundation import NSURL, NSData
@@ -16,20 +13,14 @@ try:
 except ImportError:
     PDFKIT_AVAILABLE = False
 
-from quickbbs.MonitoredCache import create_cache
 
 from .base import AbstractBackend, ThumbnailResult
 from .core_image_thumbnails import CoreImageBackend, autorelease_pool, hide_dock_icon
 from .exceptions import PDFProcessingError
 
-_scale_cache = create_cache(settings.PDFKIT_SCALE_CACHE_SIZE, "pdfkit_scale", monitored=settings.CACHE_MONITORING)
 
-
-@cached(_scale_cache)  # ASYNC-SAFE: Pure function (no DB/IO, deterministic computation)
 def _calculate_optimal_scale(page_width: float, page_height: float, target_width: int, target_height: int) -> float:
     """Calculate the optimal scale to render a PDF page at a target size.
-
-    Cached to avoid redundant calculations for similar page dimensions.
 
     Args:
         page_width: PDF page width in points.

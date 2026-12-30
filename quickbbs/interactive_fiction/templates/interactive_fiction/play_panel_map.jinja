@@ -11,7 +11,7 @@
 #}
 {#- A clickable item posts its panel command as a row action does (play_panel_section.jinja), with the turn_count guard. -#}
 {% macro click_attributes(command) -%}
-hx-post="/if/{{ story.slug }}/panel-command/{{ command.id }}/{{ command.item }}/" hx-trigger="click" hx-target="this" hx-swap="none" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}' hx-vals='{"turn_count": {{ turn_count }}}'
+hx-post="/if/{{ story.slug }}/panel-command/{{ command.id }}/{{ command.item }}/" hx-trigger="click" hx-target="this" hx-swap="none" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}' hx-vals='{"turn_count": {{ turn_count }}, "turn_token": "{{ turn_token }}"}'
 {%- endmacro %}
 {% macro hexagram_mark(item, image_url) -%}
 {% if item.hexagram and image_url %}<image class="if-map-hexagram" href="{{ image_url }}" x="{{ item.hexagram.x }}" y="{{ item.hexagram.y }}" width="{{ item.hexagram.size }}" height="{{ item.hexagram.size }}"/>{% endif %}

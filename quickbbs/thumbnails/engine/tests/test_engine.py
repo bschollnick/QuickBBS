@@ -8,10 +8,11 @@ integration tests live in ``thumbnails/tests/test_thumbnail_engine.py``.
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from PIL import Image
+from PIL import ExifTags, Image
 
 from thumbnails import engine as engine_pkg
 from thumbnails.engine import (
@@ -25,13 +26,16 @@ from thumbnails.engine import (
     create_thumbnails_from_bytes,
     create_thumbnails_from_path,
     get_video_info,
+    has_rotation,
     is_all_white_thumbnail,
 )
 from thumbnails.engine.engine import (
     _check_core_image_available,
+    _check_pdfkit_available,
     is_apple_silicon,
     macintosh_optimizations_enabled,
 )
+from thumbnails.engine.pil_thumbnails import ImageBackend
 
 IMAGE_SIZES = {"small": (200, 200), "medium": (740, 740), "large": (1024, 1024)}
 
@@ -333,3 +337,127 @@ def test_core_image_raises_file_not_found_for_a_missing_file(tmp_path):
         pytest.skip("Core Image is not available")
     with pytest.raises(FileNotFoundError):
         create_thumbnails_from_path(str(tmp_path / "missing.png"), {"small": (8, 8)}, output="PNG", backend="coreimage")
+
+
+def _rotated_image_file(path: Path) -> str:
+    """Write a landscape image whose EXIF orientation makes it portrait, and return its path."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 6
+    with Image.new("RGBA" if path.suffix == ".png" else "RGB", (400, 300), (200, 30, 30)) as image:
+        image.save(path, exif=exif)
+    return str(path)
+
+
+@pytest.mark.usefixtures("clean_caches")
+class TestRotation:
+    """An image stored rotated gets an upright thumbnail."""
+
+    @pytest.mark.parametrize("name", ["photo.jpg", "transparent.png"])
+    @pytest.mark.parametrize("backend", ["image", "coreimage"])
+    def test_a_rotated_image_is_turned_upright(self, tmp_path, backend, name):
+        """Both image backends apply the EXIF orientation, from a file and from memory."""
+        if backend == "coreimage" and not _check_core_image_available():
+            pytest.skip("Core Image is not available")
+        path = _rotated_image_file(tmp_path / name)
+        for result in (
+            create_thumbnails_from_path(path, IMAGE_SIZES, backend=backend),
+            create_thumbnails_from_bytes(Path(path).read_bytes(), IMAGE_SIZES, backend=backend),
+        ):
+            with Image.open(io.BytesIO(result.images["small"])) as thumbnail:
+                assert thumbnail.size == (150, 200)
+
+    @pytest.mark.parametrize("name", ["photo.jpg", "transparent.png"])
+    def test_has_rotation(self, tmp_path, name):
+        """Only an image with a rotated or mirrored orientation is reported."""
+        assert has_rotation(_rotated_image_file(tmp_path / name)) is True
+        plain = tmp_path / f"plain-{name}"
+        Image.new("RGB", (40, 30)).save(plain)
+        assert has_rotation(str(plain)) is False
+
+
+@pytest.mark.usefixtures("clean_caches")
+def test_pillow_decodes_a_large_jpeg_at_a_reduced_scale(tmp_path, monkeypatch):
+    """A JPEG much larger than the largest size is not decoded in full, and the thumbnails keep their sizes."""
+    path = tmp_path / "large.jpg"
+    Image.new("RGB", (4000, 3000), (10, 90, 60)).save(path)
+    decoded_sizes = []
+    render_sizes = ImageBackend.render_sizes
+
+    def record_size(self, img, *args):
+        decoded_sizes.append(img.size)
+        return render_sizes(self, img, *args)
+
+    monkeypatch.setattr(ImageBackend, "render_sizes", record_size)
+    result = create_thumbnails_from_path(str(path), IMAGE_SIZES, backend="image")
+    assert decoded_sizes == [(2000, 1500)]
+    with Image.open(io.BytesIO(result.images["large"])) as thumbnail:
+        assert thumbnail.size == (1024, 768)
+
+
+@pytest.mark.usefixtures("clean_caches")
+class TestVideoBackendFallback:
+    """A video the macOS backend cannot read is given to ffmpeg."""
+
+    @staticmethod
+    def _backends(monkeypatch, ffmpeg_backend):
+        """Make "corevideo" choose a backend that cannot read the file, and "video" choose `ffmpeg_backend`."""
+
+        def refuse(_self, *_args):
+            raise VideoProcessingError("No video tracks found in file")
+
+        classes = {"corevideo": type("MacBackend", (), {"process_from_file": refuse}), "video": ffmpeg_backend}
+        monkeypatch.setattr(engine_pkg.engine, "_backend_class", classes.__getitem__)
+        monkeypatch.setitem(engine_pkg.engine._BACKEND_RULES, "corevideo", lambda: "corevideo")  # pylint: disable=protected-access
+
+    def test_ffmpeg_makes_the_thumbnail(self, monkeypatch):
+        """The ffmpeg backend's result is returned."""
+        expected = ThumbnailResult({"small": b"frame"}, "JPEG")
+        self._backends(monkeypatch, type("FfmpegBackend", (), {"process_from_file": lambda self, *_args: expected}))
+        assert create_thumbnails_from_path("clip.wmv", IMAGE_SIZES, backend="corevideo") is expected
+
+    def test_a_video_neither_can_read_raises(self, monkeypatch):
+        """The ffmpeg backend's own error is raised, and nothing else is tried."""
+
+        def refuse(_self, *_args):
+            raise VideoProcessingError("ffmpeg cannot read it")
+
+        self._backends(monkeypatch, type("FfmpegBackend", (), {"process_from_file": refuse}))
+        with pytest.raises(VideoProcessingError, match="ffmpeg cannot read it"):
+            create_thumbnails_from_path("clip.wmv", IMAGE_SIZES, backend="corevideo")
+
+
+@pytest.mark.usefixtures("clean_caches")
+@pytest.mark.parametrize(("selector", "class_name"), [("pymupdf", "PDFBackend"), ("pdfkit", "PDFKitBackend")])
+def test_a_pdf_page_is_rendered_no_smaller_than_the_largest_thumbnail(tmp_path, monkeypatch, selector, class_name):
+    """A page is drawn at the largest size or above, so no thumbnail is enlarged from a smaller picture."""
+    pymupdf = pytest.importorskip("pymupdf")
+    if selector == "pdfkit" and not _check_pdfkit_available():
+        pytest.skip("PDFKit is not available")
+    path = tmp_path / "letter.pdf"
+    document = pymupdf.open()
+    document.new_page(width=612, height=792)
+    document.save(str(path))
+
+    processor = FastImageProcessor(IMAGE_SIZES, backend=selector)
+    assert processor.current_backend == class_name
+    image_backend = processor._backend._image_backend  # pylint: disable=protected-access
+    rendered_heights = []
+    render_sizes = type(image_backend).render_sizes
+
+    def record_height(self, image, *args):
+        rendered_heights.append(image.height if isinstance(image, Image.Image) else image.extent().size.height)
+        return render_sizes(self, image, *args)
+
+    monkeypatch.setattr(type(image_backend), "render_sizes", record_height)
+    processor.process_image_file(str(path))
+    assert len(rendered_heights) == 1
+    assert rendered_heights[0] >= 1024
+
+
+@pytest.mark.usefixtures("clean_caches")
+def test_clearing_the_caches_reports_what_was_cleared():
+    """One processor and its backend are counted, and a second call finds nothing."""
+    create_thumbnails_from_bytes(_gradient_jpeg_bytes(), IMAGE_SIZES, backend="image")
+    first, second = clear_backend_caches(), clear_backend_caches()
+    assert (first["processors_cleared"], first["backends_cleared"]) == (1, 1)
+    assert (second["processors_cleared"], second["backends_cleared"]) == (0, 0)

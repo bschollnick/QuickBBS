@@ -74,10 +74,23 @@ def test_a_second_worker_of_the_same_server_is_satisfied(lock_path: str) -> None
 def test_a_refused_attempt_keeps_the_holders_record(lock_path: str) -> None:
     """Every later worker can still read which server holds the lock."""
     holder = other_server(lock_path)
-    record = Path(lock_path).read_text(encoding="utf-8")
+    holder_file = Path(f"{lock_path}.holder")
+    record = holder_file.read_text(encoding="utf-8")
     assert not WatcherStartup(Mock(), lock_path).attempt()
-    assert Path(lock_path).read_text(encoding="utf-8") == record != ""
+    assert holder_file.read_text(encoding="utf-8") == record != ""
     release(holder)
+
+
+def test_the_lock_file_is_never_read(lock_path: str) -> None:
+    """Windows lets no other process read it, and a worker must still see that its own server has the watcher."""
+    first = WatcherStartup(Mock(), lock_path)
+    assert first.attempt()
+    assert Path(lock_path).read_text(encoding="utf-8") == ""
+    Path(lock_path).chmod(0o200)
+    start_watcher = Mock()
+    assert WatcherStartup(start_watcher, lock_path).attempt()
+    start_watcher.assert_not_called()
+    release(first)
 
 
 def test_the_watcher_starts_once_the_other_server_exits(lock_path: str, clock: Mock) -> None:

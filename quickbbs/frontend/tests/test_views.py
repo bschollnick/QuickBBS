@@ -17,7 +17,6 @@ model-level test modules.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import inspect
 import os
@@ -25,13 +24,16 @@ import re
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
+from html import unescape
 from typing import cast
+from unittest.mock import patch
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import pytest
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.db import connection
+from django.db import OperationalError, connection
 from django.http import HttpResponse
 from django.test import Client, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -43,12 +45,15 @@ from frontend.report_views import duplicate_files_report
 from frontend.utilities import breadcrumbs_cache, webpaths_cache
 from frontend.views import (
     _get_paginated_search_results,
+    create_search_regex_pattern,
     download_file,
+    get_search_results,
     htmx_view_item,
     search_viewresults,
     view_gallery,
 )
 from quickbbs.cache_registry import layout_manager_cache, resolve_monitored_caches
+from quickbbs.common import SORT_MATRIX
 from quickbbs.directoryindex import (
     drop_outdated_caches_for_sha,
     update_database_from_disk,
@@ -219,6 +224,52 @@ class TestGalleryView(ViewSmokeTestBase):
         assert response["Cache-Control"] == "private, no-cache, must-revalidate"
 
 
+class TestUnusableRequests(ViewSmokeTestBase):
+    """Requests that name nothing the gallery can show, and failures that are not the visitor's fault."""
+
+    def test_null_character_is_not_a_server_error(self) -> None:
+        """A null character in an address or parameter gets a normal answer from every view that takes one."""
+        expected = {
+            "/albums/a%00b/": 400,
+            "/search/?searchtext=pho%00to": 200,
+            "/view_item/a%00b/": 400,
+            "/download_file/x?usha=a%00b": 404,
+            "/thumbnail_file/a%00b": 400,
+            "/thumbnail_directory/a%00b": 404,
+            "/resources/a%00b": 404,
+            "/static/a%00b": 404,
+        }
+        for path, status in expected.items():
+            with self.subTest(path=path):
+                assert self.get(path).status_code == status
+        response = self.client.post("/favorite/toggle/", {"sha256": "a\0b"}, secure=True)
+        assert response.status_code == 400
+
+    def test_file_address_creates_no_directory_record(self) -> None:
+        """The address of a file is not found as a folder, and writes no DirectoryIndex row."""
+        with CaptureQueriesContext(connection) as queries:
+            response = self.get("/albums/photo.jpg")
+        assert response.status_code == 404
+        assert not [query["sql"] for query in queries if 'INSERT INTO "quickbbs_directoryindex"' in query["sql"]]
+
+    def test_folder_replaced_by_a_file_is_not_found(self) -> None:
+        """A folder record whose path now holds a file answers 404."""
+        path = os.path.join(self.albums_dir, "replaced")
+        os.makedirs(path)
+        assert self.get("/albums/replaced/").status_code == 200
+        os.rmdir(path)
+        shutil.copy(self.image_path, path)
+        assert self.get("/albums/replaced/").status_code == 404
+
+    def test_database_failure_is_not_reported_as_an_invalid_path(self) -> None:
+        """A database error reaches Django's error handling instead of becoming a 400."""
+        with (
+            patch("frontend.views.drop_outdated_caches_for_sha", side_effect=OperationalError("connection lost")),
+            pytest.raises(OperationalError),
+        ):
+            self.get("/albums/")
+
+
 class TestGalleryDirectoryRaceCondition(AlbumsRootMixin, SecureClientMixin, TestCase):
     """view_gallery's _find_directory race-condition branch: DB record exists
     but the directory has been removed from disk since it was added."""
@@ -323,11 +374,11 @@ class TestChangesFromAnotherServerProcess(ViewSmokeTestBase):
 
     def test_next_link_shows_a_sibling_added_elsewhere(self) -> None:
         """The previous and next links come from the parent's cached list."""
-        assert b"zzz" not in self.get("/albums/subalbum/").content.lower()
+        assert b"zzz_album" not in self.get("/albums/subalbum/").content.lower()
         os.makedirs(os.path.join(self.albums_dir, "zzz_album"))
         with other_server_process():
             self.rescan(self.albums_dir)
-        assert b"zzz" in self.get("/albums/subalbum/").content.lower()
+        assert b"zzz_album" in self.get("/albums/subalbum/").content.lower()
 
     def test_unchanged_directory_keeps_its_caches(self) -> None:
         """The check costs one query and leaves current data in place."""
@@ -346,14 +397,7 @@ class TestDownloadFile(ViewSmokeTestBase):
         """A valid unique SHA streams back the exact file bytes."""
         response = self.get(f"/download_file/?usha={self.file_obj.unique_sha256}")
         assert response.status_code == 200
-        if response.streaming:
-            # Async view — streaming_content is an async iterator.
-            async def _collect() -> bytes:
-                return b"".join([chunk async for chunk in response.streaming_content])
-
-            body = asyncio.run(_collect())
-        else:
-            body = response.content
+        body = b"".join(response.streaming_content)
         with open(self.image_path, "rb") as fh:
             assert body == fh.read()
 
@@ -398,6 +442,23 @@ class TestSearchView(ViewSmokeTestBase):
         assert response.status_code == 200
         assert b"photo" in response.content.lower()
 
+    def test_search_matches_only_a_folders_own_name(self) -> None:
+        """A folder is not found by the name of a folder above it, nor by part of the server's path."""
+        for folder in ("outer_name/inner", "other/Outer Name 2"):
+            os.makedirs(os.path.join(self.albums_dir, folder))
+        for path in ("/albums/", "/albums/outer_name/", "/albums/outer_name/inner/", "/albums/other/", "/albums/other/outer name 2/"):
+            assert self.get(path).status_code == 200
+
+        def found(searchtext: str) -> set[str]:
+            """Return the names of the folders a search finds."""
+            directories, _ = get_search_results(create_search_regex_pattern(searchtext), 0, (), ())
+            return {os.path.basename(path.rstrip("/")) for path in directories.values_list("fqpndirectory", flat=True)}
+
+        assert found("outer name") == {"outer_name", "outer name 2"}
+        assert found("inner") == {"inner"}
+        assert found(os.path.basename(os.path.dirname(self.albums_dir))) == set()
+        assert found("outer_name/") == set()
+
     def test_search_no_match_returns_200(self):
         """A search with no hits still renders (empty results, not an error)."""
         response = self.get("/search/?searchtext=zzz_no_such_file")
@@ -424,6 +485,191 @@ class TestSearchView(ViewSmokeTestBase):
                 page = self.get(f"/search/?searchtext=order&sort={sort}").content.decode().lower()
                 shown = re.findall(r'alt="order_(\w+)(\.txt)?"', page)
                 assert shown == [(name, "") for name in expected] + [(name, ".txt") for name in expected]
+
+
+class TestPageTitles(ViewSmokeTestBase):
+    """Every page names itself once."""
+
+    def test_each_page_has_one_title(self) -> None:
+        """A full page has its title in the head; an HTMX answer, which has no head, carries its own."""
+        for path in ("/albums/", "/search/?searchtext=photo", "/favorites/", f"/view_item/{self.file_obj.unique_sha256}/"):
+            with self.subTest(path=path):
+                full_page = self.get(path).content.decode()
+                assert full_page.count("<title>") == 1
+                assert full_page.index("<title>") < full_page.index("</head>")
+                assert self.get(path, HTTP_HX_REQUEST="true").content.decode().count("<title>") == 1
+
+
+class TestPageWeight(ViewSmokeTestBase):
+    """Pages leave out text that the browser has cached or does not use."""
+
+    def test_no_inline_styles_or_comments(self) -> None:
+        """Styles come from stylesheets, and template comments stay in the template."""
+        for path in ("/albums/", "/search/?searchtext=photo", "/favorites/", f"/view_item/{self.file_obj.unique_sha256}/", "/if/"):
+            with self.subTest(path=path):
+                page = self.get(path).content.decode()
+                assert 'id="sidebar"' in page
+                assert "/resources/css/quickbbs-sidebar.css" in page
+                assert "<style" not in page
+                assert "<!--" not in page
+
+
+class TestGalleryUpButton(ViewSmokeTestBase):
+    """The gallery's "Go Up" button is an ordinary link that HTMX also follows."""
+
+    def test_link_and_htmx_request_share_one_address(self) -> None:
+        """The address opens the parent folder in full, or as a partial for HTMX."""
+        os.makedirs(os.path.join(self.albums_dir, "child"))
+        self.add_directory("child")
+        button = re.search(r'<a [^>]*title="Go Up"[^>]*>', self.get("/albums/child/").content.decode())
+        assert button is not None
+        link = re.search(r' href="([^"]*)"', button.group(0))
+        request = re.search(r' hx-get="([^"]*)"', button.group(0))
+        assert link is not None and request is not None
+        assert link.group(1) == request.group(1)
+        address = unescape(link.group(1))
+        assert urlsplit(address).path == "/albums"
+        assert "</head>" in self.get(address, follow=True).content.decode()
+        assert "</head>" not in self.get(address, follow=True, HTTP_HX_REQUEST="true").content.decode()
+
+
+class TestSpecialCharactersInFolderNames(ViewSmokeTestBase):
+    """A folder whose name has URL characters opens, and every link back to it works."""
+
+    FOLDER = "a#1 what? 50%cake %20 & b"
+
+    def setUp(self) -> None:
+        """Create the folder with a subfolder and one file."""
+        super().setUp()
+        folder = os.path.join(self.albums_dir, self.FOLDER)
+        os.makedirs(os.path.join(folder, "child"))
+        with open(os.path.join(folder, "inside.txt"), "w", encoding="utf-8") as text_file:
+            text_file.write("inside")
+        self.address = f"/albums/{quote(self.FOLDER)}"
+
+    def assert_opens_folder(self, address: str) -> None:
+        """Fail unless the address opens the folder that holds inside.txt."""
+        response = self.get(address)
+        assert response.status_code == 200, address
+        assert "inside" in response.content.decode().lower(), address
+
+    def go_up_address(self, page_address: str) -> str:
+        """Return the address of a page's "Go Up" button."""
+        page = self.get(page_address).content.decode()
+        button = re.search(r'<a [^>]*title="Go Up"[^>]*>', page)
+        assert button is not None
+        link = re.search(r' href="([^"]*)"', button.group(0))
+        assert link is not None
+        return unescape(link.group(1))
+
+    def test_links_reach_the_folder(self) -> None:
+        """The folder's own address, Go Up, the page dropdown and the Gallery menu all open it."""
+        self.assert_opens_folder(self.address)
+
+        page = self.get(self.address + "/").content.decode()
+        dropdown = re.search(r'<select name="page"\s+hx-get="([^"]*)"', page)
+        assert dropdown is not None
+        self.assert_opens_folder(unescape(dropdown.group(1)))
+
+        gallery = self.get("/gallery/")
+        assert gallery.status_code == 302
+        self.assert_opens_folder(gallery["Location"])
+
+        self.assert_opens_folder(self.go_up_address(self.address + "/child/"))
+        inside = FileIndex.objects.get(name__iexact="inside.txt")
+        self.assert_opens_folder(self.go_up_address(f"/view_item/{inside.unique_sha256}/"))
+
+
+class TestGalleryPageBounds(ViewSmokeTestBase):
+    """The gallery shows the nearest page when the requested one does not exist."""
+
+    def test_out_of_range_page_shows_nearest_page(self) -> None:
+        """Page numbers past the end or below 1 still list the folder's files."""
+        for page_number in ("9999", "0", "-3", "abc"):
+            with self.subTest(page_number=page_number):
+                page = self.get(f"/albums/?page={page_number}").content.decode()
+                assert 'alt="photo' in page.lower()
+                assert re.search(r'<option value="1" selected>', page)
+
+
+class TestSearchPageControls(ViewSmokeTestBase):
+    """The search page's sidebar and cards keep the search text and the user's favorites."""
+
+    SEARCH_TEXT = "a & b #1 + 50%"
+
+    def setUp(self) -> None:
+        """Add enough matching files for two pages, and three link files to one folder."""
+        super().setUp()
+        folder = os.path.join(self.albums_dir, "target")
+        os.makedirs(folder)
+        target = self.add_directory("target")
+        for number in range(settings.SEARCH_ITEMS_PER_PAGE + 1):
+            with open(os.path.join(self.albums_dir, f"{self.SEARCH_TEXT} {number:02}.txt"), "w", encoding="utf-8") as text_file:
+                text_file.write(str(number))
+        for number in range(3):
+            with open(os.path.join(self.albums_dir, f"shortcut{number}.txt"), "w", encoding="utf-8") as text_file:
+                text_file.write(f"shortcut {number}")
+        self.dir_obj.invalidate_cache()
+        self.dir_obj.refresh_from_db()
+        update_database_from_disk(self.dir_obj)
+        FileIndex.objects.filter(name__istartswith="shortcut").update(filetype=".alias", virtual_directory=target)
+
+    def search(self, query: str) -> str:
+        """Return the search page for a query string."""
+        return self.get(f"/search/?{query}").content.decode()
+
+    def test_page_links_keep_the_whole_search_text(self) -> None:
+        """Characters with a meaning in a URL reach the next page unchanged."""
+        page = self.search(urlencode({"searchtext": self.SEARCH_TEXT}))
+        sidebar = page[page.index('id="sidebar"') :]
+        links = [unescape(link) for link in re.findall(r'hx-get="([^"]*searchtext[^"]*)"', sidebar)]
+        assert len(links) == 5, "first, next and last page buttons, and the page and sort dropdowns"
+        for link in links:
+            with self.subTest(link=link):
+                assert parse_qs(urlsplit(link).query)["searchtext"] == [self.SEARCH_TEXT]
+
+    def test_up_button_is_disabled(self) -> None:
+        """The button leads nowhere, whatever address the request names."""
+        page = self.search("searchtext=photo&originator=javascript:alert(1)")
+        button = re.search(r'<a [^>]*title="Go Up"[^>]*>', page)
+        assert button is not None
+        assert "is-disabled" in button.group(0)
+        assert "href" not in button.group(0) and "hx-get" not in button.group(0)
+        assert "javascript:" not in page
+
+    def test_favorites_have_a_filled_star(self) -> None:
+        """Favorited files and folders are marked, and stay in name order."""
+        directory = DirectoryIndex.objects.get(fqpndirectory__iendswith="/target/")
+        favorite = FileIndex.objects.get(name__iexact="shortcut2.txt")
+        Favorite.toggle(self.user, dir_sha256=str(directory.dir_fqpn_sha256))
+        Favorite.toggle(self.user, file_sha256=str(favorite.unique_sha256))
+        assert self.search("searchtext=target").count(" is-favorited") == 1
+        page = self.search("searchtext=shortcut")
+        assert page.count(" is-favorited") == 1
+        assert re.findall(r'alt="shortcut(\d)', page.lower()) == ["0", "1", "2"]
+
+    def test_equal_names_and_dates_keep_one_order(self) -> None:
+        """Files that tie on name and date appear once each across the pages, in pk order."""
+        matches = FileIndex.objects.filter(name__istartswith="a & b")
+        matches.update(name="Same.Txt", name_sort="same.txt", lastmod=1.0)
+        pks = sorted(matches.model.objects.filter(name="Same.Txt").values_list("pk", flat=True))
+        # Rewriting the first rows moves them to the end of the table.
+        FileIndex.objects.filter(pk__in=pks[:5]).update(size=1)
+        expected = [FileIndex.objects.get(pk=pk).unique_sha256 for pk in pks]
+        for sort_order in SORT_MATRIX:
+            with self.subTest(sort_order=sort_order):
+                shown: list[str] = []
+                for page_number in (1, 2):
+                    page = _get_paginated_search_results("same", sort_order, page_number, settings.SEARCH_ITEMS_PER_PAGE)
+                    shown.extend(page[1])
+                assert shown == expected
+
+    def test_link_files_do_not_add_queries(self) -> None:
+        """The folders of all link files are read with the files."""
+        with CaptureQueriesContext(connection) as queries:
+            page = self.search("searchtext=shortcut")
+        assert page.count('href="/albums/target') >= 3
+        assert not [query for query in queries if re.search(r'WHERE "quickbbs_directoryindex"."id" = \d+', query["sql"])]
 
 
 class TestSearchResultLimit(ViewSmokeTestBase):
@@ -535,8 +781,7 @@ class TestAnonymousAccessIsGated(ViewSmokeTestBase):
 
     # Every view decorated with @require_login_if_configured, by URL.
     # frontend/views.py: view_gallery, search_viewresults, htmx_view_item,
-    # download_file; thumbnails/views.py: thumbnail_file, thumbnail_dir;
-    # frontend/report_views.py: duplicate_files_report.
+    # download_file; thumbnails/views.py: thumbnail_file, thumbnail_dir.
     def _gated_urls(self) -> dict[str, str]:
         """Return {label: url} for every login-gated endpoint.
 
@@ -550,7 +795,6 @@ class TestAnonymousAccessIsGated(ViewSmokeTestBase):
             "download": f"/download_file/?usha={self.file_obj.unique_sha256}",
             "thumbnail_file": f"/thumbnail_file/{self.file_obj.file_sha256}",
             "thumbnail_dir": f"/thumbnail_directory/{self.dir_obj.dir_fqpn_sha256}",
-            "duplicate_report": "/reports/duplicate_files.html",
         }
 
     def test_anonymous_requests_redirect_to_login(self):

@@ -22,6 +22,7 @@
               hx-swap="outerHTML"
               hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
           <input type="hidden" name="turn_count" value="{{ turn_count }}">
+          <input type="hidden" name="turn_token" value="{{ turn_token }}">
           <input type="hidden" name="group" value="{{ action.group }}">
           <input type="hidden" name="label" value="{{ action.label }}">
           <button type="submit" class="button is-small if-panel-story-action"{% if done %} disabled{% endif %}>{{ action.label }}</button>

@@ -1,18 +1,18 @@
 {% load i18n %}
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="shortcut icon" type="image/png" href="{{ site_header_image_settings.0 }}">
 
-    <script src="/resources/javascript/quickbbs-theme.js?v=3"></script>
+    <script src="/resources/javascript/quickbbs-theme.js"></script>
     <link rel="stylesheet" href="/resources/css/bulma.min.css">
     <link rel="stylesheet" href="/resources/css/all.min.css">
-    <link rel="stylesheet" href="/resources/css/quickbbs-optimized.css?v=4">
-    <link rel="stylesheet" href="/resources/css/quickbbs-navbar.css?v=4">
-    <link rel="stylesheet" href="/resources/css/quickbbs-auth.css?v=2">
+    <link rel="stylesheet" href="/resources/css/quickbbs-optimized.css">
+    <link rel="stylesheet" href="/resources/css/quickbbs-navbar.css">
+    <link rel="stylesheet" href="/resources/css/quickbbs-auth.css">
 
     <title>{% block head_title %}{{ site_name }}{% endblock head_title %}</title>
     {% block extra_head %}{% endblock extra_head %}
@@ -52,7 +52,7 @@
 
                     {% if messages %}
                         {% for message in messages %}
-                            <div class="notification {% if message.tags %}is-{{ message.tags }}{% endif %}">
+                            <div class="notification {% if message.level_tag == 'error' %}is-danger{% elif message.level_tag %}is-{{ message.level_tag }}{% endif %}">
                                 {{ message }}
                             </div>
                         {% endfor %}

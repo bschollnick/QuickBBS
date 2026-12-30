@@ -21,6 +21,7 @@ game's side panel). The shared engine-state helpers they import stay here.
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -64,7 +65,6 @@ from interactive_fiction.engine_services import (
     binding_sandbox_for,
     game_panel_context,
     play_layout_for,
-    plugin_denied_html,
 )
 from interactive_fiction.game_saves_database import GameSavesDatabase
 from interactive_fiction.images import DjangoMediaResolver
@@ -75,7 +75,11 @@ from interactive_fiction.models import (
     SaveState,
     Story,
 )
-from interactive_fiction.story_access import get_accessible_story
+from interactive_fiction.story_access import (
+    get_playable_story,
+    is_htmx,
+    story_message_response,
+)
 from quickbbs.common import require_login_if_configured
 from quickbbs.request_types import signed_in_user
 from user_preferences.models import UserPreferences
@@ -188,7 +192,7 @@ def character_creation(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     previous_answers = request.session.get(_NEW_GAME_ANSWERS_SESSION_KEY, {}).get(story.slug)
@@ -215,7 +219,7 @@ def character_creation_submit(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
@@ -246,73 +250,64 @@ def character_creation_submit(request: WSGIRequest, slug: str) -> HttpResponse:
 
 
 def _stale_turn_response(request: WSGIRequest, story: Story) -> HttpResponse:
-    """Render the concurrent-tab guard's 409 partial.
-
-    What a tab sees when `_play_turn()` refuses its submission because
-    the row has moved on under it.
-
-    Args:
-        request: The incoming request.
-        story: The story the stale submission targeted.
-
-    Returns:
-        The rendered play_stale.jinja partial, status 409.
-    """
-    return HttpResponse(
-        render_to_string("interactive_fiction/play_stale.jinja", {"story": story, "user": request.user}, request=request, using="Jinja2"),
-        status=409,
-    )
+    """Return the concurrent-tab guard's 409: the game moved on under the tab that submitted."""
+    return story_message_response(request, story, "interactive_fiction/play_stale.jinja", status=409)
 
 
-def _unreadable_save_response(request: WSGIRequest, story: Story, error: session_state.SaveFormatError) -> HttpResponse:
-    """Render the refusal partial for a save this server cannot read.
-
-    Refusing to load is the intended outcome, so it reaches the player as
-    a message rather than a 500.
+def _unreadable_save_response(
+    request: WSGIRequest, story: Story, error: session_state.SaveFormatError, *, is_current_game: bool = False
+) -> HttpResponse:
+    """Return the 409 refusal of a save this server cannot read.
 
     Args:
         request: The incoming request.
         story: The story whose save was refused.
         error: The refusal, whose message names the two versions.
+        is_current_game: The save is the game in progress, so the message
+            offers a restart; otherwise it is a save slot.
 
     Returns:
-        The rendered play_unreadable_save.jinja partial, status 409.
+        The rendered message.
     """
-    return HttpResponse(
-        render_to_string(
-            "interactive_fiction/play_unreadable_save.jinja",
-            {"story": story, "user": request.user, "reason": str(error)},
-            request=request,
-            using="Jinja2",
-        ),
-        status=409,
+    return story_message_response(
+        request, story, "interactive_fiction/play_unreadable_save.jinja", status=409, reason=str(error), is_current_game=is_current_game
     )
 
 
 def _story_error_response(request: WSGIRequest, story: Story, error: StoryRuntimeError) -> HttpResponse:
-    """Render the partial for a turn the story stopped with an Ink runtime error.
+    """Return the message for a turn the story stopped with an Ink runtime error.
 
     Status 200 for an htmx request, which swaps only a 2xx response into
-    the page; 500 for a full page load.
-
-    Args:
-        request: The incoming request.
-        story: The story that stopped.
-        error: The engine's error, whose message names where and why.
-
-    Returns:
-        The rendered play_story_error.jinja partial.
+    the page; 500 for a full page load. The message replaces the story
+    whatever element sent the request.
     """
     logger.error("interactive_fiction.views: story %r stopped with a runtime error: %s", story, error)
-    return HttpResponse(
-        render_to_string(
-            "interactive_fiction/play_story_error.jinja",
-            {"story": story, "user": request.user, "reason": str(error)},
-            request=request,
-            using="Jinja2",
-        ),
-        status=200 if request.headers.get("HX-Request") == "true" else 500,
-    )
+    status = 200 if is_htmx(request) else 500
+    response = story_message_response(request, story, "interactive_fiction/play_story_error.jinja", status=status, reason=str(error))
+    if is_htmx(request):
+        # A panel command's form targets itself with `hx-swap="none"`.
+        response["HX-Retarget"] = "#if-play-content"
+        response["HX-Reswap"] = "outerHTML"
+    return response
+
+
+def turn_token(saved: dict[str, Any]) -> str:
+    """Return a token for the turns that led to a saved state, for the concurrent-tab guard.
+
+    An undo lowers the turn count, so two different turns can share one.
+    The token also covers the choices taken and the text shown.
+
+    Args:
+        saved: A game's saved state, as `CurrentGame.state` holds it.
+
+    Returns:
+        A short hexadecimal digest.
+    """
+    digest = hashlib.sha256()
+    for entry in saved.get("transcript", []):
+        for part in (entry.get("chosen_label"), entry.get("text")):
+            digest.update(f"{part}\0".encode())
+    return digest.hexdigest()[:16]
 
 
 @dataclass(slots=True)
@@ -358,13 +353,14 @@ def _play_turn[T](request: WSGIRequest, story: Story, step: Callable[[_Turn], T 
     """Run one guarded turn: lock the row, check the tab is current, rebuild, `step`, save.
 
     Shared by every view that changes the story from a tab (`play_submit`,
-    `panel_views.play_panel_command`). The POST's "turn_count" is the
-    concurrent-tab guard: a tab whose count no longer matches the row is
-    refused rather than applied on top of state it never saw. The whole
-    sequence is one transaction holding the row lock.
+    `panel_views.play_panel_command`). The POST's "turn_count" and
+    "turn_token" are the concurrent-tab guard: a tab whose values no longer
+    match the row is refused rather than applied on top of state it never
+    saw. The whole sequence is one transaction holding the row lock.
 
     Args:
-        request: The incoming POST, carrying "turn_count".
+        request: The incoming POST, carrying "turn_count" and, from the
+            play page, "turn_token" (`turn_token()`).
         story: The story being played.
         step: Changes `turn.state` (and `turn.transcript`, if it narrates),
             returning a value for the caller, or an `HttpResponse` to
@@ -387,7 +383,7 @@ def _play_turn[T](request: WSGIRequest, story: Story, step: Callable[[_Turn], T 
 
     with transaction.atomic():
         current_game = get_object_or_404(CurrentGame.objects.select_for_update(), user=signed_in_user(request), story=story)
-        if current_game.turn_count != submitted_turn_count:
+        if current_game.turn_count != submitted_turn_count or request.POST.get("turn_token") not in (None, turn_token(current_game.state)):
             return _stale_turn_response(request, story)
         previous_raw_state = current_game.state
         # A copy: the bindings mutate it as the turn plays, and the row's
@@ -396,7 +392,7 @@ def _play_turn[T](request: WSGIRequest, story: Story, step: Callable[[_Turn], T 
         try:
             state = _load_game_state(story, previous_raw_state, engine_state)
         except session_state.SaveFormatError as error:
-            return _unreadable_save_response(request, story, error)
+            return _unreadable_save_response(request, story, error, is_current_game=True)
 
         turn = _Turn(current_game, engine_state, state, previous_raw_state, previous_raw_state.get("transcript", []))
         try:
@@ -427,7 +423,7 @@ def _load_game_state(story: Story, saved: CurrentGame | SaveState | dict[str, An
         saved: The stored row (either model — both carry a `state`
             JSONField holding an InkRuntimeState.to_dict() result in the
             identical shape) or a raw state dict directly (play_undo()
-            passes CurrentGame.state["previous_state"] this way).
+            passes `session_state.undo_target()`'s answer this way).
         engine_state: The session's own mutable `engine_state` dict,
             typically read straight out of the same `saved` dict/row this
             call is rebuilding from — passed straight through to
@@ -470,8 +466,8 @@ def _play_content_context(request: WSGIRequest, story: Story, state: InkRuntimeS
 
     Returns:
         `session_state.turn_context()`'s own keys plus this
-        application's "story", "user", "has_quicksave" and
-        "has_game_panel", and the game's own panel keys when its layout
+        application's "story", "user", "turn_token",
+        "has_quicksave" and "has_game_panel", and the game's own panel keys when its layout
         draws a panel. While that panel draws a compass, "choices" leaves
         out the story's movement choice. "sections" lays the turn out
         in story order, each media cell carrying a servable URL, or None
@@ -490,8 +486,9 @@ def _play_content_context(request: WSGIRequest, story: Story, state: InkRuntimeS
     # should offer Quickload.
     context["story"] = story
     context["user"] = request.user
+    context["turn_token"] = turn_token(saved)
     context["has_quicksave"] = has_quicksave(story.slug, saves_in=GameSavesDatabase(user=signed_in_user(request), story=story))
-    panel = _game_panel_context(story, saved, state)
+    panel = _game_panel_context(request, story, saved, state)
     context["has_game_panel"] = panel is not None
     if panel:
         context.update(panel)
@@ -499,23 +496,62 @@ def _play_content_context(request: WSGIRequest, story: Story, state: InkRuntimeS
     return context
 
 
-def _game_panel_context(story: Story, saved: dict[str, Any], state: InkRuntimeState) -> dict[str, Any] | None:
-    """Return the game's side-panel data, `{}` if it supplies none, or None when the story's layout draws no panel.
+def filled_game_panel(story: Story, engine_state: dict[str, Any], state: InkRuntimeState) -> dict[str, Any] | None:
+    """Return the game's side-panel data with every section filled for the turn, or None when it supplies none.
 
-    Action and followers sections come back listed for `state`, and map
-    sections with their images resolved.
+    Args:
+        story: The story being played.
+        engine_state: The session's plugin state.
+        state: The session's story state, at the turn being shown.
+
+    Returns:
+        `engine_services.game_panel_context()`'s answer with its action and
+        followers sections listed, its exits following the turn's choices,
+        and its map images resolved.
     """
-    if play_layout_for(story) not in LAYOUTS_WITH_PANEL:
-        return None
-    panel = game_panel_context(story, saved.get("engine_state", {}), state.globals)
     media_resolver = DjangoMediaResolver(story)
+    panel = game_panel_context(story, engine_state, state.globals)
     panel = fill_action_sections(panel, state, media_resolver=media_resolver)
     panel = fill_followers_sections(panel, state, media_resolver=media_resolver)
     panel = fill_map_sections(panel, media_resolver=media_resolver)
     panel = fill_exit_conditions(panel, state)
     panel = fill_exit_labels(panel, state)
-    panel = fill_exit_choices(panel, state)
-    return panel or {}
+    return fill_exit_choices(panel, state)
+
+
+def show_panel_tab(panel: dict[str, Any], tab_id: str) -> None:
+    """Select one of a panel's own tabs, in place; an id the game does not offer changes nothing.
+
+    Args:
+        panel: The game's panel data. "panel_game_tab" is set to the tab the
+            game itself selected, for `_reader_tab()`.
+        tab_id: The tab to show. A panel with `panel_sections_by_tab` shows
+            that tab's sections; one without keeps the same sections.
+    """
+    panel["panel_game_tab"] = panel.get("panel_active_tab", "")
+    if not any(tab.get("id") == tab_id for tab in panel.get("panel_tabs") or []):
+        return
+    panel["panel_active_tab"] = tab_id
+    by_tab = panel.get("panel_sections_by_tab") or {}
+    if tab_id in by_tab:
+        panel["panel_sections"] = by_tab[tab_id]
+
+
+def _reader_tab(request: WSGIRequest, panel: dict[str, Any]) -> str:
+    """Return the tab the reader had open, or the game's own when the game has selected another since."""
+    game_tab = str(panel.get("panel_active_tab", ""))
+    return request.POST.get("panel_tab", game_tab) if request.POST.get("panel_game_tab") == game_tab else game_tab
+
+
+def _game_panel_context(request: WSGIRequest, story: Story, saved: dict[str, Any], state: InkRuntimeState) -> dict[str, Any] | None:
+    """Return `filled_game_panel()` on the reader's tab, `{}` if the game supplies none, or None when the story's layout draws no panel."""
+    if play_layout_for(story) not in LAYOUTS_WITH_PANEL:
+        return None
+    panel = filled_game_panel(story, saved.get("engine_state", {}), state)
+    if panel is None:
+        return {}
+    show_panel_tab(panel, _reader_tab(request, panel))
+    return panel
 
 
 def _render_play_content(
@@ -580,12 +616,9 @@ def _append_transcript_entry(
 def _story_play_statuses(user: _AnyUser, stories: list[Story]) -> dict[int, str]:
     """Classify each story's play state for the given user.
 
-    Reads straight from CurrentGame.state's JSON rather than reconstructing
-    a full InkRuntimeState per story (which would mean loading every
-    story's compiled_json + running from_dict() just to check whether it's
-    over) — "done" alone is not enough to call a game finished (mirrors
-    _play_content_context's own done-and-not-current_choices rule), so both
-    keys are read directly out of the stored dict.
+    Asks the database for the two keys that decide it, so no saved state is
+    transferred. "done" alone does not mean finished: a game with choices
+    still pending is in progress, as in `_play_content_context()`.
 
     Args:
         user: The requesting user.
@@ -599,11 +632,10 @@ def _story_play_statuses(user: _AnyUser, stories: list[Story]) -> dict[int, str]
     if not user.is_authenticated:
         return {story.pk: "not_started" for story in stories}
 
-    games = CurrentGame.objects.filter(user=user, story_id__in=[story.pk for story in stories]).only("story_id", "state")
     statuses = {story.pk: "not_started" for story in stories}
-    for game in games:
-        finished = bool(game.state.get("done")) and not game.state.get("current_choices")
-        statuses[game.story_id] = "finished" if finished else "in_progress"
+    games = CurrentGame.objects.filter(user=user, story_id__in=list(statuses))
+    for story_id, done, current_choices in games.values_list("story_id", "state__done", "state__current_choices"):
+        statuses[story_id] = "finished" if done and not current_choices else "in_progress"
     return statuses
 
 
@@ -715,28 +747,15 @@ def play(request: WSGIRequest, slug: str) -> HttpResponse:
     Returns:
         The play page, a redirect to that game's own character-creation
         form (Story.game_new_game_fields non-empty and no CurrentGame
-        row exists for this player yet), or a 404-equivalent
-        access-denied response.
+        row exists for this player yet), or a refusal from
+        `get_playable_story()`.
 
     Raises:
         Http404: If no accessible Story matches slug (via get_object_or_404).
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
-
-    # A game that declares plugins is designed around them. Started
-    # untrusted it binds nothing and every EXTERNAL falls through to its
-    # Ink stub -- it would load and then quietly not work, which is worse
-    # than saying so.
-    if story.game_required_plugins and not story.is_engine_trusted:
-        return render(
-            request,
-            "interactive_fiction/play_plugins_denied.jinja",
-            {"story": story, "user": request.user, "plugin_denied_html": plugin_denied_html(story)},
-            using="Jinja2",
-            status=409,
-        )
 
     user = signed_in_user(request)
     current_game = CurrentGame.objects.filter(user=user, story=story).first()
@@ -751,7 +770,7 @@ def play(request: WSGIRequest, slug: str) -> HttpResponse:
         try:
             state = _load_game_state(story, current_game, current_game.state.get("engine_state", {}))
         except session_state.SaveFormatError as error:
-            return _unreadable_save_response(request, story, error)
+            return _unreadable_save_response(request, story, error, is_current_game=True)
         saved = current_game.state
 
     user_prefs, _created = UserPreferences.objects.get_or_create(user=user)
@@ -792,7 +811,7 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
     try:
@@ -818,8 +837,8 @@ def play_submit(request: WSGIRequest, slug: str) -> HttpResponse:
 def play_undo(request: WSGIRequest, slug: str) -> HttpResponse:
     """Undo the last choice, restoring CurrentGame to its previous turn.
 
-    One turn back — the restored row's own "previous_state" (whatever it
-    held before *that* turn) becomes the new undo target, so a second
+    One turn back (`session_state.undo_target()`); the restored save
+    carries the turn before it as the new undo target, so a second
     consecutive undo continues walking backward one turn at a time rather
     than jumping straight back to the start, down to
     `session_state.MAX_UNDO_TURNS` turns. A game with no previous_state (the very first turn) has nothing
@@ -837,14 +856,14 @@ def play_undo(request: WSGIRequest, slug: str) -> HttpResponse:
     Raises:
         Http404: If no accessible Story or CurrentGame exists.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
     with transaction.atomic():
         current_game = get_object_or_404(CurrentGame.objects.select_for_update(), user=signed_in_user(request), story=story)
-        previous_raw_state = current_game.state.get("previous_state")
-        if not previous_raw_state:
+        previous_raw_state = session_state.undo_target(current_game.state)
+        if previous_raw_state is None:
             return HttpResponse(status=400)
 
         # Deep-copied for the same reason as in `_play_turn()`: this dict
@@ -876,18 +895,21 @@ def play_restart(request: WSGIRequest, slug: str) -> HttpResponse:
         turn, or (Story.game_new_game_fields non-empty) an HTMX redirect
         to that game's own character-creation form instead — a restart
         is a genuine fresh start, so it re-asks the same questions
-        play()'s own first-visit branch would.
+        play()'s own first-visit branch would. A plain form POST gets a
+        redirect to the play page or to that form.
 
     Raises:
         Http404: If no accessible Story matches slug.
     """
-    story = get_accessible_story(request, slug)
+    story = get_playable_story(request, slug)
     if isinstance(story, HttpResponse):
         return story
 
     user = signed_in_user(request)
     if story.game_new_game_fields:
         CurrentGame.objects.filter(user=user, story=story).delete()
+        if not is_htmx(request):
+            return redirect("if_character_creation", slug=story.slug)
         response = HttpResponse(status=204)
         response["HX-Redirect"] = reverse("if_character_creation", args=[story.slug])
         return response
@@ -896,6 +918,8 @@ def play_restart(request: WSGIRequest, slug: str) -> HttpResponse:
         state, saved = _start_new_game(user, story)
     except StoryRuntimeError as error:
         return _story_error_response(request, story, error)
+    if not is_htmx(request):
+        return redirect("if_play", slug=story.slug)
     return HttpResponse(_render_play_content(request, story, state, saved))
 
 

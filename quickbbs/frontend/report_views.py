@@ -6,11 +6,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from django.contrib.auth.decorators import login_required
 from django.db.models import Count
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
+from django.views.decorators.cache import never_cache
 
-from quickbbs.common import require_login_if_configured
 from quickbbs.fileindex import FileIndex
 
 
@@ -85,20 +86,25 @@ def _get_duplicate_sha_data() -> dict:
     }
 
 
-@require_login_if_configured
+@never_cache
+@login_required
 def duplicate_files_report(request: HttpRequest) -> HttpResponse:
     """
     Display a report of duplicate file SHA256 hashes with count > 5.
 
     Shows all file_sha256 values appearing more than 5 times in FileIndex,
-    sorted by count descending, with the file locations for each.
+    sorted by count descending, with the file locations for each. Those are
+    full server paths, so only administrators (is_staff) may see the report.
 
     Args:
         request: HttpRequest object
 
     Returns:
-        HttpResponse with rendered report
+        HttpResponse with rendered report, or 403 for any other user
     """
+    if not request.user.is_staff:
+        return HttpResponse(status=403)
+
     data = _get_duplicate_sha_data()
 
     context = {

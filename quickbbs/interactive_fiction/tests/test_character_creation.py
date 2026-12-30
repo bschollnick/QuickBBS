@@ -278,7 +278,7 @@ class PlayRestartWithCharacterCreationTests(TestCase):
         """Restarting a story with creation fields deletes the existing
         CurrentGame row and hands off to the creation form via
         HX-Redirect, rather than silently reusing the previous answers."""
-        response = self.client.post(f"/if/{self.story.slug}/restart/", secure=True)
+        response = self.client.post(f"/if/{self.story.slug}/restart/", secure=True, headers={"HX-Request": "true"})
         self.assertEqual(response.status_code, 204)
         self.assertEqual(response["HX-Redirect"], f"/if/{self.story.slug}/new-game/")
         self.assertFalse(CurrentGame.objects.filter(user=self.user, story=self.story).exists())

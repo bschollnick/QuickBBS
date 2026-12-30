@@ -4,8 +4,8 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-10  
-**Last Updated:** 2026-12-28  
-**Last Reviewed:** 2026-09-19
+**Last Updated:** 2026-12-29  
+**Last Reviewed:** 2026-12-28
 
 **See also:** [`filetypes_erd.md`](filetypes_erd.md) for the entity-relationship
 diagram; [`filetypes_exceptions.md`](filetypes_exceptions.md) for the exception
@@ -46,9 +46,9 @@ margin, against a table with a handful of rows that a human edits by hand.
   whole table in memory turns that into O(1) with no database involvement at all after
   the first load.
 - **Consequence: a write forces its own reload.** Nothing re-checks the database on its
-  own between requests, but that's a non-issue in practice — a save or delete on the
-  table fires a signal that forces the in-memory cache to reload immediately, so an
-  admin edit is picked up without a restart. The design leans on this rather than
+  own between requests. A save or delete on the table fires a signal that reloads the
+  in-memory cache of the process that made the write; other server processes keep their
+  copy until they restart or make a write themselves. The design leans on this rather than
   polling because edits to this table are a genuine rarity: a handful of rows, changed
   by hand, essentially never.
 
@@ -72,12 +72,12 @@ encountered.
 ## 3. High-Level Architecture
 
 ```
-quickbbs_settings.py                                  *_FILE_TYPES lists, FTYPES ids
+quickbbs_settings.py                                  *_FILE_TYPES lists, FTYPES ids, colors
         │
         │ read by
         ▼
 manage.py refresh_filetypes            Command.refresh_filetypes()   ← run by hand
-        │                     update_or_create() one row per extension
+        │                     one row per extension, in one transaction
         ▼
 ┌────────────────────────────────┐
 │  filetypes table (DB)          │
@@ -86,7 +86,7 @@ manage.py refresh_filetypes            Command.refresh_filetypes()   ← run by 
 │  icon filename, thumbnail bytes │
 └────────────┬────────────────────┘
              │ loaded once per worker, via
-             │   apps.py (WSGI) or middleware.py (ASGI)
+             │   middleware.py, on the first request
              ▼
 ┌────────────────────────────────┐
 │  _filetypes_dict (module-level)│  ← get_ftype_dict() / return_filetype() / etc.
@@ -94,7 +94,8 @@ manage.py refresh_filetypes            Command.refresh_filetypes()   ← run by 
 └────────────┬────────────────────┘
              ▲
              │ forced reload on
-   post_save / post_delete signals (any row write: admin.py, refresh_filetypes, scripts)
+   post_save / post_delete signals (a row saved or deleted: admin.py, scripts)
+   the end of refresh_filetypes
 ```
 
 ---
@@ -117,13 +118,13 @@ The single ORM model, keyed by `fileext`.
 |---|---|---|
 | `fileext` | `CharField(PK, max_length=10)` | Lowercase, dot-prefixed |
 | `generic` | `BooleanField` | `True` = serve a stock icon; `False` = generate/serve a real thumbnail |
-| `icon_filename` | `CharField` | Bare filename of the fallback icon. Retained but currently unreferenced: `settings.IMAGES_PATH`, the path constant it was joined with, has no remaining consumer now that `return_any_icon_filename()` is gone — icons are served from the `thumbnail` blob column via `send_thumbnail()`, not from a path on disk |
+| `icon_filename` | `CharField` | Bare filename of the stock icon. `send_thumbnail()` sends it as the response's filename and derives the content type from it; the image itself comes from the `thumbnail` column. Empty for images and PDFs |
 | `color` | `CharField(max_length=7)` | Hex RGB (no `#`), the gallery cell background in light mode |
 | `dark_bg_color` | `CharField(max_length=7)` | Hex RGB (no `#`), the gallery cell background in dark mode |
 | `filetype` | `IntegerField` | Numeric category from `settings.FTYPES` — legacy display grouping, not the runtime capability check (Section 1.1) |
 | `mimetype` | `CharField` | Standard MIME type string |
 | `is_image` / `is_archive` / `is_pdf` / `is_movie` / `is_audio` / `is_dir` / `is_text` / `is_html` / `is_markdown` / `is_link` | `BooleanField` | Per-capability flags — the authoritative type discriminators at runtime (Section 1.1) |
-| `thumbnail` | `BinaryField` | Raw bytes of the fallback icon image, stored in the row |
+| `thumbnail` | `BinaryField` | Raw bytes of the stock icon image, stored in the row. Empty for images and PDFs |
 
 **Composite indexes (`Meta`):**
 
@@ -146,7 +147,7 @@ recognizes, no matter how it arrived — with or without a leading dot, mixed ca
 missing entirely.
 
 **What is its purpose?** Normalizes an extension string to lowercase, dot-prefixed form;
-`""`, `None`, and `"unknown"` all normalize to `".none"`.
+`""` and `"unknown"` normalize to `".none"`.
 
 ---
 
@@ -188,7 +189,9 @@ raises `KeyError` if the extension is not registered.
 every file of that type that doesn't get its own generated thumbnail.
 
 **What is its purpose?** Wraps `self.thumbnail` in a fresh `BytesIO` and hands it to
-`frontend.serve_up.send_file_response`. The `BytesIO` is rebuilt on every call rather
+`frontend.serve_up.send_file_response`, with the content type of the icon file. Images
+and PDFs store no icon, so when one of their files has no thumbnail, the `.none` icon is
+sent. The `BytesIO` is rebuilt on every call rather
 than cached, because Django closes the stream after sending the response — a cached,
 already-closed stream would fail on the second request.
 
@@ -209,7 +212,7 @@ populate — that every capability lookup reads from instead of querying the dat
 **What does this do?** Holds the whole file-type registry in memory so nothing in the
 gallery ever waits on a database round trip just to ask what a file extension means.
 
-**What is its purpose?** Loads the entire table with `filetypes.objects.all().in_bulk()`
+**What is its purpose?** Loads the entire table with `filetypes.objects.in_bulk()`
 (keyed by the primary key, `fileext`) on first call, and returns the same dict on every
 call after that.
 
@@ -224,32 +227,19 @@ and it never queries the database a second time on its own.
 after the table changes on disk.
 
 **What is its purpose?** Reloads whenever the cache is falsy — either `None` (cold
-start) or `{}` (the empty-DB startup state, see below) — or when `force=True`. The
-reset of `_filetypes_dict` to `None` happens unconditionally once the decision to
-reload is made, then `get_ftype_dict()` repopulates it. This is the only way the
-in-memory copy is ever refreshed (Section 1.2).
+start) or `{}` (loaded before the table was seeded) — or when `force=True`. This is the
+only way a loaded copy is refreshed (Section 1.2).
 
-Guarding on `not _filetypes_dict` rather than `_filetypes_dict is None` matters: the
-empty-DB startup path (`AppConfig.ready()` running against a test DB with no rows yet)
-caches `{}`, which is falsy but not `None`. A prior version of this guard checked only
-`FILETYPE_DATA` truthiness while resetting the cache only inside `if force:` — so a
-non-forced call against a cached `{}` would print its "loading" message but return the
-same empty dict unchanged, silently no-oping the reload. Fixed by making the reset
-unconditional.
+The guard is `not _filetypes_dict`, which also covers an empty dict: a lookup made
+before the table was seeded caches `{}`, and the next call reloads it.
 
-A failed reload is not recoverable and is not swallowed. `SynchronousOnlyOperation` and
-`DatabaseError` (or any other exception from `get_ftype_dict()`) both propagate
-unhandled out of `load_filetypes()`, leaving `_filetypes_dict` as `None`. This is a
-deliberate reversal of an earlier draft that caught `DatabaseError` and printed a hint
-to run `refresh_filetypes` while returning the (possibly stale or empty) existing
-cache — see `filetypes_exceptions.md` for the reasoning. In this codebase a failed
-filetypes reload is not a recoverable, expected-to-occur incident; it indicates the
-table itself needs attention, and any caller — worker startup, request middleware, or
-the `post_save`/`post_delete` signal handler — should fail loudly rather than continue
-running the scan or directory-aggregate paths against stale or invalid data.
+The new copy is assigned only after the query finishes, so other threads keep reading
+the previous copy during a reload.
 
-The `FILETYPE_DATA` global that used to shadow `_filetypes_dict` under a second name
-has been removed; `_filetypes_dict` is the only cache now.
+A failed reload sets `_filetypes_dict` to `None` and the exception propagates to the
+caller: the request middleware, the `post_save`/`post_delete` signal handler or
+`refresh_filetypes`. See
+[`filetypes_exceptions.md`](filetypes_exceptions.md#reload-failures-propagate).
 
 ---
 
@@ -276,8 +266,8 @@ to `load_filetypes(force=True)`, and otherwise touches nothing at Django startup
   ORM calls are illegal. Loading is left entirely to `FiletypeLoaderMiddleware` (first
   request) or `get_ftype_dict()`'s own self-loading on first use (non-request contexts,
   such as management commands or the task runner).
-- **Auto-reload signals.** Any save or delete of a `filetypes` row — whether made
-  through the admin, a script, or `refresh_filetypes` — runs `load_filetypes(force=True)`
+- **Auto-reload signals.** Any save or delete of a `filetypes` row, through the admin or
+  a script, runs `load_filetypes(force=True)`
   in whichever process performed the write, refreshing that process's in-memory dict
   immediately (Section 1.2's cache-invalidation consequence). The signal fires per write, in the
   process that made it; it does not reach into other already-running worker processes,
@@ -299,6 +289,11 @@ break.
 |---|---|---|
 | `__call__` | WSGI (sync) | Calls `load_filetypes()` on the first request, then sets `_loaded = True` |
 | `__acall__` | ASGI (async) | Same, wrapped in `sync_to_async` |
+
+The class sets `sync_capable` and `async_capable`, and under ASGI marks each instance as a
+coroutine function. Django calls `__call__` in both modes; under ASGI it returns the
+`__acall__` coroutine. A middleware without these markers is run by Django in a thread
+that is held for the whole request.
 
 After the first request in either mode, the middleware is a pure pass-through.
 
@@ -328,28 +323,38 @@ into the running registry with a single command, instead of hand-writing databas
 **What is its purpose?** `python manage.py refresh_filetypes` — seeds or updates the
 table from the extension lists in `quickbbs_settings.py`.
 
-For each list (movie, audio, archive, HTML, graphic, text, markdown, link) it builds one
-`update_or_create()` entry per extension, resolving the MIME type with
-`mimetypes.guess_type` and reading the fallback icon's bytes from `settings.ICONS_PATH`
-into the `thumbnail` field. A handful of extensions are added as individually written
-entries rather than from a list — `.link`, `.pdf`, `.epub`, `.dir` (the synthetic type
+For each list (movie, audio, archive, HTML, graphic, text, markdown, link, PDF, book) it
+builds one entry per extension, resolving the MIME type with `mimetypes.guess_type` and
+reading the stock icon's bytes from `settings.ICONS_PATH` into the `thumbnail` field. A handful of extensions are added as individually written
+entries rather than from a list — `.link`, `.inkj`, `.ink`, `.dir` (the synthetic type
 representing a gallery subdirectory), and `.none` (the fallback for unknown or missing
 extensions).
 
-`update_or_create` means the command is safe to re-run at any time; existing rows are
-updated in place rather than duplicated. Each row it writes calls `Model.save()` (or
-`Model.objects.create()`) under the hood, which fires the same `post_save` signal an
-admin edit would (Section 4.3) — so the process running the command reloads its own in-memory
-copy as it goes. What the command does not do is reach the in-memory copy held by an
-already-running server worker process; those workers only pick up the change through
-their own next write-triggered reload or a restart.
+Every `is_*` flag an entry does not name is set to `False`, so an extension moved to
+another list loses the flags of its former one. Any other field an entry does not name
+is left as it is, and rows for extensions in no list are not touched. A value the entry
+does name, such as a color, replaces one edited in the admin.
+
+Colors come from two settings. `FILETYPE_COLORS` holds a (light mode, dark mode) pair for
+each category, and `FILETYPE_COLOR_OVERRIDES` a pair for a single extension, used in place
+of its category's. The command raises `CommandError` before the first write when a pair is
+missing or malformed, or when an override names an extension that has no entry.
+
+All rows are written by one `bulk_create(update_conflicts=True)` in one transaction, so
+the command is safe to re-run and a failure changes no row. `bulk_create` sends no
+`post_save` signal; the command calls `load_filetypes(force=True)` once at the end, which
+reloads its own process. Server processes that are already running keep their copy until
+they restart.
+
+The `--refresh-filetypes` option is accepted, and the command does the same with or
+without it.
 
 **Run this after:** adding a new extension to any `*_FILE_TYPES` list, or changing an
 icon file's bytes on disk. Neither takes effect until this command runs.
 
 > `.markdown` appears in both `TEXT_FILE_TYPES` and `MARKDOWN_FILE_TYPES`; the markdown
-> loop runs after the text loop, so `update_or_create` leaves that extension with
-> `is_markdown=True`, `is_text=False` — the markdown entry wins.
+> loop runs after the text loop, so its entry wins and the extension has
+> `is_markdown=True`, `is_text=False`. The same applies to `.md`.
 
 ---
 
@@ -365,33 +370,32 @@ grouping (Section 4.1), not for runtime capability checks:
 |---|---|---|
 | `unknown` | 0 | Fallback (`.none`) |
 | `dir` | 1 | Synthetic directory entries |
-| `pdf` | 2 | |
+| `pdf` | 2 | Unused by any current entry — PDF rows carry `image` (4) instead |
 | `archive` | 3 | ZIP, RAR, CBZ, CBR |
-| `image` | 4 | Also assigned to text and markdown entries |
+| `image` | 4 | Also assigned to text, markdown and PDF entries |
 | `movie` | 5 | |
-| `text` | 6 | Unused by any current entry — text rows carry `image` (4) instead |
+| `text` | 6 | `.ink` only — rows from `TEXT_FILE_TYPES` carry `image` (4) instead |
 | `html` | 7 | |
 | `epub` | 8 | |
 | `flash` | 9 | Legacy; no extensions mapped |
 | `audio` | 10 | |
 | `markdown` | 11 | Unused by any current entry — markdown rows carry `image` (4) instead |
-| `link` | 12 | Assigned to the `.link`/`.alias` entries |
+| `link` | 12 | Assigned to the `.link`/`.alias`/`.lnk` entries |
+| `interactive_fiction` | 13 | `.inkj`, compiled Ink stories |
 
 **To add a new extension:**
 
 1. Add the extension string to the appropriate `*_FILE_TYPES` list in
    `quickbbs_settings.py`.
 2. Run `python manage.py refresh_filetypes`.
-3. The row is inserted or updated, and the process running the command reloads its own
-   in-memory copy as it writes (Section 4.6); other already-running server workers see the
-   change only on their own next write-triggered reload or a full restart.
+3. Restart the server. The command reloads only its own in-memory copy (Section 4.6).
 
 ---
 
 ## 6. ASGI / WSGI Compatibility
 
 The table always loads through a synchronous ORM call
-(`filetypes.objects.all().in_bulk()`), which is safe under WSGI but illegal inside an
+(`filetypes.objects.in_bulk()`), which is safe under WSGI but illegal inside an
 ASGI event loop. Two paths reach it depending on server mode:
 
 | Server mode | Load triggered by | Mechanism |
@@ -399,7 +403,7 @@ ASGI event loop. Two paths reach it depending on server mode:
 | WSGI (runserver, gunicorn) | First request | `FiletypeLoaderMiddleware.__call__` calls `load_filetypes()` directly |
 | ASGI (uvicorn, hypercorn) | First request | `FiletypeLoaderMiddleware.__acall__` wraps it in `sync_to_async` |
 
-`apps.py`'s `ready()` deliberately does neither (Section 4.3) — both paths converge on the same
+`apps.py`'s `ready()` does neither (Section 4.3) — both paths converge on the same
 middleware-driven first-request load, so there is exactly one load path per worker
 regardless of server mode. Once loaded, every subsequent read is a plain dict access
 with no sync/async bridging involved.
@@ -419,7 +423,5 @@ filetypes/
 │   └── commands/
 │       └── refresh_filetypes.py        # Seed/update the table from settings extension lists
 ├── migrations/                         # 5 migrations (0001-0005)
-├── tests/                              # Package scaffold only — no test modules currently present
-└── old/
-    └── #constants.py                   # Archived pre-database constants — not imported
+└── tests/                              # Loading, refresh command, icons, middleware, thumbnail types
 ```

@@ -10,8 +10,10 @@ not DB-enforced) and regenerating migrations.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+import re
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -29,17 +31,20 @@ from django.db.models import Count
 from django.db.models.query import QuerySet
 from django.http import FileResponse, Http404
 from django.urls import reverse
+from django.utils.html import format_html
 
 from filetypes.models import filetypes
-from frontend.serve_up import sanitize_filename_for_http
+from frontend.serve_up import gallery_cache_control, sanitize_filename_for_http
 from quickbbs.common import (
     SORT_MATRIX,
+    LinkTypeNotSupportedError,
     get_file_sha,
     normalize_fqpn,
     normalize_string_title,
 )
 from quickbbs.MonitoredCache import create_cache
 from quickbbs.natsort_model import NaturalSortField
+from quickbbs.windows_shortcuts import windows_shortcut_targets
 from thumbnails.engine import get_video_info as _get_video_info
 from thumbnails.exceptions import MediaProcessingError
 from thumbnails.models import ThumbnailFiles
@@ -50,12 +55,24 @@ from .models import Owners  # pylint: disable=wrong-import-position
 
 logger = logging.getLogger(__name__)
 
+
+@functools.cache
+def _log_link_type_not_supported(reason: str) -> None:
+    """Log once per process and type of shortcut that this system cannot follow it."""
+    logger.warning("%s. Each of these files keeps the target already recorded for it; .link files work.", reason)
+
+
+# What an HTML file from the albums may do in a browser: open links in a new tab, and run no scripts.
+HTML_FILE_SANDBOX = "allow-popups allow-popups-to-escape-sandbox"
+
+# The start of a link in an HTML file, except a link to a place in the same file.
+OUTSIDE_LINK_PATTERN = re.compile(r"""<a\s+(?=[^>]*\bhref\s*=\s*["']?\s*[^\s"'#])""", re.IGNORECASE)
+
 # Async-safe caches for database object lookups
 fileindex_cache = create_cache(settings.FILEINDEX_CACHE_SIZE, "fileindex", monitored=settings.CACHE_MONITORING)
 fileindex_download_cache = create_cache(settings.FILEINDEX_DOWNLOAD_CACHE_SIZE, "fileindex_download", monitored=settings.CACHE_MONITORING)
 
 if TYPE_CHECKING:
-    from django.contrib.auth.models import _AnyUser
     from django.db.models.fields.related_descriptors import RelatedManager
 
     from .directoryindex import DirectoryIndex
@@ -310,7 +327,6 @@ class FileIndex(models.Model):
         sha256_list: list[str],
         sort: int,
         select_related: Sequence[str],
-        user: _AnyUser | None = None,
     ) -> QuerySet[FileIndex]:
         """
         Return files matching the provided SHA256 list
@@ -319,21 +335,12 @@ class FileIndex(models.Model):
             sha256_list: List of file SHA256 hashes to filter by
             sort: The sort order of the files (0-2)
             select_related: Related fields to select (required)
-            user: Requesting user for favorite-first ordering (SORT_MATRIX's
-                leading -is_favorited key). None (default) — byte-identical
-                to the query before this parameter existed.
 
         Returns: The sorted query of files matching the SHA256 list
         """
         if select_related is None:
             raise ValueError("select_related parameter is required")
-        # Deferred: avoids a module-load-time cycle — .favorite imports back
-        # into this chain via quickbbs.models.
-        # pylint: disable-next=import-outside-toplevel
-        from .favorite import Favorite
-
         files = FileIndex.objects.select_related(*select_related).filter(file_sha256__in=sha256_list, delete_pending=False)
-        files = Favorite.annotate_is_favorited(files, user, target_field="file")
         return files.order_by(*SORT_MATRIX[sort])
 
     @staticmethod
@@ -762,7 +769,7 @@ class FileIndex(models.Model):
     @staticmethod
     def process_link_file(fs_entry: Path, filetype: Any, filename: str) -> DirectoryIndex | None:
         """
-        Process link files (.link or .alias) and return the virtual_directory.
+        Process link files (.link, .alias or .lnk) and return the virtual_directory.
 
         Extracts target directory from link file and finds/creates the corresponding
         DirectoryIndex record. Shared by both new file creation and existing file updates.
@@ -775,51 +782,11 @@ class FileIndex(models.Model):
         Returns:
             DirectoryIndex object for the target directory, or None if target cannot be resolved
         """
-        # Deferred: .directoryindex imports FileIndex at module level (genuine cycle)
-        # pylint: disable-next=import-outside-toplevel
-        from .directoryindex import DirectoryIndex
-
         try:
-            redirect_path = None
-
             if filetype.fileext == ".link":
-                # Parse .link format
-                name_lower = filename.lower()
-                star_index = name_lower.find("*")
-                if star_index == -1:
-                    logger.warning("Invalid link format - no '*' found in: %s", filename)
-                    return None
-
-                redirect = name_lower[star_index + 1 :].replace("'", "").replace("__", "/")
-                dot_index = redirect.rfind(".")
-                if dot_index != -1:
-                    redirect = redirect[:dot_index]
-                redirect_path = f"/{redirect}"
-
-                # Normalize based on whether it's absolute or relative
-                if not redirect_path.startswith(settings.ALBUMS_PATH):
-                    redirect_path = normalize_fqpn(settings.ALBUMS_PATH + redirect_path)
-                else:
-                    redirect_path = normalize_fqpn(redirect_path)
-
-            elif filetype.fileext == ".alias":
-                # Physical → gallery translation returns the DirectoryIndex
-                # directly (or None with the reason logged). Bypasses the
-                # shared lookup below so an unmapped drive path can never
-                # create an out-of-tree DirectoryIndex row.
+                return FileIndex._find_link_directory(filename)
+            if filetype.fileext in (".alias", ".lnk"):
                 return FileIndex._find_alias_directory(str(fs_entry), filename)
-
-            # Common resolution logic (once)
-            if redirect_path:
-                success, virtual_dir = DirectoryIndex.search_for_directory(redirect_path)
-                if not success:
-                    success, virtual_dir = DirectoryIndex.add_directory(redirect_path)
-
-                if success and virtual_dir is not None:
-                    return virtual_dir
-
-                logger.warning("Skipping link with broken target: %s → %s", filename, redirect_path)
-
             return None
 
         except ValueError as e:
@@ -827,8 +794,45 @@ class FileIndex(models.Model):
             return None
 
     @staticmethod
+    def _find_link_directory(filename: str) -> DirectoryIndex | None:
+        """Return the gallery directory a .link file's name gives.
+
+        `<name>=<target>.link` accepts a path from "albums", a full path, or the
+        last two or more folder names. `<name>*<target>.link` accepts the first
+        two, and ignores apostrophes. "__" separates folder names in both.
+        """
+        # Deferred: .directoryindex imports FileIndex at module level (genuine cycle)
+        # pylint: disable-next=import-outside-toplevel
+        from .directoryindex import DirectoryIndex
+
+        stem = filename.lower().rpartition(".")[0]
+        separator = "*" if "*" in stem else "="
+        _name, found_separator, target = stem.partition(separator)
+        if not found_separator:
+            logger.warning("Invalid link format - no '=' or '*' found in: %s", filename)
+            return None
+        if separator == "*":
+            target = target.replace("'", "")
+
+        folder_names = [name for name in target.split("__") if name]
+        path = os.path.join(*folder_names) if folder_names else ""
+        for start in (os.sep, settings.ALBUMS_PATH):
+            gallery_path = normalize_fqpn(os.path.join(start, path))
+            if not DirectoryIndex.is_in_albums_tree(gallery_path):
+                continue
+            success, directory = DirectoryIndex.search_for_directory(gallery_path)
+            if not success:
+                success, directory = DirectoryIndex.add_directory(gallery_path)
+            if success and directory is not None:
+                return directory
+        if separator == "=":
+            return DirectoryIndex.find_by_last_folders(folder_names, filename)
+        logger.warning("Skipping link with broken target: %s → %s", filename, path)
+        return None
+
+    @staticmethod
     def _find_alias_directory(alias_path: str, filename: str) -> DirectoryIndex | None:
-        """Return the gallery directory for an alias, trying its resolved target and then its stored path."""
+        """Return the gallery directory for an .alias or .lnk file, trying its present target and then its stored path."""
         # Deferred: .directoryindex imports FileIndex at module level (genuine cycle)
         # pylint: disable-next=import-outside-toplevel
         from .directoryindex import DirectoryIndex
@@ -836,10 +840,16 @@ class FileIndex(models.Model):
         targets: list[str] = []
         resolution_error: ValueError | None = None
         try:
-            targets.append(FileIndex.resolve_macos_alias(alias_path))
+            if alias_path.lower().endswith(".lnk"):
+                targets.extend(windows_shortcut_targets(alias_path))
+            else:
+                targets.append(FileIndex.resolve_macos_alias(alias_path))
+        except LinkTypeNotSupportedError as e:
+            _log_link_type_not_supported(str(e))
+            return None
         except ValueError as e:
             resolution_error = e
-        stored_target = FileIndex.stored_alias_target(alias_path)
+        stored_target = None if alias_path.lower().endswith(".lnk") else FileIndex.stored_alias_target(alias_path)
         if stored_target and stored_target not in targets:
             targets.append(stored_target)
 
@@ -993,10 +1003,7 @@ class FileIndex(models.Model):
         if not (self.filetype.is_text or self.filetype.is_markdown or self.filetype.is_html):
             return ""
 
-        if self.filetype.is_text or self.filetype.is_markdown:
-            return self.process_text_content(is_markdown=True)
-        # Must be is_html (guard at top already returned "" for non-text/md/html)
-        return self.process_text_content(is_markdown=False)
+        return self.process_text_content()
 
     def inline_sendfile(self, request: Any, ranged: bool = False) -> Any:
         """
@@ -1016,7 +1023,7 @@ class FileIndex(models.Model):
             try:
                 fh = open(self.full_filepathname, "rb")  # pylint: disable=consider-using-with
                 response = FileResponse(fh, content_type=mtype, as_attachment=False, filename=safe_filename)
-                response["Cache-Control"] = f"public, max-age={settings.HTTP_CACHE_MAX_AGE}"
+                response["Cache-Control"] = gallery_cache_control(settings.HTTP_CACHE_MAX_AGE)
             except FileNotFoundError as exc:
                 raise Http404 from exc
         else:
@@ -1038,22 +1045,30 @@ class FileIndex(models.Model):
                     as_attachment=False,
                     filename=safe_filename,
                 )
-                response["Cache-Control"] = f"public, max-age={settings.HTTP_CACHE_MAX_AGE}"
+                response["Cache-Control"] = gallery_cache_control(settings.HTTP_CACHE_MAX_AGE)
             except FileNotFoundError as exc:
                 raise Http404 from exc
         response["Content-Type"] = mtype
+        self._block_scripts(response)
         return response
+
+    @staticmethod
+    def _block_scripts(response: Any) -> None:
+        """Tell the browser to run no scripts in this response, if it is an HTML file."""
+        if response["Content-Type"].startswith("text/html"):
+            response["Content-Security-Policy"] = f"sandbox {HTML_FILE_SANDBOX}"
 
     async def async_inline_sendfile(self, request: Any, ranged: bool = False) -> Any:  # pylint: disable=unused-argument
         """
-        Helper function to send data to remote (ASGI async version).
+        Helper function to send data to remote, for asynchronous views.
 
-        All requests are served by build_async_ranged_response, which streams
-        the file through an aiofiles async generator in 64 KB chunks, so worker
-        memory stays flat regardless of file size. Requests without a Range
+        All requests are served by build_ranged_response, which streams the
+        file in 64 KB chunks under ASGI and WSGI alike, so worker memory stays
+        flat regardless of file size. Requests without a Range
         header get a streaming 200; requests with a valid Range header get a
         206 Partial Content. A browser that already has the current version
-        gets a 304 from ConditionalGetMiddleware.
+        gets a 304 from ConditionalGetMiddleware. The browser runs no scripts in
+        an HTML file sent this way.
 
         Args:
             request: Django request object
@@ -1073,14 +1088,14 @@ class FileIndex(models.Model):
 
         # Deferred: frontend.serve_up imports back into quickbbs modules
         # pylint: disable-next=import-outside-toplevel
-        from frontend.serve_up import build_async_ranged_response
+        from frontend.serve_up import build_ranged_response
 
         try:
             file_stat = await sync_to_async(os.stat)(self.full_filepathname)
         except FileNotFoundError as exc:
             raise Http404 from exc
 
-        return build_async_ranged_response(
+        response = build_ranged_response(
             request=request,
             path=self.full_filepathname,
             file_stat=file_stat,
@@ -1088,6 +1103,8 @@ class FileIndex(models.Model):
             filename=safe_filename,
             expiration=settings.HTTP_CACHE_MAX_AGE,
         )
+        self._block_scripts(response)
+        return response
 
     def check_for_updates(
         self,
@@ -1266,20 +1283,19 @@ class FileIndex(models.Model):
             FileIndex._encoding_cache[key] = result
             return result
 
-    def process_text_content(self, is_markdown: bool = False) -> str:
+    def process_text_content(self) -> str:
         """
-        Process text or HTML files with size limits and encoding detection.
+        Render a text, Markdown or HTML file so that nothing in it runs as part of the page.
+
+        Text is shown as written. HTML inside a Markdown file is shown as text.
+        An HTML file is placed in a sandboxed frame, where its scripts and forms do
+        not run and its links open in a new tab.
 
         ASYNC-SAFE: Pure file I/O, no Django ORM operations.
-        For async contexts, wrap with: await asyncio.to_thread(file.process_text_content, is_markdown)
-
-        Args:
-            is_markdown: If True, render the content through markdown2;
-                if False, return the raw content with newlines converted
-                to <br> tags.
+        For async contexts, wrap with: await asyncio.to_thread(file.process_text_content)
 
         Returns:
-            Rendered HTML content, or an HTML error message when the file is
+            HTML to insert in the page without further escaping, or an HTML error message when the file is
             too large (settings.MAX_TEXT_FILE_DISPLAY_SIZE) or unreadable.
         """
         max_text_file_size = settings.MAX_TEXT_FILE_DISPLAY_SIZE
@@ -1291,24 +1307,33 @@ class FileIndex(models.Model):
 
             # Check file size limit
             if stat_info.st_size > max_text_file_size:
-                return f"<p><em>File too large to display ({stat_info.st_size:,} bytes). Maximum size: {max_text_file_size:,} bytes.</em></p>"
+                return format_html(
+                    "<p><em>File too large to display ({} bytes). Maximum size: {} bytes.</em></p>",
+                    f"{stat_info.st_size:,}",
+                    f"{max_text_file_size:,}",
+                )
 
             encoding = self.get_text_encoding_cached(stat_info)
 
             with open(filename, encoding=encoding) as f:
                 content = f.read()
-
-                # Process content based on type
-                if is_markdown:
-                    # A Markdown instance holds the state of the document being
-                    # converted, so threads cannot share one.
-                    return markdown2.Markdown().convert(content)
-                return content.replace("\n", "<br>")
-
         except UnicodeDecodeError:
-            return "<p><em>We are unable to view this file.</em></p>"
+            return format_html("<p><em>{}</em></p>", "We are unable to view this file.")
         except OSError as e:
-            return f"<p><em>Error reading file: {e!s}</em></p>"
+            return format_html("<p><em>Error reading file: {}</em></p>", e)
+
+        if self.filetype.is_markdown:
+            # A Markdown instance holds the state of the document being
+            # converted, so threads cannot share one.
+            return str(markdown2.Markdown(safe_mode="escape").convert(content))
+        if self.filetype.is_html:
+            return format_html(
+                '<iframe class="item-html-frame" sandbox="{}" title="{}" srcdoc="{}"></iframe>',
+                HTML_FILE_SANDBOX,
+                self.name,
+                OUTSIDE_LINK_PATTERN.sub('<a target="_blank" ', content),
+            )
+        return format_html('<div class="item-plain-text">{}</div>', content)
 
     @classmethod
     def resolve_macos_alias(cls, alias_path: str) -> str:
@@ -1356,13 +1381,17 @@ class FileIndex(models.Model):
 
         Returns:
             The stored path, or None if the file holds no readable bookmark
+            or this system has no Foundation framework
         """
         # Deferred: the Foundation framework is macOS-only and must not be imported at
         # module load time; no-name-in-module is a pyobjc stub limitation.
-        from Foundation import (  # pylint: disable=no-name-in-module,import-outside-toplevel
-            NSURL,
-            NSURLPathKey,
-        )
+        try:
+            from Foundation import (  # pylint: disable=no-name-in-module,import-outside-toplevel
+                NSURL,
+                NSURLPathKey,
+            )
+        except ImportError:
+            return None
 
         bookmark, _ = NSURL.bookmarkDataWithContentsOfURL_error_(NSURL.fileURLWithPath_(alias_path), None)
         if bookmark is None:
@@ -1391,15 +1420,19 @@ class FileIndex(models.Model):
             Raw resolved target path, no trailing separator
 
         Raises:
+            LinkTypeNotSupportedError: If this system has no Foundation framework
             ValueError: If bookmark data cannot be created or resolved
         """
         # Deferred: the Foundation framework is macOS-only and must not be imported at
         # module load time (see docstring); no-name-in-module is a pyobjc stub limitation.
-        from Foundation import (  # pylint: disable=no-name-in-module,import-outside-toplevel
-            NSURL,
-            NSURLBookmarkResolutionWithoutMounting,
-            NSURLBookmarkResolutionWithoutUI,
-        )
+        try:
+            from Foundation import (  # pylint: disable=no-name-in-module,import-outside-toplevel
+                NSURL,
+                NSURLBookmarkResolutionWithoutMounting,
+                NSURLBookmarkResolutionWithoutUI,
+            )
+        except ImportError as e:
+            raise LinkTypeNotSupportedError(f"macOS aliases cannot be followed on this system: {e}") from e
 
         options = NSURLBookmarkResolutionWithoutUI | NSURLBookmarkResolutionWithoutMounting
         alias_url = NSURL.fileURLWithPath_(path)

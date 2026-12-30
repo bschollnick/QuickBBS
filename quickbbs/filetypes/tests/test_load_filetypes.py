@@ -48,6 +48,20 @@ class TestLoadFiletypesCacheRecovery(TestCase):
 
         self.assertIs(result, cached)
 
+    def test_previous_copy_is_readable_while_a_reload_runs(self) -> None:
+        """A lookup made during a forced reload gets the previous copy, never None."""
+        cached = load_filetypes(force=True)
+        read_during_reload = []
+
+        def in_bulk_with_a_lookup() -> dict[str, filetypes_models.filetypes]:
+            read_during_reload.append(filetypes_models.get_ftype_dict())
+            return {}
+
+        with mock.patch.object(filetypes_models.filetypes.objects, "in_bulk", side_effect=in_bulk_with_a_lookup):
+            load_filetypes(force=True)
+
+        self.assertIs(read_during_reload[0], cached)
+
 
 class TestLoadFiletypesFailurePropagates(TestCase):
     """Verify a failed reload raises instead of returning a stale/None cache."""
@@ -59,7 +73,7 @@ class TestLoadFiletypesFailurePropagates(TestCase):
         """A DatabaseError during reload must propagate, not be swallowed."""
         load_filetypes(force=True)  # warm the cache first
 
-        with mock.patch.object(filetypes_models, "get_ftype_dict", side_effect=DatabaseError("boom")), self.assertRaises(DatabaseError):
+        with mock.patch.object(filetypes_models.filetypes.objects, "in_bulk", side_effect=DatabaseError("boom")), self.assertRaises(DatabaseError):
             load_filetypes(force=True)
 
         self.assertIsNone(filetypes_models._filetypes_dict)  # pylint: disable=protected-access
