@@ -1,0 +1,6 @@
+{
+    "python.analysis.exclude": [
+        "**/albums/**"
+    ],
+    "python.analysis.excludeLibraryDiagnostics": true
+}

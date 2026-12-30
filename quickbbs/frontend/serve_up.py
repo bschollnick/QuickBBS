@@ -12,10 +12,6 @@ from django.conf import settings
 from django.http import FileResponse, Http404, StreamingHttpResponse
 from django.utils.http import content_disposition_header, http_date
 
-# TODO: Examine django-sage-streaming as a replacement for RangedFileResponse
-# https://github.com/sageteamorg/django-sage-streaming
-from ranged_fileresponse import RangedFileResponse
-
 from quickbbs.file_streaming import file_chunks
 
 logger = logging.getLogger()
@@ -137,65 +133,6 @@ def build_ranged_response(
     if disposition := content_disposition_header(as_attachment=False, filename=sanitize_filename_for_http(filename)):
         response["Content-Disposition"] = disposition
     return response
-
-
-class SizedFileWrapper:
-    """
-    Wrap a file handle with a pre-computed `.size` attribute.
-
-    RangedFileResponse (via RangedFileReader) checks for `.size` on the file
-    object. If absent, it falls back to ``len(self.f.read())`` — which reads
-    the *entire* file into memory just to measure it. For large videos this
-    causes memory usage to balloon proportionally to file size.
-
-    Passing the OS-reported file size avoids that read entirely.
-    """
-
-    __slots__ = ("_f", "size")
-
-    def __init__(self, file_handle, size: int) -> None:
-        """Wrap an open file handle and record its size.
-
-        Args:
-            file_handle: Open binary file object to delegate to.
-            size: OS-reported file size in bytes.
-        """
-        self._f = file_handle
-        self.size = size
-
-    def read(self, *args):
-        """Delegate read() to the wrapped file handle."""
-        return self._f.read(*args)
-
-    def seek(self, *args):
-        """Delegate seek() to the wrapped file handle."""
-        return self._f.seek(*args)
-
-    def tell(self):
-        """Delegate tell() to the wrapped file handle."""
-        return self._f.tell()
-
-    def close(self):
-        """Delegate close() to the wrapped file handle."""
-        return self._f.close()
-
-    def __iter__(self):
-        return iter(self._f)
-
-
-def open_sized_file(path: str) -> SizedFileWrapper:
-    """
-    Open a file for reading and return a SizedFileWrapper.
-
-    Args:
-        path: Absolute path to the file.
-
-    Returns:
-        SizedFileWrapper with `.size` pre-populated from OS stat.
-    """
-    fh = open(path, "rb")  # pylint: disable=consider-using-with
-    size = os.fstat(fh.fileno()).st_size
-    return SizedFileWrapper(fh, size)
 
 
 # Translation table for sanitizing filenames - faster than regex
@@ -354,69 +291,25 @@ def static_or_resources(request, pathstr: str | None = None):
     raise Http404(f"File {pathstr} not found in resources or static files")
 
 
-def _build_file_response(content_to_send, filename: str, mtype: str, attachment: bool, expiration: int, request=None):
+def send_file_response(filename: str, content_to_send, mtype: str, attachment: bool, expiration: int = 300) -> FileResponse:
     """
-    Build FileResponse or RangedFileResponse with shared logic.
-
-    ASYNC-SAFE: Pure function with no I/O operations
-
-    Args:
-        content_to_send: File handle or bytes-like object to send
-        filename: Name of the file to send
-        mtype: MIME type of the file
-        attachment: Whether to send as attachment (download) or inline
-        expiration: Cache expiration time in seconds
-        request: Optional Django request object for range requests
-
-    Returns:
-        FileResponse or RangedFileResponse with appropriate headers
-    """
-    # SECURITY: Sanitize filename to prevent header injection
-    safe_filename = sanitize_filename_for_http(filename)
-
-    if not request:
-        response = FileResponse(
-            content_to_send,
-            content_type=mtype,
-            as_attachment=attachment,
-            filename=safe_filename,
-        )
-    else:
-        response = RangedFileResponse(
-            request,
-            file=content_to_send,
-            content_type=mtype,
-            as_attachment=attachment,
-            filename=safe_filename,
-        )
-    response["Cache-Control"] = gallery_cache_control(expiration)
-
-    # Skip ETag generation to avoid ConditionalGetMiddleware overhead
-    # ETags for large files require reading content, which is expensive
-    if "ETag" in response:
-        del response["ETag"]
-
-    return response
-
-
-def send_file_response(filename: str, content_to_send, mtype: str, attachment: bool, expiration: int = 300, request=None):
-    """
-    Send a file response with appropriate headers and caching (sync version).
+    Send a whole file with its content type, filename and cache lifetime.
 
     Args:
         filename: Name of the file to send
-        content_to_send: File handle or bytes-like object to send
+        content_to_send: Binary file object to send; the response closes it
         mtype: MIME type of the file
         attachment: Whether to send as attachment (download) or inline
         expiration: Cache expiration time in seconds (default: 300)
-        request: Optional Django request object for range requests
 
     Returns:
-        FileResponse or RangedFileResponse with the file content
-
-    Note:
-        The file handle passed in content_to_send will be closed automatically
-        by the response object. Do not use context managers for file handles.
+        FileResponse with the file content
     """
-    # Use shared response builder
-    return _build_file_response(content_to_send, filename, mtype, attachment, expiration, request)
+    response = FileResponse(
+        content_to_send,
+        content_type=mtype,
+        as_attachment=attachment,
+        filename=sanitize_filename_for_http(filename),
+    )
+    response["Cache-Control"] = gallery_cache_control(expiration)
+    return response

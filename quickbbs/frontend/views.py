@@ -1019,5 +1019,5 @@ async def download_file(request: WSGIRequest):  # , filename=None):
     file_to_send = await sync_to_async(FileIndex.get_by_sha256_for_download)(sha_value, unique=True, select_related=FILEINDEX_SR_FILETYPE_HOME)
     if file_to_send:
         # Use async sendfile method to avoid sync iterator warning
-        return await file_to_send.async_inline_sendfile(request, ranged=file_to_send.filetype.is_movie)
+        return await file_to_send.async_inline_sendfile(request)
     raise Http404("No File to Send")

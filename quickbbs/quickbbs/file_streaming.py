@@ -15,8 +15,8 @@ from typing import IO
 from django.core.handlers.asgi import ASGIRequest
 from django.http import HttpRequest
 
-#: Bytes read and sent at a time: 64 KB.
-FILE_CHUNK_SIZE = 64 * 1024
+#: Bytes read and sent at a time: 256 KB. Under ASGI, each read is one trip to a worker thread.
+FILE_CHUNK_SIZE = 256 * 1024
 
 
 def file_chunks(request: HttpRequest, open_file: Callable[[], IO[bytes]], length: int) -> Iterator[bytes] | AsyncIterator[bytes]:
@@ -33,8 +33,11 @@ def file_chunks(request: HttpRequest, open_file: Callable[[], IO[bytes]], length
     Returns:
         An asynchronous iterator for an ASGI request, otherwise an ordinary
         one. Each reads one piece at a time and closes the file at the end,
-        or when the visitor leaves.
+        or when the visitor leaves. For a HEAD request, which asks only for the
+        headers, it opens and closes the file and sends nothing.
     """
+    if request.method == "HEAD":
+        length = 0
     if isinstance(request, ASGIRequest):
         return _asynchronous_chunks(open_file, length)
     return _synchronous_chunks(open_file, length)

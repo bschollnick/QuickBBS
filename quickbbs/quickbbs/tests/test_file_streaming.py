@@ -61,6 +61,21 @@ class TestFileChunks(SimpleTestCase):
                 chunks = file_chunks(RequestFactory().get("/"), lambda: io.BytesIO(DATA), length)
                 assert b"".join(cast(Generator[bytes], chunks)) == DATA[:length]
 
+    def test_a_head_request_reads_nothing_and_closes_the_file(self) -> None:
+        """A HEAD request asks for the headers only."""
+
+        async def collect(chunks: AsyncGenerator[bytes]) -> list[bytes]:
+            return [chunk async for chunk in chunks]
+
+        wsgi_file, asgi_file = CountingFile(DATA), CountingFile(DATA)
+        wsgi = file_chunks(RequestFactory().head("/"), lambda: wsgi_file, len(DATA))
+        asgi = file_chunks(AsyncRequestFactory().head("/"), lambda: asgi_file, len(DATA))
+        assert not list(cast(Generator[bytes], wsgi))
+        assert not asyncio.run(collect(cast(AsyncGenerator[bytes], asgi)))
+        for file in (wsgi_file, asgi_file):
+            assert file.reads == 0
+            assert file.closed
+
     def test_django_streams_the_response_under_both_servers(self) -> None:
         """Django warns when it has to hold a whole response in memory."""
 

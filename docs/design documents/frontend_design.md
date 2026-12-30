@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick  
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`frontend_erd.md`](frontend_erd.md) for the entity-relationship diagram;
@@ -251,9 +251,8 @@ views.py  (sync views; download_file is async)
     │   └── ensures_endswith()
     │
     └── serve_up.py
-        ├── send_file_response()           FileResponse / RangedFileResponse
-        ├── build_ranged_response()        Byte-range streaming for video
-        ├── open_sized_file()              SizedFileWrapper factory
+        ├── send_file_response()           FileResponse for thumbnails and icons
+        ├── build_ranged_response()        Downloads and video, whole or in ranges
         └── static_or_resources()          Static/resource file serving
 ```
 
@@ -502,9 +501,8 @@ stays valid regardless of which directory the file is being viewed from.
 `normalize_sha_input()`. The row is looked up through
 `sync_to_async(FileIndex.get_by_sha256_for_download)` — the only explicit
 `sync_to_async` call left in the view layer — then handed to
-`FileIndex.async_inline_sendfile()`, which chooses between an async ranged streaming
-response (videos) and a `RangedFileResponse` over a `SizedFileWrapper` (everything
-else). `asyncio.CancelledError`, raised when the client disconnects, is not caught.
+`FileIndex.async_inline_sendfile()`, which sends every type of file through
+`build_ranged_response()`. `asyncio.CancelledError`, raised when the client disconnects, is not caught.
 
 Raises `Http404` when no identifier is supplied or no matching file exists.
 
@@ -746,33 +744,21 @@ without every caller having to reimplement the details.
 functions used to serve thumbnails, downloads, inline media, and the gallery's own
 static assets.
 
-#### `send_file_response(filename, content_to_send, mtype, attachment, expiration, request)`
+#### `send_file_response(filename, content_to_send, mtype, attachment, expiration)`
 
-**What does this do?** Makes sure every file that leaves the gallery — a thumbnail, a
-download, inline media — gets the same correct handling, instead of each caller having
-to get the details right on its own.
+**What does this do?** Sends a thumbnail or a filetype icon to the browser.
 
-**What is its purpose?** The shared exit point for file content leaving the
-application. Thumbnails, downloads, and inline media all pass through here, so the
-headers that matter get set in one place rather than at each call site: how long the
-response may be cached, whether the browser should display or save it, and what
-filename to use.
+**What is its purpose?** Sets the headers of these responses in one place: how long the
+response may be cached, whether the browser should display or save it, and what filename
+to use. Gallery files go through `build_ranged_response()` instead.
 
-Two details are deliberate. Filenames are sanitized before entering the
-`Content-Disposition` header, since a filename comes from the filesystem and can
-contain characters that would otherwise let it break out of the header. And `ETag`
-generation is suppressed, because computing one means reading the entire file — an
-unacceptable cost on large media, and redundant when responses already carry explicit
-cache lifetimes.
-
-- Without `request`: returns a plain `FileResponse`.
-- With `request`: returns a `RangedFileResponse` (byte-range support for video seek).
+- Returns a `FileResponse` with the whole content.
 - Always sets `Cache-Control` through `gallery_cache_control()`, with `max-age={expiration}`
   (default 300): `private` when `QUICKBBS_REQUIRE_LOGIN` is on, otherwise `public`.
-- Always strips `ETag` to avoid `ConditionalGetMiddleware` overhead on large files
-  (computing ETags requires reading the full content).
 - Filename is sanitized via `sanitize_filename_for_http()` before being placed in
-  `Content-Disposition`.
+  `Content-Disposition`, since a name from the filesystem can contain characters that
+  would break out of the header.
+- Sets no `ETag`. `ThumbnailFiles.send_thumbnail()` adds one to a thumbnail.
 
 **Note on file handle lifecycle:** callers must _not_ use context managers for file
 handles passed to this function — Django's `FileResponse` closes the handle after
@@ -799,7 +785,7 @@ the whole file as a stream rather than an error — the viewer still gets their 
 (Section 1.8).
 
 Returns a `StreamingHttpResponse` backed by `quickbbs.file_streaming.file_chunks()`,
-which reads `FILE_CHUNK_SIZE` = 64 KB at a time. It returns an asynchronous iterator
+which reads `FILE_CHUNK_SIZE` = 256 KB at a time, and reads nothing for a `HEAD` request. It returns an asynchronous iterator
 for an ASGI request (Hypercorn) and an ordinary one for a WSGI request (`runserver`):
 Django loads the whole file into memory when the iterator does not match the server.
 Used by `FileIndex.async_inline_sendfile()`; bundled games' pictures and videos use
@@ -823,25 +809,6 @@ is `private`, so only the visitor's own browser may keep a copy; otherwise it is
 
 Responses from this function are excluded from compression — see
 `quickbbs/middleware/compression.py`.
-
----
-
-#### `SizedFileWrapper` / `open_sized_file(path)`
-
-**What does this do?** Avoids making the server read an entire large video just to
-find out how big it is.
-
-**What is its purpose?** Tells the range-response machinery how big a file is, so it
-does not have to find out the expensive way.
-
-Serving a byte range requires knowing the file's total size. Given a bare file handle,
-the underlying library determines that by reading the entire file and measuring the
-result — which for a large video means loading gigabytes into memory purely to learn a
-number the operating system already knows. Wrapping the handle with its size attached
-avoids the read completely.
-
-`open_sized_file()` is the factory: opens the path in binary mode and populates `.size`
-from `os.fstat`. Used by `FileIndex.inline_sendfile()`.
 
 ---
 

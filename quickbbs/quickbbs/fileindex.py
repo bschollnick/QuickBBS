@@ -29,12 +29,12 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import models, transaction
 from django.db.models import Count
 from django.db.models.query import QuerySet
-from django.http import FileResponse, Http404
+from django.http import Http404
 from django.urls import reverse
 from django.utils.html import format_html
 
 from filetypes.models import filetypes
-from frontend.serve_up import gallery_cache_control, sanitize_filename_for_http
+from frontend.serve_up import sanitize_filename_for_http
 from quickbbs.common import (
     SORT_MATRIX,
     LinkTypeNotSupportedError,
@@ -1005,65 +1005,18 @@ class FileIndex(models.Model):
 
         return self.process_text_content()
 
-    def inline_sendfile(self, request: Any, ranged: bool = False) -> Any:
-        """
-        Helper function to send data to remote.
-
-        Uses FileResponse (streaming) for non-ranged requests — avoids loading the
-        entire file into worker memory. Django closes the file handle automatically
-        when streaming completes, so no context manager is needed.
-
-        Uses RangedFileResponse for ranged requests (video streaming).
-        """
-        mtype = self.filetype.mimetype or "application/octet-stream"
-
-        if not ranged:
-            # SECURITY: Sanitize filename to prevent header injection
-            safe_filename = sanitize_filename_for_http(self.name)
-            try:
-                fh = open(self.full_filepathname, "rb")  # pylint: disable=consider-using-with
-                response = FileResponse(fh, content_type=mtype, as_attachment=False, filename=safe_filename)
-                response["Cache-Control"] = gallery_cache_control(settings.HTTP_CACHE_MAX_AGE)
-            except FileNotFoundError as exc:
-                raise Http404 from exc
-        else:
-            # Ranged request for video streaming
-            try:
-                # SECURITY: Sanitize filename to prevent header injection
-                # Deferred: only the ranged (video streaming) path needs these; frontend.serve_up
-                # also imports back into quickbbs modules (genuine cycle).
-                # pylint: disable-next=import-outside-toplevel
-                from ranged_fileresponse import RangedFileResponse
-
-                # pylint: disable-next=import-outside-toplevel
-                from frontend.serve_up import open_sized_file
-
-                safe_filename = sanitize_filename_for_http(self.name)
-                response = RangedFileResponse(
-                    request,
-                    file=open_sized_file(self.full_filepathname),
-                    as_attachment=False,
-                    filename=safe_filename,
-                )
-                response["Cache-Control"] = gallery_cache_control(settings.HTTP_CACHE_MAX_AGE)
-            except FileNotFoundError as exc:
-                raise Http404 from exc
-        response["Content-Type"] = mtype
-        self._block_scripts(response)
-        return response
-
     @staticmethod
     def _block_scripts(response: Any) -> None:
         """Tell the browser to run no scripts in this response, if it is an HTML file."""
         if response["Content-Type"].startswith("text/html"):
             response["Content-Security-Policy"] = f"sandbox {HTML_FILE_SANDBOX}"
 
-    async def async_inline_sendfile(self, request: Any, ranged: bool = False) -> Any:  # pylint: disable=unused-argument
+    async def async_inline_sendfile(self, request: Any) -> Any:
         """
         Helper function to send data to remote, for asynchronous views.
 
         All requests are served by build_ranged_response, which streams the
-        file in 64 KB chunks under ASGI and WSGI alike, so worker memory stays
+        file in 256 KB chunks under ASGI and WSGI alike, so worker memory stays
         flat regardless of file size. Requests without a Range
         header get a streaming 200; requests with a valid Range header get a
         206 Partial Content. A browser that already has the current version
@@ -1072,8 +1025,6 @@ class FileIndex(models.Model):
 
         Args:
             request: Django request object
-            ranged: Unused; retained for signature compatibility with
-                inline_sendfile. Range headers are honored regardless.
 
         Returns:
             StreamingHttpResponse (200 or 206) streaming the file content

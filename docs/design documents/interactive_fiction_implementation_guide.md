@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-09-09  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`interactive_fiction_and_quickbbs.md`](interactive_fiction_and_quickbbs.md)
@@ -375,7 +375,7 @@ tag into a URL, and these views in `story_views.py` answer it:
 
 | URL under `/if/` | View | Response |
 |---|---|---|
-| `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle in 64 KB pieces under ASGI and WSGI |
+| `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle in 256 KB pieces under ASGI and WSGI |
 | `<slug>/video/<tag>/` | `story_video()` | The same, with Range requests so a player can seek |
 | `<slug>/cover/` | `story_cover()` | The stored cover thumbnail, as JPEG |
 

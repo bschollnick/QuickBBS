@@ -5,7 +5,7 @@ classes).
 Since a story's cover points at a real gallery FileIndex row (see
 the FileIndex mapping design), these tests
 need a real file on disk plus a real DirectoryIndex/FileIndex row backing
-it — not just in-memory bytes, since FileIndex.inline_sendfile() opens the
+it — not just in-memory bytes, since FileIndex.async_inline_sendfile() opens the
 file at its real filesystem path.
 """
 
@@ -41,7 +41,7 @@ def make_gallery_image(directory: Path, name: str, *, fmt: str = "JPEG", color: 
     """Write a real image file under `directory` and register it as a FileIndex row.
 
     Mirrors quickbbs/tests/test_fileindex.py's `_make_dir`/`_make_fileindex`
-    pattern — a real file on disk (since FileIndex.inline_sendfile() opens
+    pattern — a real file on disk (since FileIndex.async_inline_sendfile() opens
     it directly), registered via DirectoryIndex.add_directory() and a
     matching FileIndex row, content-hashed the same way the real scanner
     would.

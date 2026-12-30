@@ -35,6 +35,7 @@ os.environ["DJANGO_DEBUG"] = "1"
 
 django.setup()
 
+from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.db import connection, reset_queries
 
@@ -477,15 +478,15 @@ def run_indexdata_read_benchmarks() -> list[BenchmarkResult]:
         )
     )
 
-    # 15. inline_sendfile (non-ranged) - actual file send operation
+    # 15. async_inline_sendfile - builds the download response, without sending the file
     # Create a mock request for testing
     factory = RequestFactory()
     mock_request = factory.get("/download/test.jpg")
 
     results.append(
         benchmark_query(
-            "file.inline_sendfile(request, ranged=False)",
-            lambda f: f.inline_sendfile(mock_request, ranged=False),
+            "file.async_inline_sendfile(request)",
+            lambda f: async_to_sync(f.async_inline_sendfile)(mock_request),
             samples=sample_files,
             iterations=300,
         )

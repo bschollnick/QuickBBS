@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`quickbbs_erd.md`](quickbbs_erd.md) for the entity-relationship diagram;
@@ -583,8 +583,7 @@ would mean hashing every file on every sync.
 
 | Method | Type | Description |
 |---|---|---|
-| `inline_sendfile(request, ranged=False)` | instance | Streaming file response (sync); ranged variant for video seeking |
-| `async_inline_sendfile(request, ranged=False)` | async instance | Streaming response for asynchronous views, under ASGI or WSGI, always range-aware |
+| `async_inline_sendfile(request)` | async instance | Streaming response for asynchronous views, under ASGI or WSGI, always range-aware |
 | `get_content_html(webpath)` | instance | Renders text/Markdown/HTML file content for inline display. Text is shown as written, HTML inside Markdown is shown as text, and an HTML file goes in a sandboxed frame where its scripts and forms do not run and its links open in a new tab |
 | `get_text_encoding()` / `get_text_encoding_cached()` | instance | Encoding detection over the first 4KB via `charset_normalizer`, with ASCII reported as UTF-8; the cached variant is backed by `_encoding_cache` |
 | `resolve_macos_alias(alias_path)` | `@classmethod` `@cached` | Resolves a macOS `.alias` bookmark to its target path, via `_alias_cache`; a replaced alias file is resolved again |
@@ -928,7 +927,7 @@ quickbbs/
 ├── directoryindex.py      # DirectoryIndex model + sync + cache invalidation
 ├── fileindex.py           # FileIndex model + rendering + link resolution + bulk ops
 │
-├── file_streaming.py      # file_chunks(): a file sent in 64 KB pieces, under ASGI or WSGI
+├── file_streaming.py      # file_chunks(): a file sent in 256 KB pieces, under ASGI or WSGI
 ├── tasks.py               # Background tasks: thumbnails, vacuum, SSL check, cache stats
 │
 ├── middleware/            # NOT imported by app models — request/response middleware

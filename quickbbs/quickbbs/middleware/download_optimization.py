@@ -42,7 +42,7 @@ def download_optimization_middleware(get_response: Callable[[HttpRequest], HttpR
     Performance Impact:
     - Reduces median latency by 15-30ms (from ~8ms to ~3-5ms)
     - Skips: Sessions, CSRF, Auth, Messages, Cache, Compression, ConditionalGet, HTMX
-    - Preserves: Security (HTTPS), Ranged downloads (django-ranged-fileresponse)
+    - Preserves: Security (HTTPS), Ranged downloads (build_ranged_response)
 
     Security Considerations:
     - Download endpoints are public (no authentication required)

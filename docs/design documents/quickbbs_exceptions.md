@@ -1,7 +1,7 @@
 # quickbbs — Exception Taxonomy
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -51,12 +51,11 @@ runtime-data problem, and nothing in the codebase catches it:
 
 ## `Http404`: converting a filesystem miss into a proper 404
 
-`FileIndex.inline_sendfile` and `FileIndex.async_inline_sendfile` both catch
-`FileNotFoundError` around their file-open call and re-raise as `Http404 from exc`
-(`fileindex.py:979, 1001, 1038`) — this is what lets a file that's vanished from disk
-between the database record being read and the file being opened surface as a normal
-404 response rather than an unhandled 500. Both methods are the terminal file-serving
-step behind [`frontend`](frontend_exceptions.md)'s `download_file` view.
+`FileIndex.async_inline_sendfile` catches `FileNotFoundError` from its `os.stat()` call
+and re-raises it as `Http404 from exc` (`fileindex.py:1047`) — this is what lets a file
+that's vanished from disk between the database record being read and the file being
+sent surface as a normal 404 response rather than an unhandled 500. The method is the
+terminal file-serving step behind [`frontend`](frontend_exceptions.md)'s `download_file` view.
 
 ## `DatabaseError`: log and return a safe default, never propagate
 
