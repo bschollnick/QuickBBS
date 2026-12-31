@@ -16,7 +16,6 @@ class AdminThumbnail_Files(admin.ModelAdmin):
     readonly_fields = (
         "id",
         "sthumb",
-        "mthumb",
         "lthumb",
         "sha256_hash",
     )
@@ -27,14 +26,12 @@ class AdminThumbnail_Files(admin.ModelAdmin):
         "id",
         "sha256_hash",
         "sthumb",
-        "mthumb",
         "lthumb",
     )
     fields = (
         "id",
         "sha256_hash",
         "sthumb",
-        "mthumb",
         "lthumb",
     )
 
@@ -45,7 +42,7 @@ class AdminThumbnail_Files(admin.ModelAdmin):
         """
         Admin action to download selected thumbnails as a ZIP file.
 
-        Creates a ZIP file containing all thumbnail sizes (small, medium, large)
+        Creates a ZIP file containing both thumbnail sizes (small and large)
         for the selected ThumbnailFiles records. Files are named using the format:
         <sha256_hash>_<size>.jpg
 
@@ -68,11 +65,6 @@ class AdminThumbnail_Files(admin.ModelAdmin):
                     filename = f"{sha}_small.jpg"
                     zip_file.writestr(filename, thumb.small_thumb)
 
-                # Add medium thumbnail if exists
-                if thumb.medium_thumb:
-                    filename = f"{sha}_medium.jpg"
-                    zip_file.writestr(filename, thumb.medium_thumb)
-
                 # Add large thumbnail if exists
                 if thumb.large_thumb:
                     filename = f"{sha}_large.jpg"
@@ -93,19 +85,10 @@ class AdminThumbnail_Files(admin.ModelAdmin):
         """Return the first 25 bytes of the small thumbnail blob for list display."""
         if obj.small_thumb is not None:
             return obj.small_thumb[0:25]
-        else:
-            return "None"
-
-    def mthumb(self, obj):
-        """Return the first 25 bytes of the medium thumbnail blob for list display."""
-        if obj.medium_thumb is not None:
-            return obj.medium_thumb[0:25]
-        else:
-            return "None"
+        return "None"
 
     def lthumb(self, obj):
         """Return the first 25 bytes of the large thumbnail blob for list display."""
         if obj.large_thumb is not None:
             return obj.large_thumb[0:25]
-        else:
-            return "None"
+        return "None"

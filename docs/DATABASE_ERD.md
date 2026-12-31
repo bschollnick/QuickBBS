@@ -1,7 +1,7 @@
 # QuickBBS Database Entity Relationship Diagram
 
 **Date Created:** 2025-11-14  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 This ERD shows the QuickBBS application models and their relationships, read
@@ -103,7 +103,6 @@ erDiagram
         bigint id PK
         string sha256_hash UK "file content sha256"
         blob small_thumb
-        blob medium_thumb
         blob large_thumb
     }
 
@@ -199,10 +198,10 @@ Defines file type characteristics and generic icons.
 - **Boolean flags**: quick tests for images, movies, PDFs, archives, text, links, etc.
 
 #### ThumbnailFiles (`thumbnails_thumbnailfiles`, `thumbnails` app)
-Binary storage for generated thumbnails (three sizes per unique file content).
+Binary storage for generated thumbnails (two sizes per unique file content).
 - **Primary Key**: Auto-incrementing `id` (BigAutoField)
 - **Unique Key**: `sha256_hash` (file content hash)
-- **Storage**: `small_thumb`, `medium_thumb`, `large_thumb` (nullable BinaryFields)
+- **Storage**: `small_thumb`, `large_thumb` (nullable BinaryFields)
 - **Design**: one record per unique `file_sha256` — all duplicate files link to the same record via `FileIndex.new_ftnail`
 - **Integrity**: a CheckConstraint forbids empty-bytes (`b""`) thumbnails — sizes are either NULL (not generated) or real data
 
@@ -268,7 +267,7 @@ FileIndex (files in directory)
 FileIndex rows with identical file_sha256  (any number of paths)
     ↓ new_ftnail FK (all point to the same row)
 ThumbnailFiles (sha256_hash == file_sha256)
-    → small_thumb / medium_thumb / large_thumb
+    → small_thumb / large_thumb
 ```
 
 ### Link Files (.link / .alias / .lnk)

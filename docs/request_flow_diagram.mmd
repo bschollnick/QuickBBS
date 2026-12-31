@@ -17,8 +17,8 @@ graph TD
     CheckFileThumb -->|"Missing record / size not yet generated"| SlowPath[get_or_create_thumbnail_record]
     SlowPath -->|"OrphanedThumbnail / OrphanedFileIndex"| DeleteOrphan[Delete stale ThumbnailFiles row,<br/>HttpResponseBadRequest]
     SlowPath --> AdvisoryLock1[pg_advisory_xact_lock per SHA256]
-    AdvisoryLock1 --> GenerateThumb[Thumbnail pipeline<br/>generate small/medium/large blobs]
-    GenerateThumb --> StoreThumb["ThumbnailFiles row updated<br/>(small_thumb, medium_thumb, large_thumb)"]
+    AdvisoryLock1 --> GenerateThumb[Thumbnail pipeline<br/>generate small/large blobs]
+    GenerateThumb --> StoreThumb["ThumbnailFiles row updated<br/>(small_thumb, large_thumb)"]
     StoreThumb --> LinkFK[FileIndex.new_ftnail = thumbnail]
     LinkFK --> SendFileThumb
     GenerateThumb -->|"ThumbnailGenerationError"| MarkGenericFile[FileIndex.set_generic_icon_for_sha]

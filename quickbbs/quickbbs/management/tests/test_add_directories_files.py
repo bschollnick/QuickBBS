@@ -8,7 +8,6 @@ from unittest import mock
 
 import pytest
 
-from filetypes.models import filetypes
 from quickbbs.management.commands.add_directories import add_directories
 from quickbbs.management.commands.add_files import add_files
 from quickbbs.management.commands.add_thumbnails import (
@@ -18,19 +17,10 @@ from quickbbs.management.commands.add_thumbnails import (
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import get_filetype, padded_sha
 from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
-
-
-def _get_ft(fileext: str) -> filetypes:
-    """Return filetypes object for a given extension."""
-    return filetypes.objects.get(fileext=fileext)
-
-
-def _sha(prefix: str) -> str:
-    """Return a 64-char hex-like string padded with zeros."""
-    return (prefix + "0" * 64)[:64]
 
 
 class AddCommandsTestBase(AlbumsRootTestCase):
@@ -133,16 +123,16 @@ class TestBulkCreateThumbnailRecords(AddCommandsTestBase):
 
     def test_creates_records_for_new_shas(self):
         """New SHA256 hashes get ThumbnailFiles records created."""
-        shas = [_sha("a"), _sha("b")]
+        shas = [padded_sha("a"), padded_sha("b")]
         created = _bulk_create_thumbnail_records(shas)
         assert created == 2
         assert ThumbnailFiles.objects.filter(sha256_hash__in=shas).count() == 2
 
     def test_skips_existing_records(self):
         """A SHA that already has a ThumbnailFiles record is not duplicated."""
-        existing_sha = _sha("existing")
+        existing_sha = padded_sha("existing")
         ThumbnailFiles.objects.create(sha256_hash=existing_sha)
-        created = _bulk_create_thumbnail_records([existing_sha, _sha("newone")])
+        created = _bulk_create_thumbnail_records([existing_sha, padded_sha("newone")])
         assert created == 1
         assert ThumbnailFiles.objects.filter(sha256_hash=existing_sha).count() == 1
 
@@ -154,14 +144,14 @@ class TestBulkLinkFileindexToThumbnails(AddCommandsTestBase):
         super().setUp()
         _, self.directory = DirectoryIndex.add_directory(self.albums_dir + os.sep)
         assert self.directory is not None
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
 
     def _make_fileindex(self, name: str, sha: str) -> FileIndex:
         return FileIndex.objects.create(
             home_directory=self.directory,
             name=name,
             file_sha256=sha,
-            unique_sha256=_sha(f"u_{name}"),
+            unique_sha256=padded_sha(f"u_{name}"),
             lastscan=0.0,
             lastmod=0.0,
             filetype=self.ft,
@@ -175,7 +165,7 @@ class TestBulkLinkFileindexToThumbnails(AddCommandsTestBase):
 
     def test_links_fileindex_to_matching_thumbnail(self):
         """A FileIndex row with a matching ThumbnailFiles record gets new_ftnail set."""
-        sha = _sha("link")
+        sha = padded_sha("link")
         thumbnail = ThumbnailFiles.objects.create(sha256_hash=sha)
         file_obj = self._make_fileindex("linkme.txt", sha)
 
@@ -187,7 +177,7 @@ class TestBulkLinkFileindexToThumbnails(AddCommandsTestBase):
 
     def test_already_linked_file_not_touched(self):
         """A FileIndex row that already has new_ftnail set is excluded from the update."""
-        sha = _sha("already")
+        sha = padded_sha("already")
         thumbnail = ThumbnailFiles.objects.create(sha256_hash=sha)
         file_obj = self._make_fileindex("already.txt", sha)
         file_obj.new_ftnail = thumbnail
@@ -205,16 +195,16 @@ class TestAddThumbnailsCommand(AddCommandsTestBase):
         super().setUp()
         _, self.directory = DirectoryIndex.add_directory(self.albums_dir + os.sep)
         assert self.directory is not None
-        self.ft_image = _get_ft(".jpg")
+        self.ft_image = get_filetype(".jpg")
 
     def test_enqueues_thumbnailable_file_without_record(self):
         """A thumbnailable file with no ThumbnailFiles record triggers a bulk-create and an enqueue call."""
-        sha = _sha("img")
+        sha = padded_sha("img")
         FileIndex.objects.create(
             home_directory=self.directory,
             name="photo.jpg",
             file_sha256=sha,
-            unique_sha256=_sha("uimg"),
+            unique_sha256=padded_sha("uimg"),
             lastscan=0.0,
             lastmod=0.0,
             filetype=self.ft_image,

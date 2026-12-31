@@ -274,8 +274,8 @@ class CoverThumbnailTests(TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(close_all_bundles)
 
-    def test_a_real_cover_gives_all_three_thumbnails(self):
-        """A real cover gives all three thumbnails."""
+    def test_a_real_cover_gives_both_thumbnails(self):
+        """A real cover gives a small and a large thumbnail."""
         game_dir = write_game_directory(self.tmp / "covergame", with_cover=True)
         buffer = io.BytesIO()
         Image.new("RGB", (300, 200), "blue").save(buffer, format="JPEG")
@@ -285,5 +285,5 @@ class CoverThumbnailTests(TestCase):
         row = build_cover_thumbnail(bundle)
 
         self.assertIsNotNone(row)
-        for thumb in (row.small_thumb, row.medium_thumb, row.large_thumb):
+        for thumb in (row.small_thumb, row.large_thumb):
             self.assertEqual(bytes(thumb[:3]), b"\xff\xd8\xff")

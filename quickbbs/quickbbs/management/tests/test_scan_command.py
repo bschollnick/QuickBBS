@@ -10,11 +10,14 @@ from io import BytesIO, StringIO
 from unittest import mock
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from PIL import ExifTags, Image
 
-from filetypes.models import filetypes
+from interactive_fiction.models import Story
 from quickbbs.common import normalize_fqpn
 from quickbbs.management.commands.add_directories import add_directories
 from quickbbs.management.commands.add_files import add_files
@@ -26,14 +29,10 @@ from quickbbs.management.commands.scan import (
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import get_filetype
 from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
-
-
-def _get_ft(fileext: str) -> filetypes:
-    """Return filetypes object for a given extension."""
-    return filetypes.objects.get(fileext=fileext)
 
 
 class ScanCommandTestBase(AlbumsRootTestCase):
@@ -109,7 +108,7 @@ class TestHandleStartValidation(ScanCommandTestBase):
         """handle() deletes delete_pending FileIndex records before running any operation."""
         _, directory = DirectoryIndex.add_directory(self.albums_dir + os.sep)
         assert directory is not None
-        ft = _get_ft(".txt")
+        ft = get_filetype(".txt")
         FileIndex.objects.create(
             home_directory=directory,
             name="pending.txt",
@@ -287,7 +286,7 @@ class TestAddFilesIndependentValidation(ScanCommandTestBase):
         os.makedirs(present_path, exist_ok=True)
         _, directory = DirectoryIndex.add_directory(present_path + os.sep)
         assert directory is not None
-        ft = _get_ft(".txt")
+        ft = get_filetype(".txt")
         FileIndex.objects.create(
             home_directory=directory,
             name="nosha.txt",
@@ -380,6 +379,13 @@ class TestLinkRepair(ScanCommandTestBase):
             call_command("scan", "--verify_directories")
         operation.assert_called_once()
 
+    def test_thumbnail_operations_do_not_check_links(self) -> None:
+        """A scan that only handles thumbnails leaves link files alone."""
+        for operation in ("--add_thumbnails", "--verify_thumbnails", "--fix_rotated_thumbnails"):
+            with self.subTest(operation), mock.patch("quickbbs.management.commands.scan.repair_links") as repair:
+                call_command("scan", operation)
+                repair.assert_not_called()
+
     def test_repair_command_repairs_a_broken_link(self):
         """repair_link_targets gives a recorded link its target once the target exists."""
         call_command("scan", "--add_files")
@@ -444,6 +450,19 @@ class TestUnflaggedChanges(AlbumsRootTestCase):
         assert len(self.files("added")) == 3
         assert len(self.files("removed")) == 2
 
+    def test_hidden_directories_are_removed(self) -> None:
+        """Records of hidden directories are deleted by either verification, and no scan adds them back."""
+        hidden = os.path.join(self.albums_dir, "added", ".cache", "3.14")
+        os.makedirs(os.path.join(hidden, "deeper"))
+        for operation in ("--verify_files", "--verify_directories"):
+            with self.subTest(operation=operation):
+                with self.settings(IGNORE_DOT_FILES=False):
+                    DirectoryIndex.add_directory(os.path.join(hidden, "deeper"))
+                assert DirectoryIndex.objects.filter(fqpndirectory__contains="/.cache/").count() == 3
+                call_command("scan", operation)
+                assert not DirectoryIndex.objects.filter(fqpndirectory__contains="/.cache/").exists()
+                assert DirectoryIndex.objects.filter(fqpndirectory__endswith="/added/").exists()
+
     def test_add_files_rescans_only_flagged_directories(self) -> None:
         """An unflagged directory is skipped; once flagged, it is rescanned."""
         call_command("scan", "--add_files")
@@ -464,6 +483,59 @@ class TestUnflaggedChanges(AlbumsRootTestCase):
         assert len(self.files("added")) == 3
 
 
+class TestDeleteUnusedThumbnails(ScanCommandTestBase):
+    """scan --verify_thumbnails deletes only the thumbnails that nothing uses."""
+
+    @staticmethod
+    def _add_thumbnail(content: str, size: int = 5000) -> ThumbnailFiles:
+        """Create a thumbnail of `size` bytes for a file with this content."""
+        blob = b"x" * size
+        return ThumbnailFiles.objects.create(sha256_hash=hashlib.sha256(content.encode()).hexdigest(), small_thumb=blob, large_thumb=blob)
+
+    def _add_file(self, thumbnail: ThumbnailFiles, linked: bool) -> None:
+        """Create a file with the content of `thumbnail`, linked to it or not."""
+        name = f"{thumbnail.pk}.jpg"
+        FileIndex.objects.create(
+            home_directory=self.directory,
+            name=name,
+            file_sha256=thumbnail.sha256_hash,
+            unique_sha256=hashlib.sha256(name.encode()).hexdigest(),
+            lastscan=0.0,
+            lastmod=0.0,
+            filetype=get_filetype(".jpg"),
+            new_ftnail=thumbnail if linked else None,
+        )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.directory = self.add_directory()
+
+    def test_only_unused_thumbnails_are_deleted(self) -> None:
+        """Linked, linkable and cover thumbnails stay, whatever their size."""
+        linked, linkable, cover, small_cover = (self._add_thumbnail(name) for name in ("linked", "linkable", "cover", "small cover"))
+        ThumbnailFiles.objects.filter(pk=small_cover.pk).update(small_thumb=b"x")
+        self._add_file(linked, linked=True)
+        self._add_file(linkable, linked=False)
+        owner = get_user_model().objects.create_user(username="owner", password="x")
+        for number, thumbnail in enumerate((cover, small_cover)):
+            Story.objects.create(owner=owner, slug=f"game-{number}", title="A game", compiled_json={}, cover_thumbnail=thumbnail)
+        self._add_thumbnail("deleted file")
+        self._add_thumbnail("small, deleted file", size=1)
+
+        with CaptureQueriesContext(connection) as queries:
+            call_command("scan", "--verify_thumbnails")
+
+        assert set(ThumbnailFiles.objects.values_list("pk", flat=True)) == {linked.pk, linkable.pk, cover.pk, small_cover.pk}
+        assert not [query["sql"] for query in queries if '"large_thumb"' in query["sql"]], "a picture was read"
+
+    def test_max_count_limits_the_deletions(self) -> None:
+        """--max_count deletes at most that many thumbnails."""
+        for number in range(3):
+            self._add_thumbnail(f"deleted file {number}")
+        call_command("scan", "--verify_thumbnails", "--max_count=2")
+        assert ThumbnailFiles.objects.count() == 1
+
+
 class TestFixRotatedThumbnails(ScanCommandTestBase):
     """scan --fix_rotated_thumbnails remakes the thumbnails of rotated images only."""
 
@@ -475,7 +547,7 @@ class TestFixRotatedThumbnails(ScanCommandTestBase):
         with Image.new("RGB", (400, 300), color) as image:
             image.save(path, exif=exif)
         sha = hashlib.sha256(name.encode()).hexdigest()
-        thumbnail = ThumbnailFiles.objects.create(sha256_hash=sha, small_thumb=b"old", medium_thumb=b"old", large_thumb=b"old")
+        thumbnail = ThumbnailFiles.objects.create(sha256_hash=sha, small_thumb=b"old", large_thumb=b"old")
         return FileIndex.objects.create(
             home_directory=directory,
             name=name,
@@ -483,7 +555,7 @@ class TestFixRotatedThumbnails(ScanCommandTestBase):
             unique_sha256=hashlib.sha256(path.encode()).hexdigest(),
             lastscan=0.0,
             lastmod=0.0,
-            filetype=_get_ft(".jpg"),
+            filetype=get_filetype(".jpg"),
             new_ftnail=thumbnail,
         )
 

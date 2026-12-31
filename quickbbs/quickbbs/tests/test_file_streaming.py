@@ -11,7 +11,7 @@ from typing import cast
 from django.http import StreamingHttpResponse
 from django.test import AsyncRequestFactory, RequestFactory, SimpleTestCase
 
-from quickbbs.file_streaming import FILE_CHUNK_SIZE, file_chunks
+from quickbbs.file_streaming import FILE_CHUNK_SIZE, file_chunks, parse_range_header
 
 DATA = bytes(number % 251 for number in range(FILE_CHUNK_SIZE * 3 + 100))
 
@@ -88,3 +88,48 @@ class TestFileChunks(SimpleTestCase):
             asgi = StreamingHttpResponse(file_chunks(AsyncRequestFactory().get("/"), lambda: io.BytesIO(DATA), len(DATA)))
             assert b"".join(wsgi) == DATA
             assert asyncio.run(collect(asgi)) == DATA
+
+
+class TestParseRangeHeader(SimpleTestCase):
+    """`parse_range_header()` for a file of 1,000 bytes."""
+
+    def test_the_part_asked_for(self) -> None:
+        """The answer is the first byte and the byte after the last, within the file."""
+        for header, part in {
+            "bytes=0-99": (0, 100),
+            "bytes=0-0": (0, 1),
+            "bytes=500-": (500, 1000),
+            "bytes=0-9999": (0, 1000),
+            "bytes=-100": (900, 1000),
+            "bytes=-9999": (0, 1000),
+        }.items():
+            with self.subTest(header=header):
+                assert parse_range_header(header, 1000) == part
+
+    def test_a_range_with_nothing_in_it_starts_at_or_after_the_end(self) -> None:
+        """The caller answers these with a 416."""
+        for header in ("bytes=1000-", "bytes=1000-1100", "bytes=5000-6000", "bytes=-0"):
+            with self.subTest(header=header):
+                part = parse_range_header(header, 1000)
+                assert part is not None
+                assert part[0] >= 1000
+
+    def test_a_header_that_is_ignored(self) -> None:
+        """An invalid header, or one with several ranges, gets the whole file."""
+        for header in (
+            "",
+            "items=0-10",
+            "bytes=0-10,20-30",
+            "bytes=abc-def",
+            "bytes=500-100",
+            "bytes=-",
+            "bytes=--5",
+            "bytes=1_0-20",
+            f"bytes={'9' * 5000}-",
+        ):
+            with self.subTest(header=header):
+                assert parse_range_header(header, 1000) is None
+
+    def test_an_empty_file_is_sent_whole(self) -> None:
+        """No range fits an empty file, and some programs ask for one with every request."""
+        assert parse_range_header("bytes=0-", 0) is None

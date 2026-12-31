@@ -1,7 +1,7 @@
 ## Links & Aliases
 
 **Date Created:** 2026-07-09  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 QuickBBS can display "shortcut" entries in a gallery that point at another directory in the gallery tree.  Three file types are supported:
@@ -86,7 +86,7 @@ Use `ALIAS_MAPPING` whenever suffix matching alone is ambiguous or the directory
 
 ## Repairing Link Targets
 
-If aliases were indexed before an `ALIAS_MAPPING` entry existed, or the gallery tree has been reorganized, stored link targets can go stale.  Every `scan` re-resolves the link files in the database before its first operation and after its last one, and repairs those whose target can be found.
+If aliases were indexed before an `ALIAS_MAPPING` entry existed, or the gallery tree has been reorganized, stored link targets can go stale.  Every `scan` of directories or files re-resolves the link files in the database before its first operation and after its last one, and repairs those whose target can be found.
 
 The `repair_link_targets` management command does the same check on its own, after re-reading the folders that hold the links:
 

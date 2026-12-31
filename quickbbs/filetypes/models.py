@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 from django.db import models
 
+from frontend.serve_up import send_file_response
+
 if TYPE_CHECKING:
     from django.db.models.fields.related_descriptors import RelatedManager
 
@@ -89,8 +91,6 @@ class filetypes(models.Model):
         """
         # Create a fresh BytesIO object each time - FileResponse will close it after sending
         # Cannot use cached_property because Django closes the file handle after response
-        from frontend.serve_up import send_file_response
-
         icon_type = self if self.thumbnail else filetypes.return_filetype(".none")
         return send_file_response(
             filename=icon_type.icon_filename,

@@ -34,6 +34,9 @@ from thumbnails.models import (
 
 logger = logging.getLogger()
 
+# Requests for a size that is not listed get the small thumbnail.
+_STORED_SIZE_BY_REQUESTED_SIZE = {"small": "small", "medium": "large", "large": "large"}
+
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
 
 
@@ -148,7 +151,7 @@ def _send_stored_thumbnail(request: WSGIRequest, file: FileIndex, size: str) -> 
     Args:
         request: Django Request object
         file: The file whose thumbnail to send. It must not be marked as a generic icon.
-        size: Validated thumbnail size (small, medium, or large)
+        size: Validated thumbnail size (small or large)
 
     Returns:
         The response, or None when that size has not been generated.
@@ -182,7 +185,7 @@ def _serve_existing_thumbnail(request: WSGIRequest, sha256: str, thumbsize: str)
     Args:
         request: Django Request object
         sha256: The sha256 of the file - FileIndex object
-        thumbsize: Validated thumbnail size (small, medium, or large)
+        thumbsize: Validated thumbnail size (small or large)
 
     Returns:
         An HTTP response when the request can be satisfied without generation,
@@ -226,7 +229,7 @@ def thumbnail_file(request: WSGIRequest, sha256: str):
 
     Args:
         request: Django Request object. The optional ?size= query parameter
-            selects small (default), medium, or large.
+            selects small (default) or large; medium selects large.
         sha256: The file_sha256 of the FileIndex record.
 
     Returns:
@@ -236,9 +239,7 @@ def thumbnail_file(request: WSGIRequest, sha256: str):
         FileIndex exists for the hash.
     """
     sha256 = normalize_sha_input(sha256)
-    thumbsize = request.GET.get("size", "small").lower()
-    if thumbsize not in ("small", "medium", "large"):
-        thumbsize = "small"
+    thumbsize = _STORED_SIZE_BY_REQUESTED_SIZE.get(request.GET.get("size", "small").lower(), "small")
 
     response = _serve_existing_thumbnail(request, sha256, thumbsize)
     if response is not None:

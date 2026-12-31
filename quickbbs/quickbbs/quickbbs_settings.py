@@ -1,7 +1,6 @@
 """Application-specific settings and configuration for QuickBBS."""
 
 import os
-import re
 from pathlib import Path
 
 # Directory thumbnail priority filenames (without extensions)
@@ -105,11 +104,9 @@ REGISTRATION_OPEN = True
 #               HERE BE DRAGONS
 
 # Thumbnail size presets (width, height) used by the thumbnail generation system
-# "small" is used for gallery grid thumbnails, "medium" for lightbox previews,
-# "large" for full-screen viewing, "unknown" is the fallback
+# "small" is used for gallery grid thumbnails, "large" for the item page, "unknown" is the fallback
 IMAGE_SIZE = {
     "small": (200, 200),
-    "medium": (740, 740),
     "large": (1024, 1024),
     "unknown": (200, 200),
 }
@@ -239,29 +236,6 @@ BATCH_SIZES = {
     "db_write": 250,  # Writing/updating records to database
     "file_io": 100,  # File system operations (stat, hash calculation)
 }
-
-# Lazy builder for cover image Q object — avoids importing django.db.models.Q at settings time.
-# Built once on first access and cached.
-_DIRECTORY_COVER_QUERIES = None
-
-
-def get_directory_cover_queries():
-    """Return Q object for matching directory cover images (lazy-built, cached).
-
-    Returns:
-        Q object matching files where the name (without extension) matches any DIRECTORY_COVER_NAMES
-    """
-    global _DIRECTORY_COVER_QUERIES
-    if _DIRECTORY_COVER_QUERIES is None:
-        from django.db.models import Q
-
-        q = Q()
-        for cover_name in DIRECTORY_COVER_NAMES:
-            # Case-insensitive regex match: filename starts with cover_name followed by dot
-            q |= Q(name__iregex=rf"^{re.escape(cover_name)}\.")
-        _DIRECTORY_COVER_QUERIES = q
-    return _DIRECTORY_COVER_QUERIES
-
 
 #
 #   ┌──────────────────────────────────────────────────────────────────────────────┐

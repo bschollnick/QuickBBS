@@ -34,7 +34,7 @@ from django.urls import reverse
 from django.utils.html import format_html
 
 from filetypes.models import filetypes
-from frontend.serve_up import sanitize_filename_for_http
+from frontend.serve_up import build_ranged_response
 from quickbbs.common import (
     SORT_MATRIX,
     LinkTypeNotSupportedError,
@@ -287,7 +287,7 @@ class FileIndex(models.Model):
             .values() and .annotate() for files with 2+ duplicates. Always
             returns zero or one row.
         """
-        # TODO: if promoted to production, replace with
+        # NOTE: if promoted to production, replace with
         # `return_identical_files_count(sha) >= 2`; the values()/annotate()
         # shape is needless for a query returning at most one row.
         dupes = (
@@ -957,7 +957,7 @@ class FileIndex(models.Model):
         """Generate the URL for the thumbnail of the current item.
 
         Args:
-            size: Thumbnail size name ('small', 'medium', or 'large').
+            size: Thumbnail size name ('small' or 'large').
                 Invalid or None values fall back to 'small'.
 
         Returns:
@@ -1019,7 +1019,7 @@ class FileIndex(models.Model):
         file in 256 KB chunks under ASGI and WSGI alike, so worker memory stays
         flat regardless of file size. Requests without a Range
         header get a streaming 200; requests with a valid Range header get a
-        206 Partial Content. A browser that already has the current version
+        206 Partial Content, or a 416 when it starts after the end of the file. A browser that already has the current version
         gets a 304 from ConditionalGetMiddleware. The browser runs no scripts in
         an HTML file sent this way.
 
@@ -1027,19 +1027,12 @@ class FileIndex(models.Model):
             request: Django request object
 
         Returns:
-            StreamingHttpResponse (200 or 206) streaming the file content
+            The file's 200, 206 or 416 response
 
         Raises:
             Http404: If file not found
         """
         mtype = self.filetype.mimetype or "application/octet-stream"
-
-        # SECURITY: Sanitize filename to prevent header injection
-        safe_filename = sanitize_filename_for_http(self.name)
-
-        # Deferred: frontend.serve_up imports back into quickbbs modules
-        # pylint: disable-next=import-outside-toplevel
-        from frontend.serve_up import build_ranged_response
 
         try:
             file_stat = await sync_to_async(os.stat)(self.full_filepathname)
@@ -1051,7 +1044,7 @@ class FileIndex(models.Model):
             path=self.full_filepathname,
             file_stat=file_stat,
             content_type=mtype,
-            filename=safe_filename,
+            filename=self.name,
             expiration=settings.HTTP_CACHE_MAX_AGE,
         )
         self._block_scripts(response)

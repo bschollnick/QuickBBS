@@ -100,7 +100,7 @@
         {%- for item in items_to_display -%}
             {{ show_gallery_item_card(item, loop.index, sort, fromtimestamp, csrf_token, True) }}
         {%- else -%}
-            {% if favorites_only %}<p class="gallery-empty-message">You have no favorites in this folder. Click the star on an item in View All to add it.</p>{% endif %}
+            {% if favorites_only %}<p class="gallery-empty-message">You have no favorites in this folder or its subfolders. Click the star on an item in View All to add it.</p>{% endif %}
         {% endfor %}
     </div>
     {% else %}

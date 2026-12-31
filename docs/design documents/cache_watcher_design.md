@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-08  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-25
 
 **See also:** [`cache_watcher_erd.md`](cache_watcher_erd.md) for the entity-relationship
@@ -402,7 +402,7 @@ invalidated.
    restart:
    - Compute each path's directory SHA256 and batch-query `DirectoryIndex` for matches.
    - **Known directories** → `DirectoryIndex.invalidate_caches(...)`.
-   - **Paths with no `DirectoryIndex` row that are directories on disk** →
+   - **Paths with no `DirectoryIndex` row that are directories on disk, and not hidden** →
      `DirectoryIndex.add_directory()` creates a row, born `cache_invalidated=True` (the
      field's default). The new rows' parent directories are then invalidated, so each
      parent's subdirectory listing picks up the new entry on its next scan.

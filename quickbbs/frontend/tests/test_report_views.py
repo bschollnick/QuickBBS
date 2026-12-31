@@ -7,36 +7,11 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import Client
 
-from filetypes.models import filetypes
 from frontend.report_views import _get_duplicate_sha_data
 from frontend.tests.test_views import assert_not_login_redirect
-from quickbbs.models import DirectoryIndex, FileIndex
+from quickbbs.models import FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
-
-
-def _get_ft(fileext: str) -> filetypes:
-    """Return filetypes object for a given extension."""
-    return filetypes.objects.get(fileext=fileext)
-
-
-def _sha(prefix: str) -> str:
-    """Return a 64-char hex-like string padded with zeros."""
-    return (prefix + "0" * 64)[:64]
-
-
-def _make_fileindex(directory: DirectoryIndex, name: str, file_sha: str, unique_sha: str, ft: filetypes) -> FileIndex:
-    """Create a minimal FileIndex record without touching the filesystem."""
-    return FileIndex.objects.create(
-        home_directory=directory,
-        name=name,
-        file_sha256=file_sha,
-        unique_sha256=unique_sha,
-        lastscan=0.0,
-        lastmod=0.0,
-        filetype=ft,
-        delete_pending=False,
-        is_generic_icon=False,
-    )
+from quickbbs.tests.index_records import create_file_record, get_filetype, padded_sha
 
 
 class DuplicateReportTestBase(AlbumsRootTestCase):
@@ -45,15 +20,15 @@ class DuplicateReportTestBase(AlbumsRootTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.dir_obj = self.add_directory()
-        ft = _get_ft(".txt")
+        ft = get_filetype(".txt")
 
         # 6 files sharing one SHA — triggers the dupe_count__gt=5 filter.
-        self.dup_sha = _sha("dup")
+        self.dup_sha = padded_sha("dup")
         for i in range(6):
-            _make_fileindex(self.dir_obj, f"dup_{i}.txt", self.dup_sha, _sha(f"u{i}"), ft)
+            create_file_record(self.dir_obj, f"dup_{i}.txt", file_sha256=self.dup_sha, unique_sha256=padded_sha(f"u{i}"), filetype=ft)
 
         # A file with a unique SHA — must not appear in the report.
-        _make_fileindex(self.dir_obj, "unique.txt", _sha("solo"), _sha("usolo"), ft)
+        create_file_record(self.dir_obj, "unique.txt", file_sha256=padded_sha("solo"), unique_sha256=padded_sha("usolo"), filetype=ft)
 
 
 @pytest.mark.api

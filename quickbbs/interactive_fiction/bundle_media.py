@@ -17,20 +17,19 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import re
 import zlib
 from pathlib import Path
 from typing import IO, Any
 
 from django.conf import settings
-from django.http import HttpRequest, HttpResponse, StreamingHttpResponse
+from django.http import HttpRequest, HttpResponse
 from django.http.response import HttpResponseBase
 from django.utils.cache import get_conditional_response
 from ink_engine.discovery import mount_game
 from ink_engine.game_source import GameSource, GameSourceError, open_game_source
 from ink_engine.media_resolver import FilesystemMediaResolver, cover_image_path, prose_styles_path
 
-from quickbbs.file_streaming import file_chunks
+from quickbbs.file_streaming import ranged_file_response
 from quickbbs.MonitoredCache import ThreadSafeLRUCache
 from thumbnails.engine.engine import create_thumbnails_from_bytes
 from thumbnails.engine.exceptions import MediaProcessingError
@@ -310,7 +309,8 @@ def serve_member(request: HttpRequest, bundle_path: Path, member: str, *, cache_
 
     Returns:
         A 200, streamed for a picture or video, a 304 when the browser's copy is current, a 206
-        for a satisfied Range request, or 404 when the member is missing.
+        for a satisfied Range request, a 416 for one that starts after the end of the file, or 404
+        when the member is missing.
     """
     opened = open_member(bundle_path, member)
     if opened is None:
@@ -349,24 +349,16 @@ def _range_header(request: HttpRequest, etag: str | None) -> str:
 
 def _member_response(request: HttpRequest, handle: IO[bytes], size: int, *, content_type: str, range_header: str) -> HttpResponseBase:
     """Return the 200, 206 or 416 response for one open file, which it closes or streams."""
-    match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-    if not match:
-        whole = StreamingHttpResponse(file_chunks(request, lambda: handle, size), content_type=content_type)
-        whole["Content-Length"] = str(size)
-        return whole
-    start = int(match.group(1))
-    end = min(int(match.group(2)) if match.group(2) else size - 1, size - 1)
-    if start > end:
+
+    def move_to(start: int) -> IO[bytes]:
+        """Return the open file, positioned at the first byte to send."""
+        handle.seek(start)
+        return handle
+
+    response = ranged_file_response(request, move_to, size, content_type=content_type, range_header=range_header)
+    if response.status_code == 416:
         handle.close()
-        refused = HttpResponse(status=416)
-        refused["Content-Range"] = f"bytes */{size}"
-        return refused
-    handle.seek(start)
-    length = end - start + 1
-    partial = StreamingHttpResponse(file_chunks(request, lambda: handle, length), status=206, content_type=content_type)
-    partial["Content-Range"] = f"bytes {start}-{end}/{size}"
-    partial["Content-Length"] = str(length)
-    return partial
+    return response
 
 
 def build_cover_thumbnail(bundle_path: Path):
@@ -410,6 +402,6 @@ def build_cover_thumbnail(bundle_path: Path):
 
     row, _created = ThumbnailFiles.objects.update_or_create(
         sha256_hash=digest,
-        defaults={f"{size}_thumb": blobs.images.get(size) or None for size in ("small", "medium", "large")},
+        defaults={f"{size}_thumb": blobs.images.get(size) or None for size in ("small", "large")},
     )
     return row

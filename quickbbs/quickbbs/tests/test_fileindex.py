@@ -43,6 +43,7 @@ from django.conf import settings
 from django.test import TestCase
 
 from filetypes.models import filetypes
+from frontend.serve_up import sanitize_filename_for_http
 from quickbbs.common import normalize_fqpn, normalize_sha_input
 from quickbbs.directoryindex import update_database_from_disk
 from quickbbs.fileindex import (
@@ -52,10 +53,10 @@ from quickbbs.fileindex import (
     clear_fileindex_caches,
     fileindex_cache,
     fileindex_download_cache,
-    sanitize_filename_for_http,
 )
 from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import create_file_record, get_filetype, padded_sha
 from thumbnails.models import ThumbnailFiles
 
 pytestmark = pytest.mark.api
@@ -72,38 +73,12 @@ VERIFICATION_SUITE = normalize_fqpn(os.path.join(settings.ALBUMS_PATH, "albums",
 # ---------------------------------------------------------------------------
 
 
-def _get_ft(fileext: str) -> filetypes:
-    """Return filetypes object for a given extension."""
-    return filetypes.objects.get(fileext=fileext)
-
-
 def _make_dir(path: str) -> DirectoryIndex:
     """Create a real filesystem directory and register it in DirectoryIndex."""
     os.makedirs(path, exist_ok=True)
     _, di = DirectoryIndex.add_directory(path + "/")
     assert di is not None
     return di
-
-
-def _sha(prefix: str) -> str:
-    """Return a 64-char hex-like string padded with zeros."""
-    return (prefix + "0" * 64)[:64]
-
-
-def _make_fileindex(directory: DirectoryIndex, name: str, file_sha: str, unique_sha: str, ft: filetypes, **kwargs) -> FileIndex:
-    """Create a minimal FileIndex record without touching the filesystem."""
-    return FileIndex.objects.create(
-        home_directory=directory,
-        name=name,
-        file_sha256=file_sha,
-        unique_sha256=unique_sha,
-        lastscan=0.0,
-        lastmod=0.0,
-        filetype=ft,
-        delete_pending=False,
-        is_generic_icon=False,
-        **kwargs,
-    )
 
 
 # ===========================================================================
@@ -178,7 +153,7 @@ class TestFromFilesystem(AlbumsRootTestCase):
         """Create a DirectoryIndex for the verification suite."""
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft_none = _get_ft(".none")
+        self.ft_none = get_filetype(".none")
 
     def _vs_path(self, filename: str) -> Path:
         return Path(VERIFICATION_SUITE) / filename
@@ -346,7 +321,7 @@ class TestReturnIdenticalFilesCount(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
         self.sha = "a" * 64
 
     def test_returns_zero_for_unknown_sha(self):
@@ -355,19 +330,19 @@ class TestReturnIdenticalFilesCount(AlbumsRootTestCase):
 
     def test_returns_one_for_single_file(self):
         """Returns 1 when exactly one file has the given SHA."""
-        _make_fileindex(self.dir_obj, "a.txt", self.sha, "u" * 64, self.ft)
+        create_file_record(self.dir_obj, "a.txt", file_sha256=self.sha, unique_sha256="u" * 64, filetype=self.ft)
         assert FileIndex.return_identical_files_count(self.sha) == 1
 
     def test_returns_count_for_duplicates(self):
         """Returns 3 when three files share the same SHA."""
         for i in range(3):
-            _make_fileindex(self.dir_obj, f"file{i}.txt", self.sha, _sha(f"u{i}"), self.ft)
+            create_file_record(self.dir_obj, f"file{i}.txt", file_sha256=self.sha, unique_sha256=padded_sha(f"u{i}"), filetype=self.ft)
         assert FileIndex.return_identical_files_count(self.sha) == 3
 
     def test_counts_only_matching_sha(self):
         """Does not count files with a different SHA."""
-        _make_fileindex(self.dir_obj, "a.txt", self.sha, "u1" + "x" * 62, self.ft)
-        _make_fileindex(self.dir_obj, "b.txt", "b" * 64, "u2" + "x" * 62, self.ft)
+        create_file_record(self.dir_obj, "a.txt", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
+        create_file_record(self.dir_obj, "b.txt", file_sha256="b" * 64, unique_sha256="u2" + "x" * 62, filetype=self.ft)
         assert FileIndex.return_identical_files_count(self.sha) == 1
 
 
@@ -383,19 +358,19 @@ class TestReturnListAllIdenticalFilesBySha(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
         self.sha = "d" * 64
 
     def test_empty_for_no_duplicates(self):
         """Returns empty queryset when fewer than 2 files share SHA."""
-        _make_fileindex(self.dir_obj, "a.txt", self.sha, "u1" + "x" * 62, self.ft)
+        create_file_record(self.dir_obj, "a.txt", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
         result = FileIndex.return_list_all_identical_files_by_sha(self.sha)
         assert result.count() == 0
 
     def test_returns_entry_for_two_duplicates(self):
         """Returns one summary row when 2 files share SHA."""
         for i in range(2):
-            _make_fileindex(self.dir_obj, f"f{i}.txt", self.sha, _sha(f"u{i}"), self.ft)
+            create_file_record(self.dir_obj, f"f{i}.txt", file_sha256=self.sha, unique_sha256=padded_sha(f"u{i}"), filetype=self.ft)
         result = FileIndex.return_list_all_identical_files_by_sha(self.sha)
         assert result.count() == 1
         row = result.first()
@@ -405,7 +380,7 @@ class TestReturnListAllIdenticalFilesBySha(AlbumsRootTestCase):
     def test_dupe_count_correct_for_three(self):
         """dupe_count is 3 when 3 files share SHA."""
         for i in range(3):
-            _make_fileindex(self.dir_obj, f"f{i}.txt", self.sha, _sha(f"u{i}"), self.ft)
+            create_file_record(self.dir_obj, f"f{i}.txt", file_sha256=self.sha, unique_sha256=padded_sha(f"u{i}"), filetype=self.ft)
         result = FileIndex.return_list_all_identical_files_by_sha(self.sha)
         assert result.first()["dupe_count"] == 3
 
@@ -422,12 +397,12 @@ class TestGetIdenticalFileEntriesBySha(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
         self.sha = "e" * 64
 
     def test_returns_name_and_directory(self):
         """Each row contains name and home_directory__fqpndirectory."""
-        _make_fileindex(self.dir_obj, "alpha.txt", self.sha, "u1" + "x" * 62, self.ft)
+        create_file_record(self.dir_obj, "alpha.txt", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
         result = list(FileIndex.get_identical_file_entries_by_sha(self.sha))
         assert len(result) == 1
         assert "name" in result[0]
@@ -435,7 +410,7 @@ class TestGetIdenticalFileEntriesBySha(AlbumsRootTestCase):
 
     def test_name_matches(self):
         """Returned name matches the created record."""
-        _make_fileindex(self.dir_obj, "beta.txt", self.sha, "u2" + "x" * 62, self.ft)
+        create_file_record(self.dir_obj, "beta.txt", file_sha256=self.sha, unique_sha256="u2" + "x" * 62, filetype=self.ft)
         result = list(FileIndex.get_identical_file_entries_by_sha(self.sha))
         names = [r["name"] for r in result]
         assert "beta.txt" in names
@@ -458,7 +433,7 @@ class TestFindFilesWithoutSha(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
 
     def test_finds_file_with_null_sha(self):
         """Files with null file_sha256 are returned."""
@@ -479,7 +454,7 @@ class TestFindFilesWithoutSha(AlbumsRootTestCase):
 
     def test_excludes_file_with_sha(self):
         """Files with a SHA are not returned."""
-        _make_fileindex(self.dir_obj, "has_sha.txt", "f" * 64, "g" * 64, self.ft)
+        create_file_record(self.dir_obj, "has_sha.txt", file_sha256="f" * 64, unique_sha256="g" * 64, filetype=self.ft)
         result = FileIndex.find_files_without_sha()
         pks = list(result.values_list("pk", flat=True))
         # Should not contain any file that has a sha
@@ -534,12 +509,12 @@ class TestSetGenericIconForSha(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
         self.sha = "c" * 64
 
     def test_sets_is_generic_icon_true(self):
         """Sets is_generic_icon=True for all files with matching SHA."""
-        rec = _make_fileindex(self.dir_obj, "a.txt", self.sha, "u1" + "x" * 62, self.ft)
+        rec = create_file_record(self.dir_obj, "a.txt", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
         assert rec.is_generic_icon is False
         FileIndex.set_generic_icon_for_sha(self.sha, is_generic=True, clear_cache=False)
         rec.refresh_from_db()
@@ -547,7 +522,7 @@ class TestSetGenericIconForSha(AlbumsRootTestCase):
 
     def test_sets_is_generic_icon_false(self):
         """Sets is_generic_icon=False for files previously marked generic."""
-        rec = _make_fileindex(self.dir_obj, "b.txt", self.sha, "u2" + "x" * 62, self.ft)
+        rec = create_file_record(self.dir_obj, "b.txt", file_sha256=self.sha, unique_sha256="u2" + "x" * 62, filetype=self.ft)
         FileIndex.objects.filter(pk=rec.pk).update(is_generic_icon=True)
         FileIndex.set_generic_icon_for_sha(self.sha, is_generic=False, clear_cache=False)
         rec.refresh_from_db()
@@ -555,7 +530,9 @@ class TestSetGenericIconForSha(AlbumsRootTestCase):
 
     def test_updates_all_files_with_sha(self):
         """Updates all records sharing the SHA, not just one."""
-        recs = [_make_fileindex(self.dir_obj, f"f{i}.txt", self.sha, _sha(f"u{i}"), self.ft) for i in range(3)]
+        recs = [
+            create_file_record(self.dir_obj, f"f{i}.txt", file_sha256=self.sha, unique_sha256=padded_sha(f"u{i}"), filetype=self.ft) for i in range(3)
+        ]
         count = FileIndex.set_generic_icon_for_sha(self.sha, is_generic=True, clear_cache=False)
         assert count == 3
         for rec in recs:
@@ -565,7 +542,7 @@ class TestSetGenericIconForSha(AlbumsRootTestCase):
     def test_returns_updated_count(self):
         """Returns the number of records updated."""
         for i in range(2):
-            _make_fileindex(self.dir_obj, f"g{i}.txt", self.sha, _sha(f"v{i}"), self.ft)
+            create_file_record(self.dir_obj, f"g{i}.txt", file_sha256=self.sha, unique_sha256=padded_sha(f"v{i}"), filetype=self.ft)
         count = FileIndex.set_generic_icon_for_sha(self.sha, is_generic=True, clear_cache=False)
         assert count == 2
 
@@ -587,7 +564,7 @@ class TestLinkToThumbnail(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".jpg")
+        self.ft = get_filetype(".jpg")
         self.sha = "t" * 64
         # Create a minimal ThumbnailFiles record
         self.thumbnail = ThumbnailFiles.objects.create(
@@ -596,7 +573,7 @@ class TestLinkToThumbnail(AlbumsRootTestCase):
 
     def test_links_unlinked_record(self):
         """Links a FileIndex record that has no thumbnail."""
-        rec = _make_fileindex(self.dir_obj, "photo.jpg", self.sha, "u1" + "x" * 62, self.ft)
+        rec = create_file_record(self.dir_obj, "photo.jpg", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
         has_unlinked, count = FileIndex.link_to_thumbnail(self.sha, self.thumbnail)
         assert has_unlinked is True
         assert count == 1
@@ -605,7 +582,7 @@ class TestLinkToThumbnail(AlbumsRootTestCase):
 
     def test_already_linked_not_updated(self):
         """Records already linked to a thumbnail are not re-linked."""
-        rec = _make_fileindex(self.dir_obj, "photo.jpg", self.sha, "u1" + "x" * 62, self.ft)
+        rec = create_file_record(self.dir_obj, "photo.jpg", file_sha256=self.sha, unique_sha256="u1" + "x" * 62, filetype=self.ft)
         # Pre-link it
         FileIndex.objects.filter(pk=rec.pk).update(new_ftnail=self.thumbnail)
         has_unlinked, count = FileIndex.link_to_thumbnail(self.sha, self.thumbnail)
@@ -614,7 +591,9 @@ class TestLinkToThumbnail(AlbumsRootTestCase):
 
     def test_links_multiple_records(self):
         """All unlinked records sharing the SHA are linked."""
-        recs = [_make_fileindex(self.dir_obj, f"p{i}.jpg", self.sha, _sha(f"u{i}"), self.ft) for i in range(3)]
+        recs = [
+            create_file_record(self.dir_obj, f"p{i}.jpg", file_sha256=self.sha, unique_sha256=padded_sha(f"u{i}"), filetype=self.ft) for i in range(3)
+        ]
         has_unlinked, count = FileIndex.link_to_thumbnail(self.sha, self.thumbnail)
         assert has_unlinked is True
         assert count == 3
@@ -635,10 +614,10 @@ class TestGetBySha256(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
         self.file_sha = "f" * 64
         self.unique_sha = "g" * 64
-        self.rec = _make_fileindex(self.dir_obj, "test.txt", self.file_sha, self.unique_sha, self.ft)
+        self.rec = create_file_record(self.dir_obj, "test.txt", file_sha256=self.file_sha, unique_sha256=self.unique_sha, filetype=self.ft)
         # Clear fileindex cache before and after each test
         fileindex_cache.clear()
         self.addCleanup(fileindex_cache.clear)
@@ -770,7 +749,7 @@ class TestProcessTextContent(AlbumsRootTestCase):
     def _text_file(self, name: str, content: bytes, extension: str = ".txt") -> FileIndex:
         """Write a file and return an unsaved record for it."""
         Path(self.albums_dir, name).write_bytes(content)
-        return FileIndex(name=name, home_directory=self.directory, filetype=_get_ft(extension))
+        return FileIndex(name=name, home_directory=self.directory, filetype=get_filetype(extension))
 
     def test_non_ascii_text_after_the_detected_part(self) -> None:
         """A file whose first ENCODING_DETECT_READ_SIZE bytes are ASCII is read as UTF-8."""
@@ -870,34 +849,34 @@ class TestFileIndexProperties(AlbumsRootTestCase):
     def setUp(self):
         super().setUp()
         self.dir_obj = self.add_directory()
-        self.ft = _get_ft(".txt")
+        self.ft = get_filetype(".txt")
 
     def test_fqpndirectory_matches_directory(self):
         """fqpndirectory returns the parent directory's fqpndirectory."""
-        rec = _make_fileindex(self.dir_obj, "test.txt", "a" * 64, "b" * 64, self.ft)
+        rec = create_file_record(self.dir_obj, "test.txt", file_sha256="a" * 64, unique_sha256="b" * 64, filetype=self.ft)
         # Fetch with select_related so home_directory is loaded
         rec = FileIndex.objects.select_related("home_directory").get(pk=rec.pk)
         assert rec.fqpndirectory == self.dir_obj.fqpndirectory
 
     def test_full_filepathname_combines_dir_and_name(self):
         """full_filepathname is directory path + filename."""
-        rec = _make_fileindex(self.dir_obj, "myfile.txt", "a" * 64, "b" * 64, self.ft)
+        rec = create_file_record(self.dir_obj, "myfile.txt", file_sha256="a" * 64, unique_sha256="b" * 64, filetype=self.ft)
         rec = FileIndex.objects.select_related("home_directory").get(pk=rec.pk)
         assert rec.full_filepathname == self.dir_obj.fqpndirectory + "myfile.txt"
 
     def test_fqpndirectory_raises_for_orphan(self):
         """fqpndirectory raises ValueError when home_directory is None."""
-        rec = _make_fileindex(self.dir_obj, "orphan.txt", "a" * 64, "b" * 64, self.ft)
+        rec = create_file_record(self.dir_obj, "orphan.txt", file_sha256="a" * 64, unique_sha256="b" * 64, filetype=self.ft)
         rec.home_directory = None  # Simulate orphan without saving
         with self.assertRaises(ValueError):
             _ = rec.fqpndirectory
 
     def test_get_file_counts_returns_none(self):
         """get_file_counts returns None (Null Object pattern for templates)."""
-        rec = _make_fileindex(self.dir_obj, "test.txt", "a" * 64, "b" * 64, self.ft)
+        rec = create_file_record(self.dir_obj, "test.txt", file_sha256="a" * 64, unique_sha256="b" * 64, filetype=self.ft)
         assert rec.get_file_counts() is None
 
     def test_get_dir_counts_returns_none(self):
         """get_dir_counts returns None (Null Object pattern for templates)."""
-        rec = _make_fileindex(self.dir_obj, "test.txt", "a" * 64, "b" * 64, self.ft)
+        rec = create_file_record(self.dir_obj, "test.txt", file_sha256="a" * 64, unique_sha256="b" * 64, filetype=self.ft)
         assert rec.get_dir_counts() is None

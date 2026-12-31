@@ -1,3 +1,5 @@
+"""Standalone script that files pictures into folders named after the person in the file name."""
+
 from __future__ import annotations
 
 import os
@@ -7,7 +9,8 @@ from pathlib import Path
 
 # Pre-compiled regex patterns for name extraction
 _PREFIX_RE = re.compile(
-    r"^(Miss|Mr|Mrs|Ms|Dr|Classic|Young|Cute|Happy|Gorgeous|Goddess|English\s+actress|Indian\s+Bollywood\s+Actress|Favourite\s+redhead|singer|beautiful)\s+",
+    r"^(Miss|Mr|Mrs|Ms|Dr|Classic|Young|Cute|Happy|Gorgeous|Goddess|English\s+actress"
+    r"|Indian\s+Bollywood\s+Actress|Favourite\s+redhead|singer|beautiful)\s+",
     re.IGNORECASE,
 )
 _AGE_YEARS_OLD_RE = re.compile(r"\b\d{1,2}\s+year[s]?-old\b", re.IGNORECASE)

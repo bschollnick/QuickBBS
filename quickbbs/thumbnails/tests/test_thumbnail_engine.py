@@ -127,7 +127,7 @@ class TestWhitecheckGate(AlbumsRootTestCase):
     @override_settings(MAC_OPTIMIZATION_WHITECHECK=False)
     def test_whitecheck_disabled_stores_white_result(self):
         """With the gate off (default), an all-white result is kept as-is."""
-        white_result = ThumbnailResult({"small": self.white, "medium": self.white, "large": self.white}, "JPEG")
+        white_result = ThumbnailResult({"small": self.white, "large": self.white}, "JPEG")
         with mock.patch("thumbnails.models.create_thumbnails_from_path", return_value=white_result) as generator:
             thumbnail = self._generate()
         assert generator.call_count == 1
@@ -137,8 +137,8 @@ class TestWhitecheckGate(AlbumsRootTestCase):
     def test_whitecheck_regenerates_once_and_logs(self):
         """With the gate on, a white result triggers one logged retry via the
         cross-platform backend, and the retry's output is stored."""
-        white_result = ThumbnailResult({"small": self.white, "medium": self.white, "large": self.white}, "JPEG")
-        normal_result = ThumbnailResult({"small": self.normal, "medium": self.normal, "large": self.normal}, "JPEG")
+        white_result = ThumbnailResult({"small": self.white, "large": self.white}, "JPEG")
+        normal_result = ThumbnailResult({"small": self.normal, "large": self.normal}, "JPEG")
         with (
             mock.patch(
                 "thumbnails.models.create_thumbnails_from_path",
@@ -156,7 +156,7 @@ class TestWhitecheckGate(AlbumsRootTestCase):
     @override_settings(MAC_OPTIMIZATION_WHITECHECK=True)
     def test_whitecheck_accepts_retry_result_even_if_still_white(self):
         """The retry result is used unconditionally — no second check, no loop."""
-        white_result = ThumbnailResult({"small": self.white, "medium": self.white, "large": self.white}, "JPEG")
+        white_result = ThumbnailResult({"small": self.white, "large": self.white}, "JPEG")
         with mock.patch(
             "thumbnails.models.create_thumbnails_from_path",
             side_effect=[white_result, ThumbnailResult(dict(white_result.images), "JPEG")],
@@ -168,7 +168,7 @@ class TestWhitecheckGate(AlbumsRootTestCase):
     @override_settings(MAC_OPTIMIZATION_WHITECHECK=True)
     def test_whitecheck_skips_normal_results(self):
         """A non-white result passes through without any retry."""
-        normal_result = ThumbnailResult({"small": self.normal, "medium": self.normal, "large": self.normal}, "JPEG")
+        normal_result = ThumbnailResult({"small": self.normal, "large": self.normal}, "JPEG")
         with mock.patch("thumbnails.models.create_thumbnails_from_path", return_value=normal_result) as generator:
             thumbnail = self._generate()
         assert generator.call_count == 1

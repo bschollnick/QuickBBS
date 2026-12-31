@@ -12,6 +12,7 @@ import logging
 import os
 import time
 
+from django.conf import settings
 from django.db import DatabaseError, close_old_connections
 
 from quickbbs.common import normalize_fqpn
@@ -134,9 +135,12 @@ def add_directories(max_count: int = 0, start_path: str | None = None) -> None:
     start_time = time.time()
     reached_max = False
 
-    for root, _, _ in os.walk(albums_root):
+    for root, subdirectory_names, _ in os.walk(albums_root):
         if reached_max:
             break
+        if settings.IGNORE_DOT_FILES:
+            # os.walk() does not enter a directory removed from this list.
+            subdirectory_names[:] = [name for name in subdirectory_names if not name.startswith(".")]
 
         normalized_root = normalize_fqpn(root)
         batch_paths.append(normalized_root)

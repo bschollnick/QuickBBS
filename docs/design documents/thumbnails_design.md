@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-10  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`thumbnails_erd.md`](thumbnails_erd.md) for the entity-relationship
@@ -45,8 +45,8 @@ everything else it tracks. That duplication is where the real cost is, not raw d
   `open()`/`read()` after the same row lookup, not replace it.
 - **Consequence: a read fetches only the size it serves.** Every read path selects
   only the blob column it needs: the serving fast path loads just the requested size,
-  and `get_or_create_thumbnail_record()` defers all three blob columns. A small
-  thumbnail request never transfers the medium or large bytes.
+  and `get_or_create_thumbnail_record()` defers both blob columns. A small
+  thumbnail request never transfers the large bytes.
 
 ### 1.2 GPU acceleration is an accelerator, never a requirement
 
@@ -122,8 +122,8 @@ It answers three questions:
   `FastImageProcessor`
 - **How do I serve one?** — `ThumbnailFiles.send_thumbnail()` and the two HTTP views
 
-Thumbnails are stored as raw JPEG bytes across three columns (`small_thumb`,
-`medium_thumb`, `large_thumb`) on one row per distinct file content (Section 1.1); there is no
+Thumbnails are stored as raw JPEG bytes across two columns (`small_thumb` and
+`large_thumb`) on one row per distinct file content (Section 1.1); there is no
 on-disk thumbnail cache.
 
 ---
@@ -159,7 +159,7 @@ HTTP request
                         │
                         ▼
               ThumbnailFiles (model)
-              small_thumb / medium_thumb / large_thumb  ← bytes stored in the database
+              small_thumb / large_thumb  ← bytes stored in the database
               FileIndex.new_ftnail  ← foreign key linked
 ```
 
@@ -219,7 +219,7 @@ class AbstractBackend(ABC):
 ```
 
 Every backend returns a `ThumbnailResult` (defined beside `AbstractBackend`):
-`images` maps each size name (`"small"`, `"medium"`, `"large"`) to the encoded bytes,
+`images` maps each size name (`"small"`, `"large"`) to the encoded bytes,
 `format` names their encoding, and `duration` is the source video's length in seconds,
 or `None` for a still image or PDF. This shared return value is what lets
 `FastImageProcessor` (Section 4.3) call any backend identically regardless of input source.
@@ -317,8 +317,7 @@ largest thumbnail. Other formats are decoded in full.
 **`render_sizes()`** auto-orients via EXIF before any conversion, because compositing onto
 a white background drops the EXIF data. It then generates sizes largest-first,
 resizing each from the *previous* thumbnail rather than from a fresh copy of the
-original — the source for the medium thumbnail is the already-downsampled large one, and
-so on. Resizing a smaller image is faster, and the quality lost by resizing an
+original — the source for the small thumbnail is the already-downsampled large one. Resizing a smaller image is faster, and the quality lost by resizing an
 already-downsampled image is small next to the JPEG encoding each thumbnail receives.
 Each size is encoded once from its in-memory image, so no JPEG is decoded and
 re-encoded along the chain.
@@ -464,13 +463,13 @@ auto-increment `id`.
 | Field | Type | Notes |
 |---|---|---|
 | `sha256_hash` | `CharField`, unique, indexed, nullable | Content SHA256 of the source file |
-| `small_thumb` / `medium_thumb` / `large_thumb` | `BinaryField(null=True)` | JPEG bytes; `NULL` is the only "no data" state — a `CheckConstraint` (`thumbnails_no_empty_blobs`) forbids empty-bytes rows so nothing can silently escape the missing-thumbnail index below |
+| `small_thumb` / `large_thumb` | `BinaryField(null=True)` | JPEG bytes; `NULL` is the only "no data" state — a `CheckConstraint` (`thumbnails_no_empty_blobs`) forbids empty-bytes rows so nothing can silently escape the missing-thumbnail index below |
 
 **Partial indexes:**
 
 | Index | Condition | Purpose |
 |---|---|---|
-| `thumbnails_has_small_idx` | `small_thumb IS NOT NULL` (excluding `b""`) | Fast existence check — only `small_thumb` drives generation decisions; medium/large existence is never queried standalone |
+| `thumbnails_has_small_idx` | `small_thumb IS NOT NULL` (excluding `b""`) | Fast existence check — only `small_thumb` drives generation decisions; `large_thumb` existence is never queried standalone |
 | `thumbnails_small_missing_idx` | `small_thumb IS NULL` | Lets missing-thumbnail lookups read the small set of not-yet-generated rows directly, instead of probing this table once per file in a directory |
 
 This app keeps no lookup cache of its own for `ThumbnailFiles` rows — see Section 1.3 for the
@@ -506,7 +505,7 @@ that a thumbnail is missing.
    successful retry clears the generic mark on every copy of the content.
 7. Dispatch by filetype, with the selector `"auto"` for an image, `"corevideo"` for a
    video and `"pdf"` for a PDF; check the small thumbnail isn't empty, and store the
-   three blobs. A file whose type never gets a rendered thumbnail (text, archives, and
+   two blobs. A file whose type never gets a rendered thumbnail (text, archives, and
    similar) is marked generic here and no generation is attempted at all (Section 1.5).
    A link file (`.link`, `.alias`, `.lnk`) is skipped entirely — no blobs, no generic mark; the
    view layer resolves it to the linked directory's cover thumbnail instead
@@ -543,11 +542,11 @@ browser displays — or, transparently, the generic icon instead, if that's what
 file resolves to.
 
 **What is its purpose?** Instance method on `ThumbnailFiles`: returns a `FileResponse`
-for one requested size (`small`, `medium`, or `large`).
+for one requested size (`small` or `large`).
 
 If the resolved `FileIndex` is marked generic (either `is_generic_icon` or
 `filetype.generic`), delegates straight to the filetype's own fallback icon instead of
-this file's thumbnail — it never reads `small_thumb`/`medium_thumb`/`large_thumb` in
+this file's thumbnail — it never reads `small_thumb`/`large_thumb` in
 that case. Otherwise it builds a fresh `io.BytesIO` from the requested blob on every
 call — Django closes the stream after sending, so a cached stream would already be
 exhausted on the second request — and raises `ThumbnailGenerationError` if the blob is
@@ -637,10 +636,10 @@ in the Django administration site, without dumping raw unreadable binary data on
 screen.
 
 **What is its purpose?** Defines `AdminThumbnail_Files`, the standard `ModelAdmin` for
-`ThumbnailFiles`. `small_thumb`/`medium_thumb`/`large_thumb` are replaced in the
-list and detail views by computed `sthumb`/`mthumb`/`lthumb` columns showing the first
+`ThumbnailFiles`. `small_thumb`/`large_thumb` are replaced in the
+list and detail views by computed `sthumb`/`lthumb` columns showing the first
 25 bytes as a preview string — the raw blobs are unreadable and unnecessarily heavy to
-render on an administration page. A `download_thumbnails` action bundles every size for the
+render on an administration page. A `download_thumbnails` action bundles both sizes for the
 selected rows into an in-memory ZIP, named `<sha256>_<size>.jpg`.
 
 ---

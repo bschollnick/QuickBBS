@@ -37,7 +37,6 @@ if file_by_file_sha.exists():
         if f.new_ftnail:
             print(f"     ThumbnailFiles ID: {f.new_ftnail.id}")
             print(f"     small_thumb exists: {bool(f.new_ftnail.small_thumb)}")
-            print(f"     medium_thumb exists: {bool(f.new_ftnail.medium_thumb)}")
             print(f"     large_thumb exists: {bool(f.new_ftnail.large_thumb)}")
 
 # Check FileIndex - unique_sha256
@@ -58,7 +57,6 @@ if thumb_records.exists():
     for t in thumb_records:
         print(f"   - ID: {t.id}")
         print(f"     small_thumb exists: {bool(t.small_thumb)}")
-        print(f"     medium_thumb exists: {bool(t.medium_thumb)}")
         print(f"     large_thumb exists: {bool(t.large_thumb)}")
         # Check how many FileIndex records reference this thumbnail
         file_refs = FileIndex.objects.filter(file_sha256=SHA)

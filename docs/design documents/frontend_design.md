@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick  
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-30  
+**Last Updated:** 2026-12-31  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`frontend_erd.md`](frontend_erd.md) for the entity-relationship diagram;
@@ -266,9 +266,9 @@ views.py  (sync views; download_file is async)
 before the gallery tries to use it, rather than leaving each caller to configure it
 on its own.
 
-**What is its purpose?** `AppConfig` subclass whose `ready()` calls `configure_pil()`
-(from `quickbbs.settings`) to set PIL/Pillow global options before any image
-operations can occur.
+**What is its purpose?** `AppConfig` subclass whose `ready()` sets Pillow's
+process-wide options from `PIL_MAX_IMAGE_PIXELS` and `PIL_LOAD_TRUNCATED_IMAGES`
+in the settings, before any image operations can occur.
 
 ---
 
@@ -306,8 +306,9 @@ thumbnails, that work is enqueued *after* the layout is read, so generating thum
 never invalidates the layout that requested them.
 
 A logged-in user sees two tabs above the items. **View All** is everything in the
-directory. **Favorites** (`?view=favorites`) is only what this user favorited directly
-inside it, with pages of its own. The page links and the sort menu stay in the open tab.
+directory. **Favorites** (`?view=favorites`) is only what this user favorited inside it
+and its subdirectories, at any depth, with pages of its own. Opening the tab checks only
+the open directory for changes on disk. The page links and the sort menu stay in the open tab.
 Favorites do not change the order of View All, so the order, the previous and next
 folder links, and the Go Up page are the same for every user. Go Up always opens View
 All, at the page that lists the folder. Anonymous visitors have no tabs, and
@@ -329,7 +330,7 @@ that hold until the filesystem watchdog reports a change.
       layout_manager() — paginated SHA lists (cached)
       dirs_in_dir() filtered by layout SHA list — cards read cached file/dir counts
       files_in_dir() filtered by layout SHA list — split into files + links
-    Favorites: _favorites_page() — this user's favorites in the directory
+    Favorites: _favorites_page() — this user's favorites in the directory and its subdirectories
  8. page_in_parent() — the page that Go Up opens
  9. get_prev_next_siblings() — prev/next directory URIs
 10. _check_and_enqueue_missing_thumbnails() — enqueue thumbnail tasks
@@ -521,7 +522,7 @@ Raises `Http404` when no identifier is supplied or no matching file exists.
 | `create_search_regex_pattern(text)` | Separator-agnostic regex builder (see above) |
 | `_regex_search(...)` | Case-insensitive regex query, plus optional prefetch and order |
 | `_directory_page(directory, user, context)` | One page of everything in a directory: the View All tab |
-| `_favorites_page(user, sort, page_number, directory)` | One page of a user's favorites: the Favorites tab, or the All Favorites page (`favorites_view`) when no directory is given |
+| `_favorites_page(user, sort, page_number, directory)` | One page of a user's favorites: the Favorites tab (a directory and its subdirectories), or the All Favorites page (`favorites_view`) when no directory is given |
 | `get_search_results(...)` | Builds the directory and file search querysets |
 | `_get_paginated_search_results(...)` | Page-clamped, COUNT-then-slice SHA fetch for search |
 
@@ -780,24 +781,23 @@ serves those partial requests: it reads only the requested span, in chunks, and 
 back which span it sent so the browser can position the playhead correctly. A
 two-gigabyte file and a two-megabyte one cost the same in memory.
 
-A request with no range, or one that cannot be satisfied as written, is answered with
-the whole file as a stream rather than an error — the viewer still gets their video
-(Section 1.8).
+A request with no range, or one that is not a single valid range, is answered with
+the whole file — the viewer still gets their video (Section 1.8). A range that starts
+after the end of the file gets a `416 Range Not Satisfiable` with no content.
 
-Returns a `StreamingHttpResponse` backed by `quickbbs.file_streaming.file_chunks()`,
+`quickbbs.file_streaming.ranged_file_response()` builds the response. The file is sent by `quickbbs.file_streaming.file_chunks()`,
 which reads `FILE_CHUNK_SIZE` = 256 KB at a time, and reads nothing for a `HEAD` request. It returns an asynchronous iterator
 for an ASGI request (Hypercorn) and an ordinary one for a WSGI request (`runserver`):
 Django loads the whole file into memory when the iterator does not match the server.
 Used by `FileIndex.async_inline_sendfile()`; bundled games' pictures and videos use
-`file_chunks()` too.
+`ranged_file_response()` too.
 
 Supports both full-file (`200 OK`) and byte-range (`206 Partial Content`) requests, and
 always sets `Accept-Ranges: bytes` and an explicit `Content-Length`. Django's
 `content_disposition_header()` writes the filename header, which escapes quotes and
 encodes names that are not plain ASCII. The Range header
-is parsed by `_parse_range_header()`, which handles suffix form (`bytes=-N`) but
-rejects multipart ranges (browsers never send them for video); an unparseable or
-unsatisfiable header degrades to a streaming 200 rather than a 416.
+is parsed by `file_streaming.parse_range_header()`, which handles suffix form (`bytes=-N`)
+and ignores a request for several ranges (browsers never send them for video).
 
 Every response carries the file's modification date as `Last-Modified`, so
 `ConditionalGetMiddleware` answers `304 Not Modified` when the browser's copy is
@@ -838,7 +838,7 @@ file is not sent again.
 `settings.RESOURCES_PATH` before `settings.STATIC_ROOT`, so custom assets always win.
 If the same relative path exists in both, the `static/` copy is treated as a stale
 collectstatic artifact: the `resources/` copy is served and a duplicate warning is
-logged and printed.
+logged, once for each file while the server runs.
 
 > This is a reversal of the v4.00 behaviour, where `STATIC_ROOT` was checked first and
 > could silently shadow edits made under `resources/`.
@@ -922,7 +922,7 @@ returns `(success: bool, listing: DiskListing)`. `DiskListing` has two dictionar
 |---|---|
 | `EXTENSIONS_TO_IGNORE` | Skip files with these extensions |
 | `FILES_TO_IGNORE` | Skip files with these exact names (lowercase) |
-| `IGNORE_DOT_FILES` | Skip any file/dir starting with `.` |
+| `IGNORE_DOT_FILES` | Skip any file/dir starting with `.`; `DirectoryIndex.is_hidden()` applies the same setting to directory records |
 | `filetypes.filetype_exists_by_ext` | Skip files with unrecognised extensions |
 
 Directories are assigned the synthetic extension `.dir`; extensionless files get
@@ -1193,7 +1193,7 @@ traceback and re-raised as `DirectoryInvalidError`.
 ```
 frontend/
 ├── __init__.py             # Version metadata only
-├── apps.py                 # FrontendConfig: configure_pil() on ready()
+├── apps.py                 # FrontendConfig: sets the Pillow options on ready()
 ├── views.py                # HTTP views (sync; download_file is async)
 ├── managers.py             # layout_manager(), build_context_info(), calculate_page_bounds()
 ├── serve_up.py             # File delivery: FileResponse, ranged streaming, static/resources
@@ -1203,6 +1203,7 @@ frontend/
 ├── organize_by_person_name.py  # Standalone utility script (not imported by app)
 ├── file_mover_colors3.py   # Standalone utility: copy/move color-tagged files; --mirror removes target orphans; refuses the same source and target folder
 ├── tests/
+│   ├── test_apps.py            #  2 tests
 │   ├── test_managers.py        # 10 tests
 │   ├── test_report_views.py    #  5 tests
 │   ├── test_serve_up.py        # 22 tests

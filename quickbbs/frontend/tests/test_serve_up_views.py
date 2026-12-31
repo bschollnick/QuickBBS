@@ -64,7 +64,10 @@ class TestStaticOrResources(TestCase):
             f.write("from resources")
         with open(os.path.join(self.static_dir, "shared.txt"), "w", encoding="utf-8") as f:
             f.write("from static")
-        response = self.client.get("/resources/shared.txt", secure=True)
+        with self.assertLogs("frontend.serve_up", level="WARNING") as logged:
+            response = self.client.get("/resources/shared.txt", secure=True)
+            self.client.get("/resources/shared.txt", secure=True).close()
+        assert len(logged.output) == 1
         assert response.status_code == 200
         content = b"".join(response.streaming_content)
         assert content == b"from resources"

@@ -192,7 +192,8 @@ class Favorite(models.Model):
 
         Args:
             user: The user whose favorites to fetch.
-            directory: When given, return only the items directly inside it.
+            directory: When given, return only the items inside it and its
+                subdirectories. The directory itself is not returned.
 
         Returns:
             Tuple of (favorited directories, favorited files).
@@ -226,8 +227,9 @@ class Favorite(models.Model):
             .order_by("-favorited_at")
         )
         if directory is not None:
-            directories = directories.filter(parent_directory=directory)
-            files = files.filter(home_directory=directory)
+            # Stored paths end with a separator, so /day 1/ does not match /day 10/.
+            directories = directories.filter(fqpndirectory__startswith=directory.fqpndirectory).exclude(pk=directory.pk)
+            files = files.filter(home_directory__fqpndirectory__startswith=directory.fqpndirectory)
         return directories, files
 
     @staticmethod

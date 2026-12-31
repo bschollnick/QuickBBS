@@ -376,7 +376,7 @@ tag into a URL, and these views in `story_views.py` answer it:
 | URL under `/if/` | View | Response |
 |---|---|---|
 | `<slug>/image/<tag>/` | `story_image()` | The file, streamed from the bundle in 256 KB pieces under ASGI and WSGI |
-| `<slug>/video/<tag>/` | `story_video()` | The same, with Range requests so a player can seek |
+| `<slug>/video/<tag>/` | `story_video()` | The same, with Range requests so a player can seek; a range after the end gets a 416 |
 | `<slug>/cover/` | `story_cover()` | The stored cover thumbnail, as JPEG |
 
 Each view makes the same access check as playing the story (Section 6.3), so an image URL

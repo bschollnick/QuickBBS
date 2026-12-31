@@ -168,7 +168,7 @@ def generate_missing_thumbnails(
     if thumbnails_to_update:
         ThumbnailFiles.objects.bulk_update(
             thumbnails_to_update,
-            ["small_thumb", "medium_thumb", "large_thumb"],
+            ["small_thumb", "large_thumb"],
             batch_size=batch_size,
         )
 

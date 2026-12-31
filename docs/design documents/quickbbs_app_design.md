@@ -4,7 +4,7 @@
 **Author:** Benjamin Schollnick
 
 **Date Created:** 2026-08-11  
-**Last Updated:** 2026-12-30  
+**Last Updated:** 2026-12-31  
 **Last Reviewed:** 2026-09-19
 
 **See also:** [`quickbbs_erd.md`](quickbbs_erd.md) for the entity-relationship diagram;
@@ -142,7 +142,8 @@ Carried down from [frontend Section 1.6](frontend_design.md#16-read-only-keeps-t
 At this layer it shows up as a single chokepoint: every path that can create a
 directory record — filesystem sync, watchdog-driven discovery, `.link`/`.alias`
 resolution, management commands — goes through `add_directory()`, which rejects paths
-outside the albums root. `add_subdirectories()` writes several records at once, but only
+outside the albums root, and hidden directories (`is_hidden()`: a name starting with `.`
+while `IGNORE_DOT_FILES` is on). `add_subdirectories()` writes several records at once, but only
 for direct children of a parent that `add_directory()` has accepted. Every other path it
 is given goes to `add_directory()`.
 
@@ -208,9 +209,7 @@ quickbbs/
 │
 ├── tasks.py           django-dbtasks background tasks (thumbnails, vacuum, SSL, stats)
 │
-└── middleware/         Response compression for text-like content types (active);
-                         download optimization and IP filtering are written but not
-                         currently wired into MIDDLEWARE
+└── middleware/         Response compression for text-like content types
 ```
 
 ---
@@ -301,7 +300,7 @@ update_database_from_disk(directory_record)
     ├── refresh_from_db()                ← catch a concurrent watchdog invalidation
     ├── is_cached re-check               ← re-validated during the reload race window
     ├── return_disk_listing_sync(dirpath)
-    │   └── not found → handle_missing() ← directory vanished; delete row, invalidate parent
+    │   └── not found, or hidden → handle_missing() ← delete row, invalidate parent
     ├── sync_subdirectories(listing.directories)
     ├── sync_files(listing.files, bulk_size)
     ├── mark_scanned()                   ← cache_invalidated=False, fresh cache_lastscan
@@ -331,7 +330,10 @@ Changed `mtime` triggers a `bulk_update` under `SELECT FOR UPDATE (skip_locked)`
 avoid racing a concurrent sync of the same rows. Directories on disk but not in the
 database are created together through `add_subdirectories()`, which writes the same
 values as `add_directory()`. Directories in the
-database but gone from disk are deleted outright.
+database but gone from disk are deleted outright. Before the first write, a check that
+the directory's own record still exists raises `DirectoryIndex.DoesNotExist` if it has
+been deleted since it was loaded; `update_database_from_disk()` then skips the directory.
+`sync_files()` makes the same check before it adds files.
 
 ---
 
@@ -351,7 +353,7 @@ flags as possibly different go on to stage 2, where a full `FileIndex` object is
 and `check_for_updates()` decides what actually changed. Files that already match on
 disk never pay the cost of full object instantiation. New files get their SHA256 hashes
 computed in parallel via `_batch_compute_file_shas()` once a batch crosses
-`SHA256_PARALLEL_THRESHOLD`; missing files are marked `delete_pending=True` rather than
+`SHA256_PARALLEL_THRESHOLD`; archives, which have no row, are not hashed; missing files are marked `delete_pending=True` rather than
 deleted immediately.
 
 ---
@@ -385,7 +387,7 @@ the leaf.
 
 | Method | Type | Description |
 |---|---|---|
-| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; returns `(False, None)` for a path that is missing or is not a directory; row creation goes through this method and `add_subdirectories()` (Section 1.4) |
+| `add_directory(fqpn, thumbnail=b"")` | `@staticmethod` | Create-or-update with recursive parent creation; returns `(False, None)` for a path that is missing, hidden, or is not a directory; row creation goes through this method and `add_subdirectories()` (Section 1.4) |
 | `add_subdirectories(parent_path, subdirectory_paths)` | `@staticmethod` | `add_directory()` for several subdirectories of one directory, written with one INSERT |
 | `search_for_directory_by_sha(sha)` | `@staticmethod` `@cached` | Primary lookup, cached; never caches a miss (Section 1.2) |
 | `search_for_directory(fqpn)` | `@staticmethod` | Delegates to the SHA lookup — not independently cached, to avoid duplicate entries |
@@ -927,14 +929,11 @@ quickbbs/
 ├── directoryindex.py      # DirectoryIndex model + sync + cache invalidation
 ├── fileindex.py           # FileIndex model + rendering + link resolution + bulk ops
 │
-├── file_streaming.py      # file_chunks(): a file sent in 256 KB pieces, under ASGI or WSGI
+├── file_streaming.py      # Files sent in 256 KB pieces, whole or by byte range, under ASGI or WSGI
 ├── tasks.py               # Background tasks: thumbnails, vacuum, SSL check, cache stats
 │
 ├── middleware/            # NOT imported by app models — request/response middleware
-│   ├── compression.py            # AsyncSafeCompressionMiddleware — active (MIDDLEWARE)
-│   ├── download_optimization.py  # NOT wired into MIDDLEWARE — disabled, caused a P95/P99
-│   │                              # latency regression under concurrent load
-│   └── filter_ips.py             # NOT wired into MIDDLEWARE — not currently in use
+│   └── compression.py            # AsyncSafeCompressionMiddleware — active (MIDDLEWARE)
 │
 ├── management/commands/   # add_directories, add_files, add_thumbnails,
 │                          # repair_link_targets, audit_static_shadows,
@@ -947,7 +946,8 @@ quickbbs/
 │                          # test_monitored_cache.py (15), test_parent_optimization.py (12),
 │                          # test_bulk_cache_clearing.py (6), test_server_role.py (6),
 │                          # test_admin_site.py (2), test_sha_executor.py (2);
-│                          # albums_root.py is a shared test base, not a test module
+│                          # albums_root.py (test base) and index_records.py (record
+│                          # helpers) are shared by the tests, not test modules
 │
 └── 3rd_party_libraries.py # NOT imported by app logic — CDN version pins for templates
 ```

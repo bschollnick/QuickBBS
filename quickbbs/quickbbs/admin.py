@@ -77,12 +77,12 @@ class AdminMasterIndex(admin.ModelAdmin):
             obj: FileIndex record being displayed
 
         Returns:
-            True if the linked ThumbnailFiles record holds a small, medium,
-            or large thumbnail; False if unlinked or all sizes are empty
+            True if the linked ThumbnailFiles record holds a small or large
+            thumbnail; False if unlinked or both sizes are empty
         """
         if obj.new_ftnail is None:
             return False
-        return bool(any([obj.new_ftnail.small_thumb, obj.new_ftnail.medium_thumb, obj.new_ftnail.large_thumb]))
+        return bool(any([obj.new_ftnail.small_thumb, obj.new_ftnail.large_thumb]))
 
     def display_fqpndirectory(self, obj: FileIndex) -> str:
         """
@@ -197,7 +197,6 @@ class AdminMasterDirs(admin.ModelAdmin):
             thumb_ids = files_in_dirs.exclude(new_ftnail__isnull=True).values_list("new_ftnail_id", flat=True).distinct()
             total_thumbnails_cleared = ThumbnailFiles.objects.filter(id__in=thumb_ids).update(
                 small_thumb=None,
-                medium_thumb=None,
                 large_thumb=None,
             )
 

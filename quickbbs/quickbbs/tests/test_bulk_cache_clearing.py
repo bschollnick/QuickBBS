@@ -1,6 +1,8 @@
 """Tests for Option 3 optimization: bulk layout cache clearing."""
 
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from frontend.managers import layout_manager
 from quickbbs.cache_registry import (
@@ -117,9 +119,6 @@ class TestBulkLayoutCacheClearing(AlbumsRootTestCase):
 
     def test_bulk_clearing_performance_no_db_queries(self):
         """Test that bulk clearing does not trigger database queries."""
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-
         # Populate cache
         for dir_obj in self.dirs.values():
             layout_manager(page_number=1, directory=dir_obj, sort_ordering=0, show_duplicates=False)

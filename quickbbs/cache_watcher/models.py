@@ -34,7 +34,7 @@ from django.db.utils import DatabaseError
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 
 from cache_watcher.watchdogmon import watchdog
-from quickbbs.common import get_dir_sha
+from quickbbs.common import get_dir_sha, normalize_fqpn
 from quickbbs.models import DirectoryIndex
 
 # Configure logging
@@ -514,7 +514,7 @@ class CacheFileMonitorEventHandler(FileSystemEventHandler):
 def _apply_directory_changes(paths: set[str], *, log_prefix: str) -> None:
     """Invalidate the DirectoryIndex rows for changed paths, and add rows for new directories.
 
-    A path with no DirectoryIndex row that is a directory on disk is added with
+    A path with no DirectoryIndex row that is a visible directory on disk is added with
     `DirectoryIndex.add_directory` (born invalidated), and its parent is
     invalidated so the parent's subdirectory list is rescanned.
     """
@@ -525,7 +525,11 @@ def _apply_directory_changes(paths: set[str], *, log_prefix: str) -> None:
         DirectoryIndex.invalidate_caches(index_dirs)
 
     found_shas = {directory.dir_fqpn_sha256 for directory in index_dirs}
-    new_paths = [path for path, sha in path_to_sha.items() if sha not in found_shas and os.path.isdir(path)]
+    new_paths = [
+        path
+        for path, sha in path_to_sha.items()
+        if sha not in found_shas and not DirectoryIndex.is_hidden(normalize_fqpn(path)) and os.path.isdir(path)
+    ]
     if not new_paths:
         return
     logger.info("%s Found %d new directories not in DirectoryIndex, creating placeholders: %s", log_prefix, len(new_paths), new_paths[:5])

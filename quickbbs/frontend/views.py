@@ -534,7 +534,7 @@ def search_viewresults(request: HtmxHttpRequest):
 
 
 def _favorites_page(user: _AnyUser, sort: int, page_number: int, directory: DirectoryIndex | None = None) -> dict[str, Any]:
-    """Return the template context for one page of a user's favorites, limited to one directory when given."""
+    """Return the template context for one page of a user's favorites, limited to one directory and its subdirectories when given."""
     dirs_qs, files_qs = Favorite.for_user(user, directory)
     # Every row is a favorite; the cards read is_favorited to fill the star.
     favorited = Value(True, output_field=BooleanField())
@@ -569,7 +569,8 @@ def favorites_view(request: HtmxHttpRequest) -> HttpResponse:
 
     Lists every directory/file the user has favorited, regardless of which
     directory it lives in, in the same order as any other gallery listing.
-    The favorites of one directory are on its own page: see view_gallery().
+    The favorites of one directory and its subdirectories are on that
+    directory's page: see view_gallery().
 
     Args:
         request: Django Request object
@@ -837,7 +838,8 @@ def view_gallery(request: HtmxHttpRequest):
     View the requested Gallery page using optimized helper functions.
 
     The page has two tabs for a logged-in user: everything in the directory,
-    and with ?view=favorites only the user's favorites in it.
+    and with ?view=favorites only the user's favorites in it and its
+    subdirectories.
 
     Args:
         request: Django Request object
@@ -897,7 +899,7 @@ def view_gallery(request: HtmxHttpRequest):
     )
 
     context["show_duplicates"] = show_duplicates
-    # The favorites tab lists only this user's favorites in this directory.
+    # The favorites tab lists only this user's favorites in this directory and its subdirectories.
     context["favorites_only"] = request.user.is_authenticated and request.GET.get("view") == FAVORITES_TAB
     if context["favorites_only"]:
         context.update(_favorites_page(request.user, context["sort"], context["current_page"], directory))

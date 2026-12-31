@@ -38,10 +38,12 @@ from cachetools.keys import hashkey
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, close_old_connections, transaction
+from django.db.models import Exists, OuterRef
 from django.db.models.functions import Length
 from PIL import Image
 
 from interactive_fiction.ingestion import ingest_stories, verify_stories
+from interactive_fiction.models import Story
 from quickbbs.common import normalize_fqpn
 from quickbbs.directoryindex import directoryindex_cache, update_database_from_disk
 from quickbbs.management.commands.add_directories import add_directories
@@ -61,6 +63,9 @@ from thumbnails.models import ThumbnailFiles, is_all_white_thumbnail
 # Batch size for chunked processing operations
 BULK_UPDATE_BATCH_SIZE = 250
 
+# The operations that check link files; the others only handle thumbnails.
+_DIRECTORY_AND_FILE_OPERATIONS = ("verify_directories", "verify_files", "add_directories", "add_files")
+
 
 def _process_directory_verification_chunk(
     directory_pks: list[int],
@@ -68,7 +73,7 @@ def _process_directory_verification_chunk(
     changed_count: int,
 ) -> tuple[int, int]:
     """
-    Remove the directories that are gone from disk, and flag the ones that have changed.
+    Remove the directories that are hidden or gone from disk, and flag the ones that have changed.
 
     A directory that cannot be read for any reason other than being gone,
     such as a permission or drive error, is left as it is.
@@ -88,6 +93,10 @@ def _process_directory_verification_chunk(
     changed_dirs = []
 
     for directory in directories:
+        if DirectoryIndex.is_hidden(directory.fqpndirectory):
+            print(f"Directory: {directory.fqpndirectory} is hidden")
+            missing_dirs.append(directory)
+            continue
         try:
             lastmod = os.stat(directory.fqpndirectory).st_mtime
         except (FileNotFoundError, NotADirectoryError):
@@ -121,7 +130,7 @@ def verify_directories(start_path: str | None = None, max_count: int = 0):
     Every directory is checked, whether or not it is flagged, so this finds
     changes made while no watcher was running. add_directories() only adds.
 
-    - Removes directories that are gone from disk
+    - Removes directories that are hidden or gone from disk
     - Flags directories whose modification time has changed for rescanning
     - Adds and flags directories that the database lacks, at any depth
     - Repairs directories that have no parent
@@ -390,34 +399,68 @@ def verify_files(start_path: str | None = None, max_count: int = 0):
     print("=" * 60)
 
 
+def _delete_unused_thumbnails(max_count: int = 0) -> int:
+    """
+    Delete the thumbnails that no gallery file and no game cover uses.
+
+    A deleted or edited file leaves its thumbnail behind. A thumbnail whose
+    SHA256 matches a file that is not linked to it is kept, because
+    FileIndex.link_to_thumbnail() links it when the file is next shown.
+
+    Args:
+        max_count: Maximum number of thumbnails to delete (0 = unlimited)
+
+    Returns:
+        Number of thumbnails deleted
+    """
+    unused = ThumbnailFiles.objects.filter(
+        ~Exists(FileIndex.objects.filter(new_ftnail=OuterRef("pk"))),
+        ~Exists(FileIndex.objects.filter(file_sha256=OuterRef("sha256_hash"))),
+        ~Exists(Story.objects.filter(cover_thumbnail=OuterRef("pk"))),
+    )
+    unused_pks = list(unused.values_list("pk", flat=True))
+    print(f"Found {len(unused_pks)} thumbnails that no file or game cover uses")
+    if max_count > 0:
+        unused_pks = unused_pks[:max_count]
+
+    deleted_count = 0
+    for pk_chunk in batched(unused_pks, BULK_UPDATE_BATCH_SIZE):
+        # Filtering on `unused` again keeps a thumbnail that was linked since the list was read.
+        deleted_count += unused.filter(pk__in=pk_chunk).delete()[0]
+        close_old_connections()
+    return deleted_count
+
+
 def verify_thumbnails(max_count: int = 0):
     """
-    Scan thumbnails for all-white corrupted images and fix them in-place.
+    Delete unused thumbnails, then find all-white corrupted thumbnails and clear them.
 
-    Uses a two-phase approach for efficiency:
+    Finds corrupted thumbnails in two phases:
     1. Database filter: Uses octet_length() to find thumbnails with suspiciously
        small blob sizes (below SMALL_THUMBNAIL_SAFEGUARD_SIZE). All-white JPEGs
        compress to ~700-1300 bytes while real photos are typically 3-15KB+.
     2. PIL validation: Opens only the suspect thumbnails to confirm all-white pixels.
 
-    This avoids loading every thumbnail blob from the database (283 GB TOAST data).
-
-    Also deletes orphaned ThumbnailFiles records (no linked FileIndex).
+    This avoids loading every thumbnail blob from the database.
 
     Note: --start is not supported for thumbnail operations because thumbnails are
     content-addressed by SHA256. A corrupted thumbnail affects all files with the
     same hash, regardless of directory location.
 
     Args:
-        max_count: Maximum number of suspect thumbnails to process (0 = unlimited)
+        max_count: Maximum number of unused thumbnails to delete, and of suspect
+            thumbnails to check (0 = unlimited)
 
     Returns:
         None
     """
     print("=" * 80)
-    print("THUMBNAIL VERIFICATION - Scanning for all-white corrupted thumbnails")
+    print("THUMBNAIL VERIFICATION - Unused and all-white corrupted thumbnails")
     print("=" * 80)
     sys.stdout.flush()
+
+    unused_count = _delete_unused_thumbnails(max_count)
+    print(f"Deleted {unused_count} unused thumbnails")
 
     safeguard_size = settings.SMALL_THUMBNAIL_SAFEGUARD_SIZE
     total_thumbnails = ThumbnailFiles.objects.count()
@@ -445,7 +488,6 @@ def verify_thumbnails(max_count: int = 0):
     directories_to_invalidate: set[int] = set()
     batch_counter = 0
     corrupted_count = 0
-    orphaned_count = 0
     chunk_size = 100  # Load blob data in small chunks
     start_time = time.time()
 
@@ -458,8 +500,7 @@ def verify_thumbnails(max_count: int = 0):
         # Load only needed fields for this chunk
         thumbnails = list(ThumbnailFiles.objects.filter(pk__in=pk_chunk).only("id", "sha256_hash", "small_thumb"))
 
-        # Single query per chunk: map sha256 -> a linked FileIndex name (used for
-        # both the orphan check and the filename display if corrupted).
+        # Single query per chunk: map sha256 -> a FileIndex name, shown if corrupted.
         fileindex_names: dict[str, str] = {
             sha: name
             for sha, name in FileIndex.objects.filter(file_sha256__in=[t.sha256_hash for t in thumbnails]).values_list("file_sha256", "name")
@@ -470,24 +511,19 @@ def verify_thumbnails(max_count: int = 0):
             batch_counter += 1
 
             try:
-                # Check for orphaned thumbnail (no linked FileIndex records)
-                if thumbnail.sha256_hash not in fileindex_names:
-                    orphaned_count += 1
-                    thumbnail.delete()
-                    continue
-
                 # Shared detector (thumbnails.models) — also handles empty/None blobs.
                 # This scan is unconditional; settings.MAC_OPTIMIZATION_WHITECHECK
                 # only gates the creation-time check, not this repair pass.
                 if is_all_white_thumbnail(thumbnail.small_thumb):
                     corrupted_count += 1
-                    fi_name = fileindex_names.get(thumbnail.sha256_hash, "unknown")
-                    print(f"  Found potential issue: SHA256={thumbnail.sha256_hash[:16]}... file={fi_name}")
+                    thumbnail_sha = thumbnail.sha256_hash or "none"
+                    fi_name = fileindex_names.get(thumbnail_sha, "unknown")
+                    print(f"  Found potential issue: SHA256={thumbnail_sha[:16]}... file={fi_name}")
 
                     # Invalidate immediately
                     with transaction.atomic():
                         thumbnail.invalidate_thumb()
-                        thumbnail.save(update_fields=["small_thumb", "medium_thumb", "large_thumb"])
+                        thumbnail.save(update_fields=["small_thumb", "large_thumb"])
 
                         # Get files using this thumbnail and collect directory IDs only
                         file_dir_ids = (
@@ -515,15 +551,9 @@ def verify_thumbnails(max_count: int = 0):
     print(f"Scan complete: {batch_counter} suspect thumbnails validated in {elapsed:.1f}s ({rate:.1f}/sec)")
     print(f"  (filtered from {total_thumbnails} total using blob size < {safeguard_size} bytes)")
     print(f"Found and fixed {corrupted_count} corrupted white thumbnails")
-    print(f"Deleted {orphaned_count} orphaned thumbnail records")
-
-    if corrupted_count == 0 and orphaned_count == 0:
-        print("No issues found. Database is clean!")
-        return
 
     if corrupted_count == 0:
         print("No corrupted thumbnails found.")
-        print(f"Cleaned up {orphaned_count} orphaned records.")
         return
 
     print("-" * 80)
@@ -585,7 +615,7 @@ def verify_thumbnails(max_count: int = 0):
     print(f"  - Total thumbnails in database: {total_thumbnails}")
     print(f"  - Suspect thumbnails (blob < {safeguard_size} bytes): {suspect_count}")
     print(f"  - Corrupted thumbnails found and fixed: {corrupted_count}")
-    print(f"  - Orphaned thumbnails deleted: {orphaned_count}")
+    print(f"  - Unused thumbnails deleted: {unused_count}")
     print(f"  - Directories marked for regeneration: {len(directories_to_invalidate)}")
     print("=" * 80)
     print("\nThumbnail verification complete!")
@@ -609,7 +639,6 @@ def _remake_if_rotated(file: FileIndex) -> bool:
     with transaction.atomic():
         ThumbnailFiles.objects.filter(sha256_hash=file.file_sha256).update(
             small_thumb=images["small"],
-            medium_thumb=images["medium"],
             large_thumb=images["large"],
         )
     return True
@@ -822,7 +851,10 @@ class Command(BaseCommand):
         parser.add_argument(
             "--verify_thumbnails",
             action="store_true",
-            help="Scan all thumbnails for all-white corrupted images, invalidate them, and mark directories for regeneration",
+            help=(
+                "Delete the thumbnails that no file or game cover uses, then clear all-white corrupted "
+                "thumbnails and mark their directories for regeneration"
+            ),
         )
         parser.add_argument(
             "--fix_rotated_thumbnails",
@@ -865,8 +897,9 @@ class Command(BaseCommand):
         requested operation: verify_directories, verify_files,
         add_directories, add_files, add_thumbnails, verify_thumbnails,
         fix_rotated_thumbnails.
-        Link files are checked and repaired before the first operation, and
-        again after the last one, when directories added by the scan exist.
+        With a directory or file operation, link files are checked and
+        repaired before the first operation, and again after the last one,
+        when directories added by the scan exist.
 
         Args:
             *args: Unused positional arguments from Django.
@@ -887,7 +920,9 @@ class Command(BaseCommand):
         if start_path:
             start_path = _validated_start_path(start_path)
 
-        _check_links(start_path, list_broken=False)
+        scans_directories_or_files = any(options[name] for name in _DIRECTORY_AND_FILE_OPERATIONS)
+        if scans_directories_or_files:
+            _check_links(start_path, list_broken=False)
 
         if options["verify_directories"]:
             verify_directories(start_path=start_path, max_count=max_count)
@@ -909,4 +944,5 @@ class Command(BaseCommand):
         if options["fix_rotated_thumbnails"]:
             fix_rotated_thumbnails(start_path=start_path, max_count=max_count)
 
-        _check_links(start_path, list_broken=True)
+        if scans_directories_or_files:
+            _check_links(start_path, list_broken=True)

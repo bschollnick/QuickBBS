@@ -419,7 +419,7 @@ def directory_generator(
     root_target_dir: Path,
     exclude_fragments: list[str] | None = None,
     on_unreadable: Callable[[OSError], None] | None = None,
-) -> Generator[tuple[str, str, list[str]], None, None]:
+) -> Generator[tuple[str, str, list[str]]]:
     """Generate (src_dir, dst_dir, files) tuples for all directories containing files.
 
     Destination paths are normalised: each path component has whitespace stripped,

@@ -93,22 +93,6 @@ class SuppressCancelledErrorFilter(logging.Filter):
 logger = logging.getLogger(__name__)
 
 
-# PIL/Pillow configuration — deferred to avoid loading PIL at settings time.
-# Applied on first import of PIL anywhere in the application.
-_pil_configured = False
-
-
-def configure_pil() -> None:
-    """Apply PIL/Pillow configuration settings (called once on first PIL usage)."""
-    global _pil_configured
-    if not _pil_configured:
-        from PIL import Image, ImageFile
-
-        Image.MAX_IMAGE_PIXELS = PIL_MAX_IMAGE_PIXELS
-        ImageFile.LOAD_TRUNCATED_IMAGES = PIL_LOAD_TRUNCATED_IMAGES
-        _pil_configured = True
-
-
 SECURE_SSL_REDIRECT = True
 
 # ALBUMS_PATH is imported from quickbbs_settings.py by the star import above.
@@ -229,10 +213,6 @@ SESSION_CACHE_ALIAS = "sessions"
 MIDDLEWARE = [
     "allauth.account.middleware.AccountMiddleware",
     "django.middleware.security.SecurityMiddleware",
-    # PERFORMANCE: Download optimization middleware DISABLED - caused P95/P99 regression
-    # Increased P95 latency by 2x and P99 by ~200ms under concurrent load
-    # The middleware stack overhead is less than the bypass overhead under load
-    # "quickbbs.middleware.DownloadOptimizationMiddleware",
     "filetypes.middleware.FiletypeLoaderMiddleware",  # Load filetypes once per worker
     "django.middleware.cache.UpdateCacheMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",

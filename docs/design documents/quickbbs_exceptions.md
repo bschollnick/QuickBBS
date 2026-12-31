@@ -36,13 +36,13 @@ runtime-data problem, and nothing in the codebase catches it:
   have no such parameter.
 - `FileIndex.return_by_sha256_list`, `.get_by_sha256`, `.get_by_sha256_for_download` —
   same pattern, `ValueError("select_related parameter is required")`
-  (`fileindex.py:298, 326, 367`).
+  (`fileindex.py:342, 364, 405`).
 - `FileIndex.fqpndirectory` (property) — raises `ValueError` when `home_directory` is
-  `None`, meaning the record is orphaned (`fileindex.py:201`).
+  `None`, meaning the record is orphaned (`fileindex.py:249`).
 - `FileIndex.check_for_updates` — raises `TypeError` (not `ValueError`) when `fs_stat`
-  is a value other than a stat result or `None` (`fileindex.py:1091`).
+  is a value other than a stat result or `None` (`fileindex.py:1093`).
 - `FileIndex._resolve_alias_uncached` — raises `ValueError` when macOS bookmark data
-  can't be encoded or decoded (`fileindex.py:1334, 1340`). `error` is a PyObjC
+  can't be encoded or decoded (`fileindex.py:1385, 1391`). `error` is a PyObjC
   out-parameter rather than a caught exception, so neither raise chains with `from`.
   Without Apple's Foundation framework it raises `LinkTypeNotSupportedError`
   (`common.py`), a `ValueError` subclass. `windows_shortcut_targets()` raises the same
@@ -52,7 +52,7 @@ runtime-data problem, and nothing in the codebase catches it:
 ## `Http404`: converting a filesystem miss into a proper 404
 
 `FileIndex.async_inline_sendfile` catches `FileNotFoundError` from its `os.stat()` call
-and re-raises it as `Http404 from exc` (`fileindex.py:1047`) — this is what lets a file
+and re-raises it as `Http404 from exc` (`fileindex.py:1040`) — this is what lets a file
 that's vanished from disk between the database record being read and the file being
 sent surface as a normal 404 response rather than an unhandled 500. The method is the
 terminal file-serving step behind [`frontend`](frontend_exceptions.md)'s `download_file` view.
@@ -92,7 +92,7 @@ pre-warm does the same at ASGI lifespan startup (`asgi.py:82`).
 - Broad, deliberately unnarrowed `except Exception` — each site carries a
   `# pylint: disable=broad-exception-caught` on the `except` rather than a code tag:
   the SSL-certificate startup check in `apps.py:109` and its sibling at `apps.py:151`,
-  and the per-directory scan error handlers in `management/commands/add_directories.py:82` and `add_files.py:72`
+  and the per-directory scan error handlers in `management/commands/add_directories.py:83` and `add_files.py:72`
   (log the one directory's failure, continue to the next).
 - `(FileNotFoundError, OSError)` and its relatives — the general
   "a filesystem operation might fail mid-scan" pattern: `common.py`'s `get_file_sha`
@@ -116,8 +116,8 @@ picture:
   already the resolved one. `FileIndex.check_for_updates` catches it (combined with
   `OSError, ValueError, RuntimeError`) around a movie-duration lookup and
   logs-and-continues, leaving `duration` unset for that file rather than aborting the
-  sync (`fileindex.py:1160`). `fileindex.py` reaches that function through
-  `from thumbnails.engine import get_video_info as _get_video_info` (`:41`).
+  sync (`fileindex.py:1154`). `fileindex.py` reaches that function through
+  `from thumbnails.engine import get_video_info as _get_video_info` (`:48`).
 - **`OrphanedThumbnail` / `OrphanedFileIndex`** — `quickbbs/tasks.py`'s
   `generate_missing_thumbnails` task catches both around
   `ThumbnailFiles.get_or_create_thumbnail_record(...)`, deletes the orphaned

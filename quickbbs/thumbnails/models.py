@@ -1,7 +1,7 @@
 """Thumbnail storage for the QuickBBS project.
 
 `ThumbnailFiles` is the single storage model: one row per unique file
-content (keyed by sha256_hash), holding the small/medium/large thumbnail
+content (keyed by sha256_hash), holding the small and large thumbnail
 blobs inline. A directory's thumbnail is a foreign key to the
 `ThumbnailFiles` row of whichever file represents it.
 """
@@ -121,7 +121,6 @@ class ThumbnailFiles(models.Model):
 
     Blob fields:
     * small_thumb - Binary storage for the small thumbnail
-    * medium_thumb - Binary storage for the medium thumbnail
     * large_thumb - Binary storage for the large thumbnail
 
     NULL is the only "no thumbnail data" state for the blob fields; empty
@@ -149,7 +148,6 @@ class ThumbnailFiles(models.Model):
     # NULL is the only representation of "no thumbnail data" — b"" is
     # forbidden by the thumbnails_no_empty_blobs constraint below.
     small_thumb = models.BinaryField(default=None, null=True)
-    medium_thumb = models.BinaryField(default=None, null=True)
     large_thumb = models.BinaryField(default=None, null=True)
 
     # Reverse ForeignKey relationship
@@ -182,7 +180,7 @@ class ThumbnailFiles(models.Model):
             # would silently escape thumbnails_small_missing_idx, so fail loudly.
             models.CheckConstraint(
                 name="thumbnails_no_empty_blobs",
-                condition=~models.Q(small_thumb=b"") & ~models.Q(medium_thumb=b"") & ~models.Q(large_thumb=b""),
+                condition=~models.Q(small_thumb=b"") & ~models.Q(large_thumb=b""),
             ),
         ]
 
@@ -245,16 +243,15 @@ class ThumbnailFiles(models.Model):
             defaults = {
                 "sha256_hash": file_sha256,
                 "small_thumb": None,
-                "medium_thumb": None,
                 "large_thumb": None,
             }
             # defer(): the blob columns are NOT fetched here. Existence is
             # answered by the single-column probe below, generation assigns
             # the blobs in memory, and serving lazy-loads only the one
-            # requested size — so the up-to-three-blob transfer the full-row
+            # requested size — so the up-to-two-blob transfer the full-row
             # fetch used to pay on every call is avoided entirely.
             thumbnail, created = (
-                ThumbnailFiles.objects.defer("small_thumb", "medium_thumb", "large_thumb")
+                ThumbnailFiles.objects.defer("small_thumb", "large_thumb")
                 .prefetch_related(*prefetch_related_thumbnail)
                 .get_or_create(sha256_hash=file_sha256, defaults=defaults)
             )
@@ -452,11 +449,10 @@ class ThumbnailFiles(models.Model):
                 thumbnails = _create_thumbnails(filename, fallback_backend)
 
             thumbnail.small_thumb = thumbnails.images["small"]
-            thumbnail.medium_thumb = thumbnails.images["medium"]
             thumbnail.large_thumb = thumbnails.images["large"]
 
             if not suppress_save:
-                thumbnail.save(update_fields=["small_thumb", "medium_thumb", "large_thumb"])
+                thumbnail.save(update_fields=["small_thumb", "large_thumb"])
 
             # If this was a retry (file was marked generic), turn off generic flag
             # on success for ALL instances
@@ -489,8 +485,8 @@ class ThumbnailFiles(models.Model):
             if not index_data_item.is_generic_icon:
                 FileIndex.set_generic_icon_for_sha(file_sha256, is_generic=True, clear_cache=True)
 
-        # TODO: narrow to (OSError, RuntimeError, ValueError) once thumbnail backend
-        # exception types are fully catalogued across PIL/PyMuPDF/ffmpeg
+        # Broad because Pillow, PyMuPDF, FFmpeg and the macOS frameworks each raise their
+        # own errors, and an unmarked file would fail again on every request.
         except Exception as e:
             # Any error during thumbnail creation - mark ALL files with this SHA256 as generic
             # Use FileIndex classmethod to ensure layout cache is cleared
@@ -505,7 +501,7 @@ class ThumbnailFiles(models.Model):
         Check if the thumbnail exists for the given size.
 
         Args:
-            size: The size of the thumbnail to check for (small, medium, or large)
+            size: The size of the thumbnail to check for (small or large)
 
         Returns:
             True if the thumbnail exists, False otherwise
@@ -513,8 +509,6 @@ class ThumbnailFiles(models.Model):
         match size.lower():
             case "small":
                 return self.small_thumb not in _EMPTY_THUMB_VALUES
-            case "medium":
-                return self.medium_thumb not in _EMPTY_THUMB_VALUES
             case "large":
                 return self.large_thumb not in _EMPTY_THUMB_VALUES
         return False
@@ -523,7 +517,7 @@ class ThumbnailFiles(models.Model):
         """
         Clear all thumbnail data for regeneration.
 
-        Sets all thumbnail binary fields (small, medium, large) to None —
+        Sets all thumbnail binary fields (small and large) to None —
         NULL is the canonical "no thumbnail data" state.
         Does not save the object - call save() explicitly after invalidation.
 
@@ -540,7 +534,6 @@ class ThumbnailFiles(models.Model):
             >>> thumbnail.save()
         """
         self.small_thumb = None
-        self.medium_thumb = None
         self.large_thumb = None
 
     def retrieve_sized_tnail(self, size: str = "small") -> bytes:
@@ -548,7 +541,7 @@ class ThumbnailFiles(models.Model):
         Get thumbnail blob of specified size.
 
         Args:
-            size: The size string (small, medium, or large)
+            size: The size string (small or large)
 
         Returns:
             Binary blob containing the image data for the specified size,
@@ -558,8 +551,6 @@ class ThumbnailFiles(models.Model):
         match size.lower():
             case "small":
                 blobdata = self.small_thumb
-            case "medium":
-                blobdata = self.medium_thumb
             case "large":
                 blobdata = self.large_thumb
         return bytes(blobdata) if blobdata else b""
@@ -592,7 +583,7 @@ class ThumbnailFiles(models.Model):
 
         Args:
             filename_override: Optional filename to use instead of the original
-            size: The size of thumbnail to send (small, medium, or large)
+            size: The size of thumbnail to send (small or large)
             index_data_item: Pre-fetched FileIndex to avoid additional query
 
         Returns:
@@ -603,7 +594,7 @@ class ThumbnailFiles(models.Model):
             the original file type.
 
         Example:
-            >>> thumbnail.send_thumbnail(filename_override="cover.jpg", size="medium")
+            >>> thumbnail.send_thumbnail(filename_override="cover.jpg", size="large")
         """
         # Get FileIndex to check if file is marked as generic.
         # Callers in hot paths should always supply index_data_item to avoid this query.

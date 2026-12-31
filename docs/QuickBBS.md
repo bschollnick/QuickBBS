@@ -2,7 +2,7 @@ QuickBBS Gallery
 ================
 
 **Date Created:** 2025-10-19  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-31  
 **Last Reviewed:** 2026-09-20
 
 A high-performance Django-based gallery and file browser application with hybrid file system + database design.   
@@ -137,12 +137,12 @@ To help resolve this issue, if you perform a large addition, removal, or re-arra
 # Scan command - File system integrity and maintenance
 python manage.py scan --verify_directories    # Check every directory against the disk
 python manage.py scan --verify_files          # Check every directory's files against the disk
-python manage.py scan --verify_thumbnails     # Detect & invalidate corrupted thumbnails
+python manage.py scan --verify_thumbnails     # Delete unused thumbnails, clear corrupted ones
 python manage.py scan --fix_rotated_thumbnails  # Remake thumbnails of rotated photos
 ```
-* **verify_directories** - Compares **every** directory with the disk.  Directories that are gone are removed, new ones are added, and changed ones are flagged so that their files are rescanned.  This finds changes that the web server did not see, such as those made while it was stopped.  It includes everything **add_directories** does.
+* **verify_directories** - Compares **every** directory with the disk.  Directories that are gone or hidden are removed, new ones are added, and changed ones are flagged so that their files are rescanned.  This finds changes that the web server did not see, such as those made while it was stopped.  It includes everything **add_directories** does.
 * **verify_files** - Rescans **every** directory in the database, and adds, updates or removes files to match the disk.  This finds changes that the web server did not see, such as those made while it was stopped.  It takes longer than **add_files**; see [Which scan do I need?](#which-scan-do-i-need)
-* **verify_thumbnails** - Scans all thumbnails for corrupted (all-white) images, invalidates them, and marks their directories for regeneration.
+* **verify_thumbnails** - Deletes the thumbnails that no file or game cover uses; a deleted or edited file leaves its thumbnail behind.  Then finds corrupted (all-white) thumbnails, invalidates them, and marks their directories for regeneration.
 * **fix_rotated_thumbnails** - Opens **every** image once, and remakes the thumbnails of photos that are stored rotated.  Thumbnails made by older versions can show these photos sideways.  This is a long run on a large collection; use `--start` to check one folder at a time.  It only needs to be run once.
 
 #### Scan & Add
@@ -171,7 +171,7 @@ All of the **add_XXXXX**  commands have an option of "**--max_count**".  This al
 
 The directory and file operations (`--verify_directories`, `--verify_files`, `--add_directories`, `--add_files`) also accept "**--start**", which limits the operation to a starting directory path within the albums tree.  The thumbnail operations do not support `--start` (thumbnails are content-addressed rather than path-based).
 
-Every scan checks all `.link`, `.alias` and `.lnk` files (under `--start`, when given) before its first operation and again after its last one.  A link whose target can now be found is repaired, and the links that are still broken are listed at the end.
+A scan of directories or files checks all `.link`, `.alias` and `.lnk` files (under `--start`, when given) before its first operation and again after its last one.  A link whose target can now be found is repaired, and the links that are still broken are listed at the end.
 
 ##### Which scan do I need?
 
@@ -186,7 +186,7 @@ The **add** operations are quick and assume that the web server saw every change
 | | `--add_directories` | `--verify_directories` |
 |---|---|---|
 | Adds new directories | Yes | Yes |
-| Removes directories that are gone | No | Yes |
+| Removes directories that are gone or hidden | No | Yes |
 | Flags changed directories for rescanning | No | Yes |
 
 | | `--add_files` | `--verify_files` |
@@ -196,6 +196,8 @@ The **add** operations are quick and assume that the web server saw every change
 | Speed | Faster: does nothing when no directory is flagged | Slower: reads every directory |
 
 `--add_files` and `--verify_files` compare a directory with the disk in the same way. They differ only in which directories they rescan.
+
+A directory whose name starts with a dot, such as `.git`, is hidden, and so is everything inside it.  Hidden directories are not added to the database, and `--verify_directories` and `--verify_files` remove any that are already there.  To include them, set `IGNORE_DOT_FILES` to `False` in `quickbbs_settings.py`.
 
 A directory's modification date does not change when a file inside it is edited in place, so `--verify_directories` does not flag it.  `--verify_files` finds the edited file.
 
@@ -260,7 +262,7 @@ Traditional approaches create separate thumbnail files on disk, which under heav
 
 In addition, most galleries end up creating thumbnail cache directories which eat up significant disk space.
 
-QuickBBS stores three thumbnail sizes (by default, Small: 200x200, Medium: 740x740, Large: 1024x1024) as binary blobs in PostgreSQL, making the database the bottleneck rather than disk I/O for better performance.
+QuickBBS stores two thumbnail sizes (by default, Small: 200x200, Large: 1024x1024) as binary blobs in PostgreSQL, making the database the bottleneck rather than disk I/O for better performance.
 
 ### Request Processing
 
@@ -313,8 +315,8 @@ graph TD
     CheckFileThumb -->|"Missing record / size not yet generated"| SlowPath[get_or_create_thumbnail_record]
     SlowPath -->|"OrphanedThumbnail / OrphanedFileIndex"| DeleteOrphan[Delete stale ThumbnailFiles row,<br/>HttpResponseBadRequest]
     SlowPath --> AdvisoryLock1[pg_advisory_xact_lock per SHA256]
-    AdvisoryLock1 --> GenerateThumb[Thumbnail pipeline<br/>generate small/medium/large blobs]
-    GenerateThumb --> StoreThumb["ThumbnailFiles row updated<br/>(small_thumb, medium_thumb, large_thumb)"]
+    AdvisoryLock1 --> GenerateThumb[Thumbnail pipeline<br/>generate small/large blobs]
+    GenerateThumb --> StoreThumb["ThumbnailFiles row updated<br/>(small_thumb, large_thumb)"]
     StoreThumb --> LinkFK[FileIndex.new_ftnail = thumbnail]
     LinkFK --> SendFileThumb
     GenerateThumb -->|"ThumbnailGenerationError"| MarkGenericFile[FileIndex.set_generic_icon_for_sha]
@@ -370,7 +372,7 @@ The database is broken into individual applications to aid in the upgrade and mo
 	- **DirectoryIndex**: Index of the gallery directories, including virtual/alias directories
 	- **FileIndex**: Index of the individual files
 - **thumbnails**
-	- **ThumbnailFiles**: Thumbnail data (small/medium/large binary blobs) for FileIndex and DirectoryIndex records — the generation engine is described under the thumbnails application below
+	- **ThumbnailFiles**: Thumbnail data (small/large binary blobs) for FileIndex and DirectoryIndex records — the generation engine is described under the thumbnails application below
 - **cache_watcher**
 	- **CacheStatisticsTracking**: Latest hit and miss counts of each in-memory cache, shown in the Django administration site
 - **filetypes**
@@ -434,10 +436,10 @@ The pagination, caching, and `sync_to_async` strategies used by this app are des
 Background work (thumbnail generation, daily cleanup) runs on **Django's built-in task framework** (introduced in Django 6) with [django-dbtasks](https://github.com/davidpoblador/django-dbtasks) as the default backend — tasks are stored in the existing PostgreSQL database, so no separate message broker is required.  See [Background Task Worker](Web%20Servers.md#background-task-worker) for the task descriptions, backend configuration, and worker startup options.
 
 #### 5. **thumbnails** - Thumbnail Generation & Binary Storage
-**Purpose**: Thumbnail generation and PostgreSQL binary blob storage.  The storage rationale and the three thumbnail sizes are covered under [Why Database-Stored Thumbnails?](#why-database-stored-thumbnails) above.
+**Purpose**: Thumbnail generation and PostgreSQL binary blob storage.  The storage rationale and the two thumbnail sizes are covered under [Why Database-Stored Thumbnails?](#why-database-stored-thumbnails) above.
 
 **Key Components**:
-- **`ThumbnailFiles` Model**: One record per unique file content (SHA256-indexed), holding all three thumbnail sizes as binary fields — duplicate files share a single record
+- **`ThumbnailFiles` Model**: One record per unique file content (SHA256-indexed), holding both thumbnail sizes as binary fields — duplicate files share a single record
 - **`engine/engine.py`**: `FastImageProcessor` dispatcher that selects the best available backend for each file type:
 	- **PDF**: PyMuPDF renders the first page (cross-platform); PDFKit is the optional macOS GPU-accelerated equivalent
 	- **Images**: PIL/Pillow (cross-platform); Core Image is the optional macOS GPU-accelerated equivalent
@@ -457,7 +459,7 @@ QuickBBS uses HTMX-enabled endpoints for dynamic gallery interactions. All endpo
 - **`GET /albums/`** - Root gallery listing
 - **`GET /albums/{path}`** - Directory gallery view with pagination
 - **`GET /view_item/{sha256}/`** - Individual file viewer with metadata
-- **`GET /albums/{path}?view=favorites`** - The Favorites tab: the current user's favorites in that directory
+- **`GET /albums/{path}?view=favorites`** - The Favorites tab: the current user's favorites in that directory and its subdirectories
 - **`GET /favorites/`** - All Favorites: the current user's favorited files and directories, from every directory
 - **`POST /favorite/toggle/`** - Add or remove a favorite
 - **`GET /if/`** - Interactive Fiction application
@@ -467,7 +469,7 @@ QuickBBS uses HTMX-enabled endpoints for dynamic gallery interactions. All endpo
 - **`GET /search/`** - Search interface (no query parameters)
 
 #### Media & Downloads
-- **`GET /thumbnail_file/{sha256}`** - File thumbnail (small/medium/large)
+- **`GET /thumbnail_file/{sha256}`** - File thumbnail (`?size=small` or `large`; `medium` returns large)
 - **`GET /thumbnail_directory/{dir_sha256}`** - Directory thumbnail
 - **`GET /download_file/?{params}`** - Direct file download with range support
 

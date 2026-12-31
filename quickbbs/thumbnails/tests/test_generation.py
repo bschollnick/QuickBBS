@@ -16,8 +16,8 @@ from thumbnails.models import THUMBNAILFILES_PR_FILEINDEX_FILETYPE, ThumbnailFil
 
 pytestmark = pytest.mark.api
 
-THUMBNAILS = ThumbnailResult({"small": b"small", "medium": b"medium", "large": b"large"}, "JPEG")
-EMPTY = ThumbnailResult({"small": b"", "medium": b"", "large": b""}, "JPEG")
+THUMBNAILS = ThumbnailResult({"small": b"small", "large": b"large"}, "JPEG")
+EMPTY = ThumbnailResult({"small": b"", "large": b""}, "JPEG")
 FILE_SHA = "d" * 64
 
 
@@ -85,7 +85,7 @@ class TestGeneration(AlbumsRootTestCase):
         self._add_file("photo.jpg")
         record, _ = self._generate(THUMBNAILS)
         stored = ThumbnailFiles.objects.get(pk=record.pk)
-        assert [bytes(blob or b"") for blob in (stored.small_thumb, stored.medium_thumb, stored.large_thumb)] == [b"small", b"medium", b"large"]
+        assert [bytes(blob or b"") for blob in (stored.small_thumb, stored.large_thumb)] == [b"small", b"large"]
 
     def test_a_failure_marks_every_copy_of_the_file(self) -> None:
         """An empty result, unreadable media and an unexpected error all fail the file and store nothing."""

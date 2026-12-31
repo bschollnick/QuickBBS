@@ -16,18 +16,9 @@ from quickbbs.management.commands.management_helper import (
 )
 from quickbbs.models import DirectoryIndex, FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import get_filetype, padded_sha
 
 pytestmark = pytest.mark.api
-
-
-def _get_ft(fileext: str) -> filetypes:
-    """Return filetypes object for a given extension."""
-    return filetypes.objects.get(fileext=fileext)
-
-
-def _sha(prefix: str) -> str:
-    """Return a 64-char hex-like string padded with zeros."""
-    return (prefix + "0" * 64)[:64]
 
 
 def _make_fileindex(directory: DirectoryIndex, name: str, ft: filetypes, **kwargs) -> FileIndex:
@@ -52,8 +43,8 @@ class ManagementHelperTestBase(AlbumsRootTestCase):
         super().setUp()
         self.dir_with_files = self.add_directory()
         self.empty_dir = self.add_directory("empty")
-        self.ft_txt = _get_ft(".txt")
-        self.ft_link = _get_ft(".link")
+        self.ft_txt = get_filetype(".txt")
+        self.ft_link = get_filetype(".link")
 
 
 class TestInvalidateEmptyDirectories(ManagementHelperTestBase):
@@ -61,7 +52,7 @@ class TestInvalidateEmptyDirectories(ManagementHelperTestBase):
 
     def test_no_empty_directories_returns_zero(self):
         """When no directory has zero files, nothing is invalidated."""
-        _make_fileindex(self.dir_with_files, "a.txt", self.ft_txt, file_sha256=_sha("a"), unique_sha256=_sha("ua"))
+        _make_fileindex(self.dir_with_files, "a.txt", self.ft_txt, file_sha256=padded_sha("a"), unique_sha256=padded_sha("ua"))
         self.empty_dir.delete()
         count = invalidate_empty_directories(verbose=False)
         assert count == 0
@@ -90,13 +81,13 @@ class TestInvalidateDirectoriesWithNullSha256(ManagementHelperTestBase):
 
     def test_no_null_sha_files_returns_zero(self):
         """When all files have a SHA256, nothing is invalidated."""
-        _make_fileindex(self.dir_with_files, "a.txt", self.ft_txt, file_sha256=_sha("a"), unique_sha256=_sha("ua"))
+        _make_fileindex(self.dir_with_files, "a.txt", self.ft_txt, file_sha256=padded_sha("a"), unique_sha256=padded_sha("ua"))
         count = invalidate_directories_with_null_sha256(verbose=False)
         assert count == 0
 
     def test_null_sha_file_invalidates_parent_directory(self):
         """A file with NULL file_sha256 causes its parent directory to be invalidated."""
-        _make_fileindex(self.dir_with_files, "broken.txt", self.ft_txt, file_sha256=None, unique_sha256=_sha("ub"))
+        _make_fileindex(self.dir_with_files, "broken.txt", self.ft_txt, file_sha256=None, unique_sha256=padded_sha("ub"))
         count = invalidate_directories_with_null_sha256(verbose=False)
         assert count == 1
 
@@ -108,7 +99,9 @@ class TestRepairLinks(ManagementHelperTestBase):
         """Create a .link file on disk with a record that points at target."""
         with open(os.path.join(home.fqpndirectory, name), "wb"):
             pass
-        return _make_fileindex(home, name, self.ft_link, file_sha256=_sha("c"), unique_sha256=_sha(f"u{home.pk}"), virtual_directory=target)
+        return _make_fileindex(
+            home, name, self.ft_link, file_sha256=padded_sha("c"), unique_sha256=padded_sha(f"u{home.pk}"), virtual_directory=target
+        )
 
     def test_broken_link_is_repaired_once_its_target_exists(self):
         """A link with no target stays broken until the target is on disk, then points at it."""

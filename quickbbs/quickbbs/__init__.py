@@ -1,4 +1,4 @@
-""" """
+"""QuickBBS project package: settings, the file and folder index, and background tasks."""
 
 __version__ = "4.1"
 

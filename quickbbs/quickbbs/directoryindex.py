@@ -11,8 +11,10 @@ not DB-enforced) and regenerating migrations.
 from __future__ import annotations
 
 # Direct imports (replacing re-exports from .models)
+import functools
 import logging
 import os
+import re
 import stat
 import time
 from collections.abc import Iterable, Sequence
@@ -44,7 +46,6 @@ from quickbbs.common import (
 )
 from quickbbs.MonitoredCache import create_cache
 from quickbbs.natsort_model import NaturalSortField
-from quickbbs.quickbbs_settings import get_directory_cover_queries
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,15 @@ DIRECTORYINDEX_SR_FILETYPE_THUMB_PARENT = ("filetype", "thumbnail", "parent_dire
 
 # For parent navigation only
 DIRECTORYINDEX_SR_PARENT = ("parent_directory",)
+
+
+@functools.cache
+def _directory_cover_query() -> Q:
+    """Return the query matching files named after an entry in DIRECTORY_COVER_NAMES, ignoring case and extension."""
+    query = Q()
+    for cover_name in settings.DIRECTORY_COVER_NAMES:
+        query |= Q(name__iregex=rf"^{re.escape(cover_name)}\.")
+    return query
 
 
 def drop_outdated_caches(directories: Iterable[DirectoryIndex]) -> None:
@@ -248,6 +258,19 @@ class DirectoryIndex(models.Model):
         root = albums_root if albums_root is not None else DirectoryIndex.get_albums_root()
         return candidate_path.startswith(root)
 
+    @staticmethod
+    def is_hidden(fqpn_directory: str) -> bool:
+        """Return True if IGNORE_DOT_FILES hides this directory.
+
+        A directory is hidden when its name, or the name of a directory above
+        it and below the albums root, starts with ".".
+
+        Args:
+            fqpn_directory: Normalized pathname of a directory in the albums tree.
+        """
+        relative_path = os.sep + fqpn_directory.removeprefix(DirectoryIndex.get_albums_root())
+        return settings.IGNORE_DOT_FILES and f"{os.sep}." in relative_path
+
     # True fqpn name. Always stored lowercase — normalize_fqpn() lowercases
     # every path before it reaches this field, so comparisons/lookups against
     # it never need __iexact.
@@ -337,8 +360,9 @@ class DirectoryIndex(models.Model):
             Tuple of (success, record). success is True whenever a record was
             created, updated, or found already up to date; (False, None) is
             returned when the path does not exist on the filesystem (stat
-            failure), is not a directory, or lies outside the albums root
-            (rejected — no row is ever created for out-of-tree paths).
+            failure), is not a directory, is hidden (see is_hidden()), or
+            lies outside the albums root (rejected — no row is ever created
+            for out-of-tree paths).
         """
         # Normalize once and compute SHA once
         fqpn_directory = normalize_fqpn(fqpn_directory)
@@ -352,6 +376,8 @@ class DirectoryIndex(models.Model):
         # discovery, .link processing, and the parent in add_subdirectories).
         if not DirectoryIndex.is_in_albums_tree(fqpn_directory, albums_root):
             logger.warning("Rejected add_directory outside albums root: %s", fqpn_directory)
+            return (False, None)
+        if DirectoryIndex.is_hidden(fqpn_directory):
             return (False, None)
 
         # Determine parent directory link
@@ -454,12 +480,12 @@ class DirectoryIndex(models.Model):
             subdirectory_paths: Pathnames of the subdirectories.
 
         Returns:
-            The records written. A path that is missing from the filesystem or
-            outside the albums root has no record.
+            The records written. A path that is missing from the filesystem,
+            hidden, or outside the albums root has no record.
         """
         parent_path = normalize_fqpn(parent_path)
         # Sorted so that concurrent calls lock rows in the same order.
-        paths = sorted({normalize_fqpn(path) for path in subdirectory_paths})
+        paths = sorted(path for path in {normalize_fqpn(path) for path in subdirectory_paths} if not DirectoryIndex.is_hidden(path))
         children = [path for path in paths if str(Path(path).parent) + os.sep == parent_path]
         records: list[DirectoryIndex] = []
         for path in set(paths).difference(children):
@@ -931,7 +957,7 @@ class DirectoryIndex(models.Model):
         A special "all_files" key is used to store the # of all items in the directory (except
         for directories).  (all_files is the sum of all file types, except "dir")
         """
-        # TODO: if promoted to production, rewrite as a single
+        # NOTE: if promoted to production, rewrite as a single
         # `values("filetype__fileext").annotate(Count("id"))` GROUP BY; the
         # per-filetype aggregate emits a FILTER clause for every known
         # filetype whether present in the directory or not.
@@ -1468,7 +1494,7 @@ class DirectoryIndex(models.Model):
             files.annotate(
                 cover_priority=Case(
                     When(cover_image=True, then=Value(0)),
-                    When(get_directory_cover_queries(), then=Value(1)),
+                    When(_directory_cover_query(), then=Value(1)),
                     default=Value(2),
                 )
             )
@@ -1724,6 +1750,11 @@ class DirectoryIndex(models.Model):
             # Also clears the layout and DirectoryIndex LRU caches, including parents.
             DirectoryIndex.invalidate_caches(directories)
 
+    def _require_record(self) -> None:
+        """Raise DirectoryIndex.DoesNotExist if my record has been deleted since it was loaded."""
+        if not DirectoryIndex.objects.filter(pk=self.pk).exists():
+            raise DirectoryIndex.DoesNotExist(f"Directory record deleted during sync: {self.fqpndirectory}")
+
     def sync_subdirectories(self, fs_directories: dict[str, Path]) -> bool:
         """
         Synchronize my subdirectories with filesystem entries.
@@ -1749,6 +1780,10 @@ class DirectoryIndex(models.Model):
         Returns:
             True if any subdirectory was updated, added, or deleted;
             False if the database already matched the filesystem.
+
+        Raises:
+            DirectoryIndex.DoesNotExist: If there are changes to write and my
+                record has been deleted.
         """
         current_path = normalize_fqpn(self.fqpndirectory)
 
@@ -1787,11 +1822,15 @@ class DirectoryIndex(models.Model):
                 except OSError as e:
                     logger.error("Error checking directory %s: %s", db_dir_entry.fqpndirectory, e)
 
+        new_dirs = fs_dirs - db_dirs
+        deleted_dirs = db_dirs - fs_dirs
+        if updated_records or new_dirs or deleted_dirs:
+            self._require_record()
+
         if updated_records:
             DirectoryIndex.save_modification_times(updated_records)
 
         # Create new directories BEFORE deleting old ones to prevent foreign key violations
-        new_dirs = fs_dirs - db_dirs
         if new_dirs:
             logger.info("Directories to add: %d", len(new_dirs))
             with transaction.atomic():
@@ -1800,7 +1839,6 @@ class DirectoryIndex(models.Model):
             self.invalidate_cache()
 
         # Delete directories that no longer exist in filesystem
-        deleted_dirs = db_dirs - fs_dirs
         if deleted_dirs:
             logger.info("Directories to delete: %d", len(deleted_dirs))
             with transaction.atomic():
@@ -1876,6 +1914,12 @@ class DirectoryIndex(models.Model):
                 changed_ids.append(row["id"])
         return changed_ids
 
+    @staticmethod
+    def _is_archive(fs_entry: Path) -> bool:
+        """Return True if the file's extension is registered as an archive type."""
+        fileext = fs_entry.suffix.lower()
+        return filetypes.filetype_exists_by_ext(fileext) and filetypes.return_filetype(fileext).is_archive
+
     def sync_files(self, fs_files: dict[str, Path], bulk_size: int) -> bool:
         """
         Synchronize my files with filesystem entries.
@@ -1907,6 +1951,10 @@ class DirectoryIndex(models.Model):
         Returns:
             True if any file was updated, created, or deleted; False if the
             database already matched the filesystem.
+
+        Raises:
+            DirectoryIndex.DoesNotExist: If there are new files and my record
+                has been deleted.
         """
         # Inline import to avoid circular dependency: .fileindex → .models → .directoryindex
         # pylint: disable-next=import-outside-toplevel
@@ -1998,10 +2046,15 @@ class DirectoryIndex(models.Model):
 
         # Process new files - case-insensitive: fs files NOT matching any db file
         # Filesystem files whose lowercase name is NOT in database (case-insensitive)
-        fs_file_names_for_creation = [name for name in fs_file_names if name.lower() not in db_names_lower_set]
-        creation_fs_files = {name: fs_files[name] for name in fs_file_names_for_creation}
+        # Archives never have a record, so they are left out before anything is hashed.
+        creation_fs_files = {
+            name: fs_entry for name, fs_entry in fs_files.items() if name.lower() not in db_names_lower_set and not self._is_archive(fs_entry)
+        }
+        # A deleted record has no files in the database, so everything on disk looks new.
+        if creation_fs_files:
+            self._require_record()
 
-        # Batch compute SHA256 for new files (excluding links/archives which are handled individually)
+        # Batch compute SHA256 for new files (excluding links, which are handled individually)
         new_file_paths = []
         for fs_entry in creation_fs_files.values():
             fileext = fs_entry.suffix.lower() if fs_entry.suffix else ""
@@ -2096,7 +2149,8 @@ def update_database_from_disk(directory_record: DirectoryIndex, unchanged: list[
 
     Returns:
         The directory_record on success, None on early exit (already cached,
-        deleted concurrently, or missing from the filesystem).
+        deleted concurrently, hidden, or missing from the filesystem). The
+        record of a hidden or missing directory is deleted.
 
     Example:
         >>> success, directory = DirectoryIndex.search_for_directory_by_sha(sha)
@@ -2126,12 +2180,9 @@ def update_database_from_disk(directory_record: DirectoryIndex, unchanged: list[
 
     # Reload from DB before doing work: the watchdog may have flipped
     # cache_invalidated between when this object was loaded and now.
-    if unchanged is None and not _reload_directory(directory_record):
-        return None
-
     # Re-check after reload in case the watchdog re-validated it concurrently.
-    if directory_record.is_cached:
-        logger.debug("Directory %s was re-cached during reload, skipping sync.", dirpath)
+    if unchanged is None and (not _reload_directory(directory_record) or directory_record.is_cached):
+        logger.debug("Directory %s was deleted or re-cached before the sync, skipping it.", dirpath)
         return None
 
     logger.debug("Rescanning directory: %s", dirpath)
@@ -2145,19 +2196,27 @@ def update_database_from_disk(directory_record: DirectoryIndex, unchanged: list[
 
     # Get filesystem entries using the directory path from the record
     success, listing = return_disk_listing_sync(dirpath)
-    if not success:
+    is_hidden = DirectoryIndex.is_hidden(dirpath)
+    if is_hidden or not success:
         # A batched record is not reloaded above, and an earlier directory in
         # the batch may have deleted it.
         if unchanged is None or _reload_directory(directory_record):
-            logger.warning("File path doesn't exist, removing from cache and database: %s", dirpath)
+            if is_hidden:
+                logger.info("Directory is hidden, removing from cache and database: %s", dirpath)
+            else:
+                logger.warning("File path doesn't exist, removing from cache and database: %s", dirpath)
             directory_record.handle_missing()
         return None
 
     # Direct sync calls — no boundary crossings needed.
     # Evaluate both (avoid short-circuit) so files still sync when
     # subdirectories already changed.
-    dirs_changed = directory_record.sync_subdirectories(listing.directories)
-    files_changed = directory_record.sync_files(listing.files, bulk_size)
+    try:
+        dirs_changed = directory_record.sync_subdirectories(listing.directories)
+        files_changed = directory_record.sync_files(listing.files, bulk_size)
+    except DirectoryIndex.DoesNotExist:
+        logger.info("Directory record deleted during sync, skipping: %s", dirpath)
+        return None
 
     # Cache the result using the directory record
     if unchanged is None or dirs_changed or files_changed:

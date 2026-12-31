@@ -1,7 +1,7 @@
 # thumbnails — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-09-20  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`thumbnails_design.md`](thumbnails_design.md)
@@ -28,7 +28,6 @@ erDiagram
         int id PK
         string sha256_hash "unique, = content SHA256"
         bytes small_thumb "NULL or non-empty, never b''"
-        bytes medium_thumb "NULL or non-empty, never b''"
         bytes large_thumb "NULL or non-empty, never b''"
     }
 
@@ -57,9 +56,9 @@ a file across the whole collection
 same `file_sha256`, so `get_or_create_thumbnail_record()` finds and reuses the same
 row for every one of them, regardless of how many directories the file appears in.
 
-**One row holds all three sizes.** `small_thumb`, `medium_thumb`, and `large_thumb`
-live on the same row rather than three separate rows or a size column — a single
-`sha256_hash` lookup can serve any of the three sizes a caller asks for.
+**One row holds both sizes.** `small_thumb` and `large_thumb` live on the same row
+rather than two separate rows or a size column — a single `sha256_hash` lookup can
+serve either size a caller asks for.
 
 **[`FileIndex`](quickbbs_erd.md)`.new_ftnail` is the only pointer between the two
 models, and it's nullable.** A `FileIndex` row with no thumbnail generated yet (or a

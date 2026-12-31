@@ -37,6 +37,7 @@ from django.test.utils import CaptureQueriesContext
 from PIL import Image
 
 from frontend.file_listings import return_disk_listing_sync
+from quickbbs.common import _batch_compute_file_shas
 from quickbbs.directoryindex import update_database_from_disk
 from quickbbs.favorite import Favorite
 from quickbbs.fileindex import FileIndex, _log_link_type_not_supported
@@ -742,3 +743,62 @@ class TestBatchedSync(SyncTestBase):
             update_database_from_disk(directory, unchanged=unchanged)
         assert not unchanged
         assert not DirectoryIndex.objects.filter(pk=self.child.pk).exists()
+
+    def test_directory_recorded_again_during_the_batch_is_skipped(self) -> None:
+        """A loaded record that was deleted is left alone when its directory is on disk with new content."""
+        os.makedirs(os.path.join(self.albums_dir, "child", "nested"))
+        for new_content in ("subdirectory", "file"):
+            with self.subTest(new_content=new_content):
+                stale = self.load()[1]
+                DirectoryIndex.objects.filter(pk=stale.pk).delete()
+                unchanged: list[DirectoryIndex] = []
+                assert update_database_from_disk(stale, unchanged=unchanged) is None
+                assert not unchanged
+                assert not DirectoryIndex.objects.filter(fqpndirectory__contains="/child/").exists()
+                shutil.rmtree(os.path.join(self.albums_dir, "child", "nested"), ignore_errors=True)
+                DirectoryIndex.add_directory(os.path.join(self.albums_dir, "child"))
+
+
+class TestHiddenDirectories(SyncTestBase):
+    """Directories whose name starts with "." have no records while IGNORE_DOT_FILES is on."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.hidden = os.path.join(self.albums_dir, "game", ".cache", "3.14")
+        os.makedirs(self.hidden)
+
+    def test_no_record_is_created(self) -> None:
+        """Neither a hidden directory nor anything inside one is added."""
+        for path in (self.hidden, os.path.dirname(self.hidden)):
+            assert DirectoryIndex.add_directory(path) == (False, None)
+            assert DirectoryIndex.add_subdirectories(os.path.dirname(path), [path]) == []
+        assert not DirectoryIndex.objects.filter(fqpndirectory__contains="/.").exists()
+
+    def test_shown_when_the_setting_is_off(self) -> None:
+        """Hidden directories are recorded like any other when IGNORE_DOT_FILES is off."""
+        with self.settings(IGNORE_DOT_FILES=False):
+            success, record = DirectoryIndex.add_directory(self.hidden)
+        assert success and record is not None
+
+    def test_only_names_below_the_albums_root_count(self) -> None:
+        """A "." in the middle of a name, or in the path of the albums root, hides nothing."""
+        root = DirectoryIndex.get_albums_root()
+        assert not DirectoryIndex.is_hidden(root)
+        assert not DirectoryIndex.is_hidden(root + "vol. 2/part.one/")
+        with mock.patch.object(DirectoryIndex, "get_albums_root", return_value="/data/.gallery/albums/"):
+            assert not DirectoryIndex.is_hidden("/data/.gallery/albums/cats/")
+            assert DirectoryIndex.is_hidden("/data/.gallery/albums/cats/.git/")
+
+
+class TestArchives(SyncTestBase):
+    """Archive files have no records."""
+
+    def test_archive_is_not_read(self) -> None:
+        """An archive is neither hashed nor recorded; the file beside it is both."""
+        self.write_file("bundle.zip")
+        self.write_file("notes.txt")
+        with mock.patch("quickbbs.directoryindex._batch_compute_file_shas", wraps=_batch_compute_file_shas) as compute_shas:
+            self.sync()
+        hashed = [os.path.basename(path) for call in compute_shas.call_args_list for path in call.args[0]]
+        assert hashed == ["notes.txt"]
+        assert {name.lower() for name in self.file_pks()} == {"notes.txt"}

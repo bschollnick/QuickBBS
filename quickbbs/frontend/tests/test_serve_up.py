@@ -10,65 +10,16 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
-from django.http import StreamingHttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from django.test import AsyncRequestFactory, RequestFactory, SimpleTestCase
 
 from frontend.serve_up import (
-    _parse_range_header,
     _safe_join,
     build_ranged_response,
 )
 from quickbbs.file_streaming import FILE_CHUNK_SIZE
 
 pytestmark = pytest.mark.api
-
-
-class TestParseRangeHeader(SimpleTestCase):
-    """Tests for _parse_range_header."""
-
-    def test_no_header_returns_none(self):
-        """Empty header string returns None."""
-        assert _parse_range_header("", 1000) is None
-
-    def test_missing_bytes_prefix_returns_none(self):
-        """Header not starting with 'bytes=' is rejected."""
-        assert _parse_range_header("items=0-10", 1000) is None
-
-    def test_multi_range_rejected(self):
-        """Comma-separated multi-range requests are not supported."""
-        assert _parse_range_header("bytes=0-10,20-30", 1000) is None
-
-    def test_simple_range(self):
-        """A standard 'bytes=start-end' range returns the half-open interval."""
-        assert _parse_range_header("bytes=0-99", 1000) == (0, 100)
-
-    def test_open_ended_range(self):
-        """A range with no end (bytes=N-) extends to file_size."""
-        assert _parse_range_header("bytes=500-", 1000) == (500, 1000)
-
-    def test_suffix_range(self):
-        """Suffix form 'bytes=-N' returns the last N bytes of the file."""
-        assert _parse_range_header("bytes=-100", 1000) == (900, 1000)
-
-    def test_malformed_range_returns_none(self):
-        """Non-numeric range values return None."""
-        assert _parse_range_header("bytes=abc-def", 1000) is None
-
-    def test_start_beyond_file_size_returns_none(self):
-        """A start position at or beyond file_size is unsatisfiable."""
-        assert _parse_range_header("bytes=1000-1100", 1000) is None
-
-    def test_start_after_stop_returns_none(self):
-        """A start position at or after the computed stop is unsatisfiable."""
-        assert _parse_range_header("bytes=500-100", 1000) is None
-
-    def test_stop_clamped_to_file_size(self):
-        """A requested end beyond file_size is clamped to file_size."""
-        assert _parse_range_header("bytes=0-9999", 1000) == (0, 1000)
-
-    def test_negative_start_returns_none(self):
-        """A negative start (suffix longer than the file) returns None."""
-        assert _parse_range_header("bytes=-9999", 1000) is None
 
 
 class TestSafeJoin(SimpleTestCase):
@@ -137,7 +88,7 @@ class TestRangedResponse(SimpleTestCase):
 
     def respond(self, filename: str, range_header: str = "") -> StreamingHttpResponse:
         """Return the response for one request, with or without a Range."""
-        return build_ranged_response(
+        response = build_ranged_response(
             request=self.request_factory().get("/", headers={"Range": range_header} if range_header else None),
             path=self.path,
             file_stat=os.stat(self.path),
@@ -145,6 +96,8 @@ class TestRangedResponse(SimpleTestCase):
             filename=filename,
             expiration=300,
         )
+        assert isinstance(response, StreamingHttpResponse)
+        return response
 
     @staticmethod
     def body(response: StreamingHttpResponse) -> bytes:
@@ -189,12 +142,21 @@ class TestRangedResponse(SimpleTestCase):
                 assert response["Content-Length"] == str(len(self.data))
                 assert self.body(response) == self.data
 
-    def test_a_range_past_the_end_sends_the_whole_file(self) -> None:
-        """A range that starts after the last byte gets a 200, as if no range was asked for."""
-        response = self.respond("photo.mp4", f"bytes={len(self.data)}-")
-        assert response.status_code == 200
-        assert "Content-Range" not in response
-        assert self.body(response) == self.data
+    def test_a_range_past_the_end_is_refused(self) -> None:
+        """A 416 gives the file's size, no content, and no lifetime for a browser to keep it."""
+        response = build_ranged_response(
+            request=self.request_factory().get("/", headers={"Range": f"bytes={len(self.data)}-"}),
+            path=self.path,
+            file_stat=os.stat(self.path),
+            content_type="video/mp4",
+            filename="photo.mp4",
+            expiration=300,
+        )
+        assert isinstance(response, HttpResponse)
+        assert response.status_code == 416
+        assert response["Content-Range"] == f"bytes */{len(self.data)}"
+        assert response.content == b""
+        assert "Cache-Control" not in response
 
     def test_consecutive_ranges_make_the_whole_file(self) -> None:
         """A resumed download has no gap or overlap where the ranges meet."""

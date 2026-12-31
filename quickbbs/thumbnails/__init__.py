@@ -1,6 +1,5 @@
-#
-#   Boot strap by loading the configuration path data
-#
+"""Thumbnail generation, storage and delivery for QuickBBS."""
+
 __version__ = "4.1"
 
 __author__ = "Benjamin Schollnick"

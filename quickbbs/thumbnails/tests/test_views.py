@@ -150,12 +150,10 @@ class TestFileThumbnailRequests(ViewSmokeTestBase):
 
     def test_each_size_sends_its_own_thumbnail(self) -> None:
         """?size= selects the stored size; no size, or an unknown one, sends the small one."""
-        blobs = {"small": b"small picture", "medium": b"medium picture", "large": b"large picture"}
-        record = ThumbnailFiles.objects.create(
-            sha256_hash=self.file_obj.file_sha256, small_thumb=blobs["small"], medium_thumb=blobs["medium"], large_thumb=blobs["large"]
-        )
+        blobs = {"small": b"small picture", "large": b"large picture"}
+        record = ThumbnailFiles.objects.create(sha256_hash=self.file_obj.file_sha256, small_thumb=blobs["small"], large_thumb=blobs["large"])
         FileIndex.objects.filter(pk=self.file_obj.pk).update(new_ftnail=record)
-        for query, size in (("", "small"), ("?size=small", "small"), ("?size=MEDIUM", "medium"), ("?size=large", "large"), ("?size=huge", "small")):
+        for query, size in (("", "small"), ("?size=small", "small"), ("?size=MEDIUM", "large"), ("?size=large", "large"), ("?size=huge", "small")):
             with self.subTest(query=query):
                 response = self.get(self.path + query)
                 assert response.getvalue() == blobs[size]

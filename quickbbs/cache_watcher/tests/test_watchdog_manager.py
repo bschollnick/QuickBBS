@@ -338,3 +338,18 @@ class TestPendingEventsAddNewDirectories(AlbumsRootTestCase):
         assert DirectoryIndex.objects.filter(dir_fqpn_sha256=get_dir_sha(new_path)).exists()
         parent.refresh_from_db()
         assert parent.cache_invalidated is True
+
+    def test_a_hidden_directory_is_ignored(self):
+        """A change inside a hidden directory adds no row and invalidates nothing."""
+        parent = self.add_directory("parent")
+        parent.mark_scanned()
+        hidden_path = os.path.join(self.albums_dir, "parent", ".git", "objects")
+        os.makedirs(hidden_path)
+        changed_directory_buffer.add_event(hidden_path)
+
+        self.keep_connection_open("cache_watcher.models")
+        WatchdogManager()._process_pending_events()
+
+        assert not DirectoryIndex.objects.filter(fqpndirectory__contains="/.git/").exists()
+        parent.refresh_from_db()
+        assert parent.cache_invalidated is False

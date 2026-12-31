@@ -41,8 +41,8 @@ from quickbbs.directoryindex import (
     get_ordered_sibling_dirs,
     update_database_from_disk,
 )
-from quickbbs.fileindex import FileIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import create_file_record
 
 pytestmark = pytest.mark.api
 
@@ -517,28 +517,8 @@ class TestFileDirCounts(VerificationSuiteTestBase):
         """get_file_counts returns the number of non-delete_pending FileIndex rows."""
         ft = filetypes.objects.get(fileext=".txt")
         for i in range(3):
-            FileIndex.objects.create(
-                home_directory=self.parent,
-                name=f"file{i}.txt",
-                file_sha256=None,
-                unique_sha256=f"sha-{i}",
-                lastscan=0.0,
-                lastmod=0.0,
-                filetype=ft,
-                delete_pending=False,
-                is_generic_icon=False,
-            )
-        FileIndex.objects.create(
-            home_directory=self.parent,
-            name="pending.txt",
-            file_sha256=None,
-            unique_sha256="sha-pending",
-            lastscan=0.0,
-            lastmod=0.0,
-            filetype=ft,
-            delete_pending=True,
-            is_generic_icon=False,
-        )
+            create_file_record(self.parent, f"file{i}.txt", file_sha256=None, unique_sha256=f"sha-{i}", filetype=ft)
+        create_file_record(self.parent, "pending.txt", file_sha256=None, unique_sha256="sha-pending", filetype=ft, delete_pending=True)
         # cachetools.cached erases the descriptor typing, see get_dir_counts above.
         count = self.parent.get_file_counts()
         assert count == 3
@@ -554,17 +534,7 @@ class TestFileDirCounts(VerificationSuiteTestBase):
         ft = filetypes.objects.get(fileext=".txt")
         assert self.parent.get_file_counts() == 0  # warms the cache at 0
 
-        FileIndex.objects.create(
-            home_directory=self.parent,
-            name="new_file.txt",
-            file_sha256=None,
-            unique_sha256="sha-new",
-            lastscan=0.0,
-            lastmod=0.0,
-            filetype=ft,
-            delete_pending=False,
-            is_generic_icon=False,
-        )
+        create_file_record(self.parent, "new_file.txt", file_sha256=None, unique_sha256="sha-new", filetype=ft)
         # Without invalidation, the cached 0 would still be served.
         assert file_counts_cache.get((self.parent.pk,)) == 0
 

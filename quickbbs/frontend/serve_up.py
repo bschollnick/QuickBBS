@@ -2,6 +2,7 @@
 Serve Resources, and Static documents from Django
 """
 
+import functools
 import logging
 import ntpath
 import os
@@ -9,12 +10,12 @@ import os.path
 from typing import IO
 
 from django.conf import settings
-from django.http import FileResponse, Http404, StreamingHttpResponse
+from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
 from django.utils.http import content_disposition_header, http_date
 
-from quickbbs.file_streaming import file_chunks
+from quickbbs.file_streaming import ranged_file_response
 
-logger = logging.getLogger()
+logger = logging.getLogger(__name__)
 
 
 def gallery_cache_control(max_age: int) -> str:
@@ -34,42 +35,6 @@ def gallery_cache_control(max_age: int) -> str:
     return f"{scope}, max-age={max_age}"
 
 
-def _parse_range_header(header: str, file_size: int) -> tuple[int, int] | None:
-    """
-    Parse an HTTP Range header and return (start, stop) as a half-open interval.
-
-    Only handles single-range byte requests (the only form browsers send for video).
-    Returns None for malformed or unsatisfiable headers.
-
-    Args:
-        header: Value of the HTTP Range header (e.g. "bytes=0-1023").
-        file_size: Total size of the file in bytes.
-
-    Returns:
-        (start, stop) tuple where stop is exclusive, or None if invalid.
-    """
-    if not header or not header.startswith("bytes="):
-        return None
-    range_spec = header[6:]
-    if "," in range_spec:
-        return None  # multipart ranges not supported
-    start_str, _, end_str = range_spec.partition("-")
-    try:
-        if not start_str:
-            # suffix form: bytes=-N  (last N bytes)
-            start = file_size - int(end_str)
-            stop = file_size
-        else:
-            start = int(start_str)
-            stop = int(end_str) + 1 if end_str else file_size
-    except ValueError:
-        return None
-    if start < 0 or start >= file_size or start >= stop:
-        return None
-    stop = min(stop, file_size)
-    return start, stop
-
-
 def build_ranged_response(
     request,
     path: str,
@@ -77,13 +42,9 @@ def build_ranged_response(
     content_type: str,
     filename: str,
     expiration: int,
-) -> StreamingHttpResponse:
+) -> HttpResponse | StreamingHttpResponse:
     """
-    Build a memory-efficient streaming response for a whole file or a byte range.
-
-    file_chunks() reads the file in pieces under both ASGI and WSGI, so the
-    full file is never loaded into memory.  Handles both initial full-file requests (no Range header) and byte-range requests
-    (Range header present, responds 206 Partial Content).
+    Build the response for a gallery file, or for the part a Range header asks for.
 
     Last-Modified lets ConditionalGetMiddleware answer 304 when the browser's
     copy is current. A browser resuming a download sends that date back as
@@ -91,45 +52,33 @@ def build_ranged_response(
 
     Args:
         request: Django request object.
-        path: Absolute path to the video file on disk.
+        path: Absolute path to the file on disk.
         file_stat: os.stat() result for the file, giving its size and modification time.
         content_type: MIME type string (e.g. "video/mp4").
-        filename: Sanitized filename for Content-Disposition header.
+        filename: The file's name, sanitized here for the Content-Disposition header.
         expiration: Cache-Control max-age in seconds.
 
     Returns:
-        StreamingHttpResponse with appropriate status (200 or 206) and headers.
+        A 200 or 206 that streams the file, or a 416 when the range starts
+        after the end of the file.
     """
-    file_size = file_stat.st_size
     last_modified = http_date(file_stat.st_mtime)
     range_header = request.META.get("HTTP_RANGE", "")
     if request.META.get("HTTP_IF_RANGE", last_modified) != last_modified:
         range_header = ""
-    parsed = _parse_range_header(range_header, file_size) if range_header else None
 
-    if parsed is None:
-        # No valid Range header — serve the full file as a streaming 200
-        start, stop = 0, file_size
-    else:
-        start, stop = parsed
-
-    def open_at_start() -> IO[bytes]:
+    def open_at(start: int) -> IO[bytes]:
         """Open the file at the first byte to send."""
         handle = open(path, "rb")  # pylint: disable=consider-using-with
         handle.seek(start)
         return handle
 
-    response = StreamingHttpResponse(
-        file_chunks(request, open_at_start, stop - start),
-        status=200 if parsed is None else 206,
-        content_type=content_type,
-    )
+    response = ranged_file_response(request, open_at, file_stat.st_size, content_type=content_type, range_header=range_header)
     response["Accept-Ranges"] = "bytes"
-    response["Content-Length"] = stop - start
+    if response.status_code == 416:
+        return response
     response["Last-Modified"] = last_modified
     response["Cache-Control"] = gallery_cache_control(expiration)
-    if parsed is not None:
-        response["Content-Range"] = f"bytes {start}-{stop - 1}/{file_size}"
     if disposition := content_disposition_header(as_attachment=False, filename=sanitize_filename_for_http(filename)):
         response["Content-Disposition"] = disposition
     return response
@@ -210,6 +159,12 @@ def _safe_join(base: str, pathstr: str) -> str | None:
     return candidate
 
 
+@functools.cache
+def _log_duplicate_asset(resource_file: str, static_file: str) -> None:
+    """Log once per process that static/ holds a copy of a file in resources/."""
+    logger.warning("Duplicate asset: serving %s; delete the stale copy %s", resource_file, static_file)
+
+
 def _locate_static_or_resource_file(pathstr: str) -> str | None:
     """
     Locate file in resources or static directories.
@@ -238,12 +193,7 @@ def _locate_static_or_resource_file(pathstr: str) -> str | None:
     static_file = _safe_join(settings.STATIC_ROOT, pathstr)
     if resource_file and os.path.isfile(resource_file):
         if static_file and os.path.isfile(static_file):
-            message = (
-                f"Duplicate asset: '{pathstr}' exists in both resources/ and static/. "
-                f"Serving {resource_file}; delete the stale copy {static_file}"
-            )
-            logger.warning(message)
-            print(f"WARNING: {message}")
+            _log_duplicate_asset(resource_file, static_file)
         return resource_file
 
     # Check static directory second

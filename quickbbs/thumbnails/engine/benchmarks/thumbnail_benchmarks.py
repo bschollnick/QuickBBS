@@ -29,9 +29,8 @@ ENGINE_DIR = BENCHMARKS_DIR.parent
 THUMBNAILS_DIR = ENGINE_DIR.parent
 sys.path.insert(0, str(THUMBNAILS_DIR.parent))
 
-from quickbbs.quickbbs_settings import CORE_IMAGE_QUALITY, PIL_IMAGE_QUALITY
-
 # pylint: disable=wrong-import-position
+from quickbbs.quickbbs_settings import CORE_IMAGE_QUALITY, PIL_IMAGE_QUALITY
 from thumbnails.engine import BackendType, create_thumbnails_from_path
 from thumbnails.engine.engine import (
     _check_avfoundation_available,
@@ -100,10 +99,9 @@ def format_time(seconds: float) -> str:
     """
     if seconds >= 1.0:
         return f"{seconds:.3f}s"
-    elif seconds >= 0.001:
+    if seconds >= 0.001:
         return f"{seconds * 1000:.1f}ms"
-    else:
-        return f"{seconds * 1_000_000:.1f}µs"
+    return f"{seconds * 1_000_000:.1f}µs"
 
 
 def calculate_statistics(times: list[float]) -> dict[str, float]:
@@ -207,7 +205,7 @@ def benchmark_backend(backend_name: str, backend_type: BackendType, test_file: s
             thumbnails = create_thumbnails_from_path(test_file, IMAGE_SIZES, output="JPEG", quality=quality, backend=backend_type)
 
             # Optionally save first and last iteration for verification
-            if SAVE_OUTPUT and (i == 0 or i == iterations - 1):
+            if SAVE_OUTPUT and i in (0, iterations - 1):
                 save_thumbnails(thumbnails.images, backend_type.lower(), i)
 
         except Exception as e:  # pylint: disable=broad-exception-caught

@@ -1,7 +1,7 @@
 # quickbbs — Entity-Relationship Diagram
 
 **Date Created:** 2026-08-07  
-**Last Updated:** 2026-12-29  
+**Last Updated:** 2026-12-30  
 **Last Reviewed:** 2026-09-20
 
 **Companion to:** [`quickbbs_app_design.md`](quickbbs_app_design.md)
@@ -83,7 +83,6 @@ erDiagram
         int id PK
         string sha256_hash "unique, = FileIndex.file_sha256"
         bytes small_thumb "NULL or non-empty, never b''"
-        bytes medium_thumb
         bytes large_thumb
     }
 

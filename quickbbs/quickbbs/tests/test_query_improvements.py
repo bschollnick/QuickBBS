@@ -29,8 +29,9 @@ from django.test.utils import CaptureQueriesContext
 from filetypes.models import filetypes
 from quickbbs.directoryindex import DIRECTORYINDEX_SR_PARENT
 from quickbbs.fileindex import FILEINDEX_SR_FILETYPE
-from quickbbs.models import DirectoryIndex, FileIndex
+from quickbbs.models import DirectoryIndex
 from quickbbs.tests.albums_root import AlbumsRootTestCase
+from quickbbs.tests.index_records import create_file_record
 
 pytestmark = pytest.mark.api
 
@@ -49,27 +50,6 @@ def _wire_parent(child: DirectoryIndex, parent: DirectoryIndex) -> None:
     """
     DirectoryIndex.objects.filter(pk=child.pk).update(parent_directory=parent)
     child.parent_directory = parent  # keep in-memory object consistent
-
-
-def _create_fileindex(directory: DirectoryIndex, name: str, file_sha: str, unique_sha: str, ft: filetypes) -> FileIndex:
-    """
-    Create a minimal FileIndex record in *directory* with the given SHA values.
-
-    Accepts the filetype object as a parameter so callers can cache the lookup
-    and avoid a repeated DB hit per file.  Does NOT touch the filesystem.
-    """
-    record = FileIndex.objects.create(
-        home_directory=directory,
-        name=name,
-        file_sha256=file_sha,
-        unique_sha256=unique_sha,
-        lastscan=0.0,
-        lastmod=0.0,
-        filetype=ft,
-        delete_pending=False,
-        is_generic_icon=False,
-    )
-    return record
 
 
 # ===========================================================================
@@ -116,6 +96,7 @@ class TestGetAllParentShasCurrentImpl(AlbumsRootTestCase):
         _wire_parent(self.videos_2024, self.videos)
 
     def test_empty_input_returns_empty_set(self):
+        """No folders in means no parents out."""
         result = DirectoryIndex.get_all_parent_shas([], DIRECTORYINDEX_SR_PARENT)
         self.assertEqual(result, set())
 
@@ -233,7 +214,7 @@ class TestFilesInDir(AlbumsRootTestCase):
     PostgreSQL collation, not Python's.
 
     No real files are created on disk.  FileIndex records are inserted
-    directly into the test DB via _create_fileindex().
+    directly into the test DB via create_file_record().
     """
 
     def setUp(self):
@@ -266,15 +247,15 @@ class TestFilesInDir(AlbumsRootTestCase):
         # Python ASCII where '-' 0x2D < '_' 0x5F).
 
         ft = self._ft_none
-        self.file_a = _create_fileindex(self.directory, "file_a.jpg", "a" * 64, "ua" * 32, ft)
-        self.file_b = _create_fileindex(self.directory, "file_b.jpg", "b" * 64, "ub" * 32, ft)
-        self.file_c = _create_fileindex(self.directory, "file_c.jpg", "c" * 64, "uc" * 32, ft)
-        self.dup1 = _create_fileindex(self.directory, "dup1.jpg", "d" * 64, "ud1" + "x" * 61, ft)
-        self.dup2 = _create_fileindex(self.directory, "dup2.jpg", "d" * 64, "ud2" + "x" * 61, ft)
+        self.file_a = create_file_record(self.directory, "file_a.jpg", file_sha256="a" * 64, unique_sha256="ua" * 32, filetype=ft)
+        self.file_b = create_file_record(self.directory, "file_b.jpg", file_sha256="b" * 64, unique_sha256="ub" * 32, filetype=ft)
+        self.file_c = create_file_record(self.directory, "file_c.jpg", file_sha256="c" * 64, unique_sha256="uc" * 32, filetype=ft)
+        self.dup1 = create_file_record(self.directory, "dup1.jpg", file_sha256="d" * 64, unique_sha256="ud1" + "x" * 61, filetype=ft)
+        self.dup2 = create_file_record(self.directory, "dup2.jpg", file_sha256="d" * 64, unique_sha256="ud2" + "x" * 61, filetype=ft)
 
         # Separator-collation test files
-        self.sep_under = _create_fileindex(self.directory, "photo_holiday.jpg", "e" * 64, "ue" * 32, ft)
-        self.sep_dash = _create_fileindex(self.directory, "photo-holiday.jpg", "f" * 64, "uf" * 32, ft)
+        self.sep_under = create_file_record(self.directory, "photo_holiday.jpg", file_sha256="e" * 64, unique_sha256="ue" * 32, filetype=ft)
+        self.sep_dash = create_file_record(self.directory, "photo-holiday.jpg", file_sha256="f" * 64, unique_sha256="uf" * 32, filetype=ft)
 
     def test_non_distinct_returns_all_files(self):
         """Without distinct, all 7 records are returned."""

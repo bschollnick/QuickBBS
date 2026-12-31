@@ -1,3 +1,5 @@
+"""Gallery pages, file delivery and search for QuickBBS."""
+
 __version__ = "4.1"
 
 __author__ = "Benjamin Schollnick"

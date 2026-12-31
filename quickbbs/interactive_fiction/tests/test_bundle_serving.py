@@ -137,6 +137,19 @@ class StoryVideoFromBundleTests(BundleServingTestCase):
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=0-")
         self.assertEqual(response.status_code, 206)
 
+    def test_the_last_bytes_of_a_video_can_be_asked_for(self):
+        """`bytes=-100` answers with the last 100 bytes."""
+        address = f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/"
+        whole = b"".join(self.client.get(address, secure=True).streaming_content)
+        response = self.client.get(address, secure=True, HTTP_RANGE="bytes=-100")
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(b"".join(response.streaming_content), whole[-100:])
+
+    def test_two_ranges_at_once_get_the_whole_video(self):
+        """Several ranges in one request are not supported, so the header is ignored."""
+        response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=0-1,5-6")
+        self.assertEqual(response.status_code, 200)
+
     def test_a_range_past_the_end_is_416(self):
         """A range starting past the end answers 416."""
         response = self.client.get(f"/if/{self.story.slug}/video/{A_VIDEO_TAG}/", secure=True, HTTP_RANGE="bytes=999999999-")

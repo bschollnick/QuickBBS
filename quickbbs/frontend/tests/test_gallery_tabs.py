@@ -71,20 +71,41 @@ class TestGalleryTabs(ViewSmokeTestBase):
                 assert up_url is not None
                 assert name in self.folders(up_url[1].replace("&amp;", "&"))
 
-    def test_lists_only_this_users_favorites_in_this_folder(self) -> None:
-        """Favorites of another user, and those inside a subfolder, are left out."""
-        inner = os.path.join(self.albums_dir, self.names[0], "folder99")
-        os.makedirs(inner)
-        _, inner_folder = DirectoryIndex.add_directory(inner + "/")
-        assert inner_folder is not None
-        self.star(self.names[7], self.names[2], "folder99")
+    def test_lists_only_this_users_favorites(self) -> None:
+        """Favorites of another user are left out."""
+        self.star(self.names[7], self.names[2])
         Favorite.toggle(self.user, file_sha256=self.file_obj.unique_sha256)
         other_user = get_user_model().objects.create_user(username="other", password="other-password")
         Favorite.toggle(other_user, dir_sha256=self.folder(self.names[5]).dir_fqpn_sha256)
 
         assert self.folders(self.FAVORITES_URL) == [self.names[2], self.names[7]]
         assert self.page(self.FAVORITES_URL).count(" is-favorited") == 3
-        assert self.folders(f"/albums/{self.names[0]}?view=favorites") == ["folder99"]
+
+    def test_lists_favorites_at_every_depth_below_the_folder(self) -> None:
+        """The folder itself, and a neighbor whose name starts the same, are left out."""
+        parent = self.names[0]
+        for path in (f"{parent}/folder99/folder98", f"{parent}0/folder97"):
+            os.makedirs(os.path.join(self.albums_dir, path))
+            _, added = DirectoryIndex.add_directory(os.path.join(self.albums_dir, path) + "/")
+            assert added is not None
+        shutil.copyfile(os.path.join(self.albums_dir, "photo.jpg"), os.path.join(self.albums_dir, parent, "folder99", "inner.jpg"))
+        self.page(f"/albums/{parent}/folder99")
+        inner_file = FileIndex.objects.get(home_directory=self.folder("folder99"))
+        self.star(parent, "folder99", "folder98", "folder97")
+        Favorite.toggle(self.user, file_sha256=inner_file.unique_sha256)
+        Favorite.toggle(self.user, file_sha256=self.file_obj.unique_sha256)
+
+        for path, names, file_count in (
+            ("/albums/", {parent, "folder99", "folder98", "folder97"}, 2),
+            (f"/albums/{parent}", {"folder99", "folder98"}, 1),
+            (f"/albums/{parent}/folder99", {"folder98"}, 1),
+            (f"/albums/{parent}/folder99/folder98", set(), 0),
+        ):
+            with self.subTest(path=path):
+                folders = self.folders(f"{path}?view=favorites")
+                assert set(folders) == names
+                assert len(folders) == len(names)
+                assert len(re.findall(r'alt="[^"]+\.jpg"', self.page(f"{path}?view=favorites"), flags=re.IGNORECASE)) == file_count
 
     def test_pages_hold_the_usual_number_of_items_and_keep_the_tab(self) -> None:
         """Page links, the page selector and the sort order stay in the favorites tab."""
@@ -106,7 +127,7 @@ class TestGalleryTabs(ViewSmokeTestBase):
 
     def test_no_favorites_shows_a_message(self) -> None:
         """An empty tab says how to add a favorite."""
-        assert "You have no favorites in this folder" in self.page(self.FAVORITES_URL)
+        assert "You have no favorites in this folder or its subfolders" in self.page(self.FAVORITES_URL)
         assert "You have no favorites in this folder" not in self.page("/albums/")
 
     def test_an_anonymous_visitor_has_no_tabs(self) -> None:
